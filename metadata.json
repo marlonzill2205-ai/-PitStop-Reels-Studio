@@ -1,0 +1,6 @@
+{
+  "name": "PitStop Reels Studio",
+  "description": "Estúdio 9:16 para criar fotos 1080x1920 e vídeos verticais de Rally e Automobilismo a partir de arquivos .KML.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
