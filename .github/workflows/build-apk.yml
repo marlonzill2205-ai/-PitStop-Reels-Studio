@@ -34,6 +34,14 @@ jobs:
 
       - name: Configurar Android e Gerar Ícones
         run: |
+          rm -f capacitor.config.ts
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "com.pitstop.reels",
+            "appName": "PitStop Reels Studio",
+            "webDir": "dist"
+          }
+          EOF
           rm -rf android
           npx cap add android
           npx cap sync android
