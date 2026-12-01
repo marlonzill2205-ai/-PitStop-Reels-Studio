@@ -76,3 +76,32 @@ input[type='range'].studio-slider::-webkit-slider-thumb:hover {
 .studio-scroll::-webkit-scrollbar-thumb:hover {
   background: #3f3f46;
 }
+
+/* Carbon-fiber & asphalt studio surface for Home / Splash screen */
+.studio-carbon-bg {
+  background-color: #09090b;
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% 0%, rgba(220, 38, 38, 0.16) 0%, transparent 70%),
+    linear-gradient(27deg, #0d0d11 5px, transparent 5px),
+    linear-gradient(207deg, #0d0d11 5px, transparent 5px),
+    linear-gradient(27deg, #131318 5px, transparent 5px),
+    linear-gradient(207deg, #131318 5px, transparent 5px),
+    linear-gradient(90deg, #0b0b0e 10px, transparent 10px),
+    linear-gradient(#0b0b0e 25%, #0e0e13 25%, #0e0e13 50%, transparent 50%, transparent 75%, #111116 75%, #111116);
+  background-size:
+    100% 100%,
+    18px 18px,
+    18px 18px,
+    18px 18px,
+    18px 18px,
+    18px 18px,
+    18px 18px;
+  background-position:
+    0 0,
+    0 4px,
+    9px 13px,
+    0 5px,
+    9px 14px,
+    0 0,
+    9px 9px;
+}

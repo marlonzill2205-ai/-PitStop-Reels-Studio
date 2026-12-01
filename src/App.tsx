@@ -7,8 +7,11 @@ import {
   ChevronUp,
   Film,
   Grid,
+  Home,
   Layers,
   Map as MapIcon,
+  Maximize2,
+  Minimize2,
   Music,
   Pause,
   Play,
@@ -21,6 +24,7 @@ import {
 } from 'lucide-react';
 import { CanvasPreview } from './components/CanvasPreview';
 import { EditorPanels, type StudioTab } from './components/EditorPanels';
+import { HomeScreen } from './components/HomeScreen';
 import type {
   AudioConfig,
   AudioTrackId,
@@ -38,6 +42,13 @@ import { enrichStageElevation } from './utils/elevation';
 import { exportPng1080x1920, exportVerticalVideo } from './utils/exporter';
 import { parseKmlDocument, SAMPLE_RALLY_KML } from './utils/kmlParser';
 import { applyLayoutPreset } from './utils/layoutPresets';
+import {
+  hasSavedStudioSession,
+  loadCrewProfileCache,
+  loadStudioSessionCache,
+  saveCrewProfileCache,
+  saveStudioSessionCache,
+} from './utils/storage';
 
 const DEFAULT_RALLY_IMAGE = '/src/assets/images/rally_stage_default_1796150577751.jpg';
 const DEFAULT_HEADER_TITLE = 'RALLY DA SERRA GAÚCHA';
@@ -48,7 +59,7 @@ function buildInitialState(): StudioState {
   const firstVisible =
     initialStages.find((s) => !s.isIgnoredByDefault) || initialStages[0];
 
-  return {
+  const baseState: StudioState = {
     stages: initialStages,
     activeStageId: firstVisible?.id || '',
     ignoreTransit: true,
@@ -131,6 +142,8 @@ function buildInitialState(): StudioState {
       instagram: '@martinsrally',
       placement: '1º',
       category: 'GERAL',
+      flag: 'br',
+      carModel: 'Peugeot 208 Rally4',
     },
     eventHeader: {
       title: documentName || DEFAULT_HEADER_TITLE,
@@ -139,6 +152,57 @@ function buildInitialState(): StudioState {
       showLogo: true,
     },
   };
+
+  const cachedSession = loadStudioSessionCache();
+  const cachedCrew = loadCrewProfileCache();
+
+  if (cachedSession) {
+    const mergedStages =
+      Array.isArray(cachedSession.stages) && cachedSession.stages.length > 0
+        ? cachedSession.stages.map((st) => ({
+            ...st,
+            officialLengthLine:
+              st.officialLengthLine ??
+              (!st.isIgnoredByDefault
+                ? `EXTENSÃO OFICIAL: ${(st.distanceKm || 0).toFixed(1).replace('.', ',')} km`
+                : ''),
+            scheduleLine: st.scheduleLine ?? '',
+          }))
+        : baseState.stages;
+
+    return {
+      ...baseState,
+      ...cachedSession,
+      stages: mergedStages,
+      media: {
+        ...baseState.media,
+        ...(cachedSession.media || {}),
+        src: cachedSession.media?.src || baseState.media.src,
+      },
+      audio: { ...baseState.audio, ...(cachedSession.audio || {}) },
+      overlays: { ...baseState.overlays, ...(cachedSession.overlays || {}) },
+      minimap: { ...baseState.minimap, ...(cachedSession.minimap || {}) },
+      stageStats: { ...baseState.stageStats, ...(cachedSession.stageStats || {}) },
+      crewBadge: {
+        ...baseState.crewBadge,
+        ...(cachedSession.crewBadge || {}),
+        ...(cachedCrew || {}),
+      },
+      eventHeader: { ...baseState.eventHeader, ...(cachedSession.eventHeader || {}) },
+    };
+  }
+
+  if (cachedCrew) {
+    return {
+      ...baseState,
+      crewBadge: {
+        ...baseState.crewBadge,
+        ...cachedCrew,
+      },
+    };
+  }
+
+  return baseState;
 }
 
 function formatClock(sec: number): string {
@@ -150,6 +214,10 @@ function formatClock(sec: number): string {
 
 export default function App() {
   const [state, setState] = useState<StudioState>(() => buildInitialState());
+  const [showHome, setShowHome] = useState<boolean>(true);
+  const [savedSessionExists, setSavedSessionExists] = useState<boolean>(() =>
+    hasSavedStudioSession()
+  );
   const [activeTab, setActiveTab] = useState<StudioTab>('pista');
   const [selectedOverlay, setSelectedOverlay] = useState<OverlayId | null>(null);
   const [activeLayoutPreset, setActiveLayoutPreset] = useState<LayoutPresetId | null>(null);
@@ -167,8 +235,9 @@ export default function App() {
   }
   const [previewingTrackId, setPreviewingTrackId] = useState<AudioTrackId | null>(null);
 
-  // Mobile drawer height toggle
-  const [mobileDrawerExpanded, setMobileDrawerExpanded] = useState(false);
+  // Mobile drawer collapse toggle & fullscreen preview mode
+  const [mobileDrawerCollapsed, setMobileDrawerCollapsed] = useState(false);
+  const [isFullscreenPreview, setIsFullscreenPreview] = useState(false);
 
   // Loaded media & logo HTML elements for Canvas 2D
   const [mediaEl, setMediaEl] = useState<HTMLImageElement | HTMLVideoElement | null>(null);
@@ -198,6 +267,31 @@ export default function App() {
       audioControllerRef.current?.stop();
     };
   }, []);
+
+  // Allow Escape key to exit fullscreen preview
+  useEffect(() => {
+    if (!isFullscreenPreview) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFullscreenPreview(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isFullscreenPreview]);
+
+  // Auto-save Crew Profile and Studio Session to localStorage
+  useEffect(() => {
+    saveCrewProfileCache(state.crewBadge);
+  }, [state.crewBadge]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      saveStudioSessionCache(state);
+      setSavedSessionExists(true);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [state]);
 
   // Load media element whenever state.media.src or type changes
   useEffect(() => {
@@ -399,7 +493,7 @@ export default function App() {
   };
 
   // === KML HANDLERS ===
-  const handleUploadKml = async (file: File) => {
+  const handleUploadKml = async (file: File, enterEditor = false) => {
     try {
       const text = await file.text();
       const { documentName, supportLocationName, stages: parsed } = parseKmlDocument(text);
@@ -431,6 +525,10 @@ export default function App() {
           },
         };
       });
+      if (enterEditor) {
+        setActiveTab('pista');
+        setShowHome(false);
+      }
       showToast(
         documentName
           ? `KML "${documentName}" carregado com ${parsed.length} trechos.`
@@ -753,85 +851,162 @@ export default function App() {
     />
   );
 
+  const activeStage =
+    state.stages.find((s) => s.id === state.activeStageId) || state.stages[0];
+
+  if (showHome) {
+    return (
+      <>
+        <HomeScreen
+          crewBadge={state.crewBadge}
+          hasSavedSession={savedSessionExists}
+          activeStageName={activeStage?.customName || ''}
+          onStartNewWithKml={(file) => void handleUploadKml(file, true)}
+          onContinueLastEdit={() => setShowHome(false)}
+          onQuickMediaEdit={() => {
+            setActiveTab('midia');
+            setShowHome(false);
+          }}
+          onEditCrewProfile={() => {
+            setActiveTab('cards');
+            setShowHome(false);
+          }}
+        />
+        {toast && (
+          <div className="fixed top-4 right-4 z-50 flex max-w-xs items-center gap-2.5 rounded-xl border border-white/15 bg-zinc-950/95 px-3.5 py-2.5 text-xs font-medium text-white shadow-xl backdrop-blur-md">
+            {toast.type === 'error' ? (
+              <AlertCircle className="h-4 w-4 shrink-0 text-[#DC2626]" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            )}
+            <span className="flex-1">{toast.message}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              aria-label="Fechar aviso"
+              className="text-zinc-400 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+      </>
+    );
+  }
+
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-[#09090B] text-zinc-100">
-      {/* TOP STUDIO BAR */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-[#111114] px-3 sm:px-5">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#DC2626] text-white font-display font-extrabold text-lg tracking-tight">
-            P
+      {/* TOP STUDIO BAR (hidden in fullscreen preview) */}
+      {!isFullscreenPreview && (
+        <header className="flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-white/10 bg-[#111114] px-2.5 sm:px-5">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                setIsPlaying(false);
+                setPreviewingTrackId(null);
+                audioControllerRef.current?.stop();
+                setShowHome(true);
+              }}
+              title="Voltar para a Tela Inicial"
+              aria-label="Início"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-900/80 px-2.5 text-xs font-medium text-zinc-300 hover:border-white/25 hover:text-white transition shrink-0 whitespace-nowrap"
+            >
+              <Home className="h-3.5 w-3.5 text-[#DC2626]" />
+              <span>Início</span>
+            </button>
+
+            <img
+              src="/app-icon.png"
+              alt="PitStop Reels Studio"
+              className="h-8 w-8 sm:h-7 sm:w-7 shrink-0 rounded-lg sm:rounded-md object-cover border border-white/10"
+            />
+            <span className="hidden sm:inline font-display text-lg sm:text-xl font-extrabold tracking-wide text-white whitespace-nowrap truncate">
+              PitStop Reels Studio
+            </span>
           </div>
-          <span className="font-display text-lg sm:text-xl font-extrabold tracking-wide text-white whitespace-nowrap truncate">
-            PitStop Reels Studio
-          </span>
-        </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleExportPng}
-            disabled={exportProgress.active}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 px-2.5 sm:px-3.5 text-xs font-semibold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 disabled:opacity-50 transition whitespace-nowrap shrink-0"
-          >
-            <Camera className="h-3.5 w-3.5 text-zinc-300" />
-            <span className="hidden md:inline">Baixar Foto (1080x1920 PNG)</span>
-            <span className="md:hidden">Foto PNG</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleExportPng}
+              disabled={exportProgress.active}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 px-2.5 sm:px-3.5 text-xs font-semibold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 disabled:opacity-50 transition whitespace-nowrap shrink-0"
+            >
+              <Camera className="h-3.5 w-3.5 text-zinc-300" />
+              <span className="hidden md:inline">Baixar Foto (1080x1920 PNG)</span>
+              <span className="md:hidden">Foto PNG</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={handleExportVideo}
-            disabled={exportProgress.active}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#DC2626] px-3 sm:px-4 text-xs font-semibold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
-          >
-            <Film className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Exportar Vídeo Vertical (Reels)</span>
-            <span className="md:hidden">Exportar Reels</span>
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={handleExportVideo}
+              disabled={exportProgress.active}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#DC2626] px-3 sm:px-4 text-xs font-semibold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
+            >
+              <Film className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Exportar Vídeo Vertical (Reels)</span>
+              <span className="md:hidden">Exportar Reels</span>
+            </button>
+          </div>
+        </header>
+      )}
 
       {/* WORKSPACE BODY */}
       <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
-        {/* DESKTOP LEFT SIDEBAR */}
-        <aside className="hidden lg:flex w-[420px] xl:w-[440px] shrink-0 flex-col border-r border-white/10 bg-[#111114]">
-          {/* 5 Pill Tabs */}
-          <div className="p-2.5 border-b border-white/10">
-            <div className="grid grid-cols-5 gap-1 rounded-full bg-zinc-950 p-1 border border-white/10">
-              {tabs.map((tab) => {
-                const active = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`flex h-9 items-center justify-center gap-1 rounded-full px-1.5 text-[11px] font-semibold transition whitespace-nowrap ${
-                      active
-                        ? 'bg-[#DC2626] text-white shadow-sm'
-                        : 'text-zinc-400 hover:text-zinc-100'
-                    }`}
-                  >
-                    {tab.icon}
-                    <span>{tab.label}</span>
-                  </button>
-                );
-              })}
+        {/* DESKTOP LEFT SIDEBAR (hidden in fullscreen preview) */}
+        {!isFullscreenPreview && (
+          <aside className="hidden lg:flex w-[420px] xl:w-[440px] shrink-0 flex-col border-r border-white/10 bg-[#111114]">
+            {/* 5 Pill Tabs */}
+            <div className="p-2.5 border-b border-white/10">
+              <div className="grid grid-cols-5 gap-1 rounded-full bg-zinc-950 p-1 border border-white/10">
+                {tabs.map((tab) => {
+                  const active = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`flex h-9 items-center justify-center gap-1 rounded-full px-1.5 text-[11px] font-semibold transition whitespace-nowrap ${
+                        active
+                          ? 'bg-[#DC2626] text-white shadow-sm'
+                          : 'text-zinc-400 hover:text-zinc-100'
+                      }`}
+                    >
+                      {tab.icon}
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
 
-          {/* Scrollable Tab Body */}
-          <div className="studio-scroll flex-1 overflow-y-auto p-4">{panelsElement}</div>
-        </aside>
+            {/* Scrollable Tab Body */}
+            <div className="studio-scroll flex-1 overflow-y-auto p-4">
+              {panelsElement}
+              <div className="mt-6 border-t border-white/8 pt-3 text-center text-[11px] font-medium text-zinc-500">
+                Desenvolvido por Márlon Zill · PitStop-Sports
+              </div>
+            </div>
+          </aside>
+        )}
 
         {/* CENTER 9:16 INTERACTIVE STAGE */}
-        <main className="flex flex-1 min-h-0 flex-col items-center justify-between bg-[#09090B] px-3 pt-2.5 pb-2 lg:p-5 overflow-hidden">
+        <main
+          className={`relative flex flex-1 min-h-0 flex-col items-center justify-between overflow-hidden ${
+            isFullscreenPreview
+              ? 'bg-[#050507] p-2 sm:p-4'
+              : 'bg-[#09090B] px-3 pt-2.5 pb-2 lg:p-5'
+          }`}
+        >
           <div className="flex flex-1 min-h-0 w-full items-center justify-center">
             <CanvasPreview
               state={state}
               currentTime={currentTime}
               isPlaying={isPlaying}
-              selectedOverlay={selectedOverlay}
+              selectedOverlay={isFullscreenPreview ? null : selectedOverlay}
               showInstagramGuides={showInstagramGuides}
+              isFullscreen={isFullscreenPreview}
               mediaEl={mediaEl}
               logoEl={logoEl}
               onSelectOverlay={setSelectedOverlay}
@@ -848,120 +1023,196 @@ export default function App() {
             />
           </div>
 
-          {/* PLAYBACK & SAFE-GUIDE BAR */}
-          <div className="mt-2.5 flex w-full max-w-[460px] shrink-0 items-center gap-2 rounded-xl border border-white/10 bg-[#111114] px-2.5 py-1.5">
-            <button
-              type="button"
-              onClick={handleTogglePlay}
-              aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
-            >
-              {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
-            </button>
-
-            <input
-              type="range"
-              min={0}
-              max={state.durationSec}
-              step={0.05}
-              value={currentTime}
-              onChange={(e) => {
-                setIsPlaying(false);
-                setCurrentTime(Number.parseFloat(e.target.value));
-              }}
-              aria-label="Linha do tempo"
-              className="studio-slider flex-1 min-w-[60px]"
-            />
-
-            <span className="font-mono-tabular text-[11px] font-medium text-zinc-300 whitespace-nowrap shrink-0">
-              {formatClock(currentTime)} / {formatClock(state.durationSec)}
-            </span>
-
-            {hasActiveAudio && (
+          {/* FULLSCREEN FLOATING CONTROLS */}
+          {isFullscreenPreview ? (
+            <>
               <button
                 type="button"
-                onClick={() => setIsMuted((m) => !m)}
-                title={isMuted ? 'Ativar áudio' : 'Silenciar'}
-                aria-label="Alternar áudio"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-zinc-300 hover:text-white border border-white/10 transition"
+                onClick={() => setIsFullscreenPreview(false)}
+                title="Sair da Tela Cheia"
+                aria-label="Sair da Tela Cheia"
+                className="fixed top-3 right-3 z-40 inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/20 bg-zinc-950/85 px-3 text-xs font-semibold text-zinc-100 shadow-xl backdrop-blur-md hover:border-[#DC2626] hover:bg-zinc-900 transition"
               >
-                {isMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                <Minimize2 className="h-4 w-4 text-[#DC2626]" />
+                <span>Sair da Tela Cheia</span>
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={handleCenterMedia}
-              title="Centralizar fundo"
-              aria-label="Centralizar fundo"
-              className="hidden sm:flex h-8 items-center gap-1 rounded-lg bg-zinc-900 px-2 text-[11px] font-medium text-zinc-300 hover:text-white border border-white/10 transition shrink-0"
-            >
-              <RotateCcw className="h-3 w-3" />
-              <span>Centralizar</span>
-            </button>
+              <div className="fixed bottom-4 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-2xl border border-white/15 bg-zinc-950/85 px-3 py-1.5 shadow-2xl backdrop-blur-md">
+                <button
+                  type="button"
+                  onClick={handleTogglePlay}
+                  aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                >
+                  {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
+                </button>
 
-            <button
-              type="button"
-              onClick={() => setShowInstagramGuides((g) => !g)}
-              title="Guias Instagram"
-              className={`flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition shrink-0 whitespace-nowrap ${
-                showInstagramGuides
-                  ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
-                  : 'bg-zinc-900 text-zinc-300 border border-white/10 hover:text-white'
-              }`}
-            >
-              <Grid className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Guias Instagram</span>
-              <span className="sm:hidden">Guias</span>
-            </button>
-          </div>
+                <span className="font-mono-tabular text-xs font-medium text-zinc-200 whitespace-nowrap px-1">
+                  {formatClock(currentTime)} / {formatClock(state.durationSec)}
+                </span>
+
+                {hasActiveAudio && (
+                  <button
+                    type="button"
+                    onClick={() => setIsMuted((m) => !m)}
+                    title={isMuted ? 'Ativar áudio' : 'Silenciar'}
+                    aria-label="Alternar áudio"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-zinc-300 hover:text-white border border-white/10 transition"
+                  >
+                    {isMuted ? (
+                      <VolumeX className="h-3.5 w-3.5" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            /* PLAYBACK & SAFE-GUIDE BAR */
+            <div className="mt-2.5 flex w-full max-w-[490px] shrink-0 items-center gap-1.5 sm:gap-2 rounded-xl border border-white/10 bg-[#111114] px-2 sm:px-2.5 py-1.5">
+              <button
+                type="button"
+                onClick={handleTogglePlay}
+                aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+              >
+                {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
+              </button>
+
+              <input
+                type="range"
+                min={0}
+                max={state.durationSec}
+                step={0.05}
+                value={currentTime}
+                onChange={(e) => {
+                  setIsPlaying(false);
+                  setCurrentTime(Number.parseFloat(e.target.value));
+                }}
+                aria-label="Linha do tempo"
+                className="studio-slider flex-1 min-w-[48px]"
+              />
+
+              <span className="font-mono-tabular text-[11px] font-medium text-zinc-300 whitespace-nowrap shrink-0">
+                {formatClock(currentTime)} / {formatClock(state.durationSec)}
+              </span>
+
+              {hasActiveAudio && (
+                <button
+                  type="button"
+                  onClick={() => setIsMuted((m) => !m)}
+                  title={isMuted ? 'Ativar áudio' : 'Silenciar'}
+                  aria-label="Alternar áudio"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-zinc-300 hover:text-white border border-white/10 transition"
+                >
+                  {isMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleCenterMedia}
+                title="Centralizar fundo"
+                aria-label="Centralizar fundo"
+                className="hidden sm:flex h-8 items-center gap-1 rounded-lg bg-zinc-900 px-2 text-[11px] font-medium text-zinc-300 hover:text-white border border-white/10 transition shrink-0"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Centralizar</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowInstagramGuides((g) => !g)}
+                title="Guias Instagram"
+                className={`flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition shrink-0 whitespace-nowrap ${
+                  showInstagramGuides
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
+                    : 'bg-zinc-900 text-zinc-300 border border-white/10 hover:text-white'
+                }`}
+              >
+                <Grid className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Guias Instagram</span>
+                <span className="sm:hidden">Guias</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedOverlay(null);
+                  setIsFullscreenPreview(true);
+                }}
+                title="Tela Cheia"
+                aria-label="Tela Cheia"
+                className="flex h-8 items-center gap-1 rounded-lg bg-zinc-900 px-2 text-[11px] font-medium text-zinc-300 border border-white/10 hover:text-white hover:border-white/25 transition shrink-0 whitespace-nowrap"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Tela Cheia</span>
+              </button>
+            </div>
+          )}
         </main>
 
-        {/* MOBILE BOTTOM COMPACT DRAWER (< lg) */}
-        <section className="lg:hidden shrink-0 border-t border-white/10 bg-[#111114] rounded-t-2xl flex flex-col">
-          {/* Drawer Expand Bar + 5 Thumb Tabs */}
-          <div className="flex items-center gap-1.5 px-2 pt-2 pb-1.5 border-b border-white/8">
-            <div className="grid flex-1 grid-cols-5 gap-0.5 rounded-full bg-zinc-950 p-1 border border-white/10">
-              {tabs.map((tab) => {
-                const active = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`flex h-9 items-center justify-center gap-1 rounded-full px-1 text-[10px] sm:text-[11px] font-semibold transition whitespace-nowrap ${
-                      active ? 'bg-[#DC2626] text-white' : 'text-zinc-400 hover:text-zinc-100'
-                    }`}
-                  >
-                    {tab.icon}
-                    <span>{tab.label}</span>
-                  </button>
-                );
-              })}
+        {/* MOBILE BOTTOM COMPACT DRAWER (< lg, hidden in fullscreen preview) */}
+        {!isFullscreenPreview && (
+          <section className="lg:hidden shrink-0 border-t border-white/10 bg-[#111114] rounded-t-2xl flex flex-col">
+            {/* Drawer Collapse/Expand Bar + 5 Thumb Tabs */}
+            <div
+              className={`flex items-center gap-1.5 px-2 pt-2 pb-1.5 ${
+                mobileDrawerCollapsed ? '' : 'border-b border-white/8'
+              }`}
+            >
+              <div className="grid flex-1 grid-cols-5 gap-0.5 rounded-full bg-zinc-950 p-1 border border-white/10">
+                {tabs.map((tab) => {
+                  const active = activeTab === tab.id && !mobileDrawerCollapsed;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(tab.id);
+                        setMobileDrawerCollapsed(false);
+                      }}
+                      className={`flex h-9 items-center justify-center gap-1 rounded-full px-1 text-[10px] sm:text-[11px] font-semibold transition whitespace-nowrap ${
+                        active ? 'bg-[#DC2626] text-white' : 'text-zinc-400 hover:text-zinc-100'
+                      }`}
+                    >
+                      {tab.icon}
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setMobileDrawerCollapsed((v) => !v)}
+                aria-label={mobileDrawerCollapsed ? 'Expandir menu inferior' : 'Recolher menu inferior'}
+                title={mobileDrawerCollapsed ? 'Expandir menu inferior' : 'Recolher menu inferior'}
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-900 text-zinc-300 hover:text-white"
+              >
+                {mobileDrawerCollapsed ? (
+                  <ChevronUp className="h-4 w-4" />
+                ) : (
+                  <ChevronDown className="h-4 w-4" />
+                )}
+              </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setMobileDrawerExpanded((v) => !v)}
-              aria-label={mobileDrawerExpanded ? 'Recolher painel' : 'Expandir painel'}
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-900 text-zinc-300"
+            <div
+              className={`studio-scroll overflow-y-auto transition-all duration-200 ${
+                mobileDrawerCollapsed
+                  ? 'h-0 py-0 px-3.5 overflow-hidden opacity-0 pointer-events-none'
+                  : 'h-[31dvh] px-3.5 py-3 opacity-100'
+              }`}
             >
-              {mobileDrawerExpanded ? (
-                <ChevronDown className="h-4 w-4" />
-              ) : (
-                <ChevronUp className="h-4 w-4" />
-              )}
-            </button>
-          </div>
-
-          <div
-            className={`studio-scroll overflow-y-auto px-3.5 py-3 transition-all duration-200 ${
-              mobileDrawerExpanded ? 'h-[48dvh]' : 'h-[25dvh]'
-            }`}
-          >
-            {panelsElement}
-          </div>
-        </section>
+              {panelsElement}
+              <div className="mt-5 border-t border-white/8 pt-3 pb-1 text-center text-[11px] font-medium text-zinc-500">
+                Desenvolvido por Márlon Zill · PitStop-Sports
+              </div>
+            </div>
+          </section>
+        )}
       </div>
 
       {/* EXPORT VIDEO PROGRESS MODAL */}

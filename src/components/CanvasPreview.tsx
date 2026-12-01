@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { EyeOff, Layers, Minus, Plus } from 'lucide-react';
 import type { OverlayId, OverlayRect, StudioState } from '../types/studio';
 import { CANVAS_H, CANVAS_W, getOverlayRect, renderStudioFrame } from '../utils/canvasRenderer';
@@ -9,6 +9,7 @@ interface CanvasPreviewProps {
   isPlaying: boolean;
   selectedOverlay: OverlayId | null;
   showInstagramGuides: boolean;
+  isFullscreen?: boolean;
   mediaEl: HTMLImageElement | HTMLVideoElement | null;
   logoEl: HTMLImageElement | null;
   onSelectOverlay: (id: OverlayId | null) => void;
@@ -21,11 +22,11 @@ interface CanvasPreviewProps {
 }
 
 const OVERLAY_LABELS: Record<OverlayId, string> = {
-  eventHeader: 'Cabeçalho',
-  minimap: 'Minimapa',
-  stageStats: 'Especial & Média',
-  crewBadge: 'Dupla & Pódio',
-  elevationChart: 'Altimetria',
+  eventHeader: 'Topo',
+  minimap: 'Mapa',
+  stageStats: 'Especial',
+  crewBadge: 'Pódio',
+  elevationChart: 'Perfil',
 };
 
 export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
@@ -34,6 +35,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   isPlaying,
   selectedOverlay,
   showInstagramGuides,
+  isFullscreen = false,
   mediaEl,
   logoEl,
   onSelectOverlay,
@@ -45,8 +47,10 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   onZoomMedia,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const rectsRef = useRef<OverlayRect[]>([]);
+  const [fitSize, setFitSize] = useState<{ width: number; height: number } | null>(null);
 
   // Latest render inputs ref for one-shot font-ready re-paint
   const latestRenderRef = useRef({ state, currentTime, mediaEl, logoEl });
@@ -91,6 +95,27 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     };
   }, []);
 
+  // Fit 9:16 canvas tightly to available parent stage (expands smoothly when drawer collapses or fullscreen activates)
+  useEffect(() => {
+    const el = stageWrapRef.current;
+    if (!el) return;
+
+    const computeSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const w = Math.max(120, Math.floor(Math.min(rect.width, (rect.height * 9) / 16)));
+      const h = Math.floor((w * 16) / 9);
+      setFitSize((prev) =>
+        prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }
+      );
+    };
+
+    computeSize();
+    const observer = new ResizeObserver(computeSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   const toCanvasCoords = (clientX: number, clientY: number) => {
     const el = containerRef.current;
     if (!el) return { cx: 0, cy: 0 };
@@ -119,6 +144,12 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
         initialDist: Math.max(dist, 1),
         initialZoom: state.media.zoom,
       };
+      return;
+    }
+
+    if (isFullscreen) {
+      onSelectOverlay(null);
+      dragMode.current = { type: 'none' };
       return;
     }
 
@@ -205,25 +236,38 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     onZoomMedia(Number(nextZoom.toFixed(2)));
   };
 
-  const selectedRect = selectedOverlay ? getOverlayRect(selectedOverlay, state) : null;
-  const selectedTransform = selectedOverlay ? state.overlays[selectedOverlay] : null;
+  const selectedRect =
+    !isFullscreen && selectedOverlay ? getOverlayRect(selectedOverlay, state) : null;
+  const selectedTransform =
+    !isFullscreen && selectedOverlay ? state.overlays[selectedOverlay] : null;
 
   return (
     <div
-      ref={containerRef}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
-      onWheel={handleWheel}
-      className="relative aspect-[9/16] h-full w-auto max-w-full select-none overflow-hidden rounded-2xl border border-white/10 bg-[#09090B] shadow-2xl shadow-black/70 touch-none cursor-grab active:cursor-grabbing"
+      ref={stageWrapRef}
+      className="flex h-full w-full min-h-0 min-w-0 items-center justify-center"
     >
-      <canvas
-        ref={canvasRef}
-        width={CANVAS_W}
-        height={CANVAS_H}
-        className="block h-full w-full pointer-events-none"
-      />
+      <div
+        ref={containerRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onWheel={handleWheel}
+        style={
+          fitSize
+            ? { width: `${fitSize.width}px`, height: `${fitSize.height}px` }
+            : undefined
+        }
+        className={`relative aspect-[9/16] select-none overflow-hidden rounded-2xl border border-white/10 bg-[#09090B] shadow-2xl shadow-black/70 touch-none ${
+          fitSize ? '' : 'h-full w-auto max-w-full'
+        } ${isFullscreen ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'}`}
+      >
+        <canvas
+          ref={canvasRef}
+          width={CANVAS_W}
+          height={CANVAS_H}
+          className="block h-full w-full pointer-events-none"
+        />
 
       {/* Instagram Reels Safe-Zone Guides (never exported) */}
       {showInstagramGuides && (
@@ -270,17 +314,17 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
 
           <div
             data-floating-toolbar="true"
-            className="absolute z-30 flex items-center gap-1 rounded-xl border border-white/15 bg-zinc-950/95 p-1 shadow-xl backdrop-blur-md"
+            className="absolute z-30 flex max-w-[calc(100%-8px)] items-center gap-0.5 sm:gap-1 rounded-xl border border-white/15 bg-zinc-950/95 p-0.5 sm:p-1 shadow-xl backdrop-blur-md"
             style={{
               left: '50%',
               transform: 'translateX(-50%)',
               top:
                 selectedRect.y / CANVAS_H > 0.22
-                  ? `calc(${(selectedRect.y / CANVAS_H) * 100}% - 44px)`
-                  : `calc(${((selectedRect.y + selectedRect.height) / CANVAS_H) * 100}% + 8px)`,
+                  ? `max(6px, calc(${(selectedRect.y / CANVAS_H) * 100}% - 40px))`
+                  : `min(calc(100% - 40px), calc(${((selectedRect.y + selectedRect.height) / CANVAS_H) * 100}% + 6px))`,
             }}
           >
-            <span className="px-2 text-[11px] font-semibold text-zinc-300 whitespace-nowrap shrink-0">
+            <span className="px-1 sm:px-1.5 text-[10px] sm:text-[11px] font-semibold text-zinc-300 whitespace-nowrap truncate max-w-[54px] sm:max-w-none">
               {OVERLAY_LABELS[selectedOverlay]}
             </span>
 
@@ -289,9 +333,9 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
               onClick={() => onResizeOverlay(selectedOverlay, -0.1)}
               title="Diminuir"
               aria-label="Diminuir"
-              className="flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-800/90 text-zinc-100 hover:bg-zinc-700 active:scale-95 transition"
+              className="flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-800/90 text-zinc-100 hover:bg-zinc-700 active:scale-95 transition"
             >
-              <Minus className="h-3.5 w-3.5" />
+              <Minus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
             </button>
 
             <button
@@ -299,18 +343,18 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
               onClick={() => onResizeOverlay(selectedOverlay, 0.1)}
               title="Aumentar"
               aria-label="Aumentar"
-              className="flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-800/90 text-zinc-100 hover:bg-zinc-700 active:scale-95 transition"
+              className="flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-800/90 text-zinc-100 hover:bg-zinc-700 active:scale-95 transition"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
             </button>
 
             <button
               type="button"
               onClick={() => onToggleOverlayBg(selectedOverlay)}
               title="Alternar estilo de fundo"
-              className="flex h-8 items-center gap-1 rounded-lg bg-zinc-800/90 px-2.5 text-[11px] font-medium text-zinc-100 hover:bg-zinc-700 active:scale-95 transition whitespace-nowrap shrink-0"
+              className="flex h-7 sm:h-8 shrink-0 items-center gap-1 rounded-lg bg-zinc-800/90 px-1.5 sm:px-2.5 text-[10px] sm:text-[11px] font-medium text-zinc-100 hover:bg-zinc-700 active:scale-95 transition whitespace-nowrap"
             >
-              <Layers className="h-3.5 w-3.5 text-[#DC2626]" />
+              <Layers className="h-3 w-3 sm:h-3.5 sm:w-3.5 text-[#DC2626]" />
               <span>{selectedTransform.bgStyle === 'card' ? 'Card' : 'Limpo'}</span>
             </button>
 
@@ -319,13 +363,14 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
               onClick={() => onHideOverlay(selectedOverlay)}
               title="Ocultar card"
               aria-label="Ocultar card"
-              className="flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-800/90 text-zinc-300 hover:bg-[#DC2626] hover:text-white active:scale-95 transition"
+              className="flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-800/90 text-zinc-300 hover:bg-[#DC2626] hover:text-white active:scale-95 transition"
             >
-              <EyeOff className="h-3.5 w-3.5" />
+              <EyeOff className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
             </button>
           </div>
         </>
       )}
+      </div>
     </div>
   );
 };

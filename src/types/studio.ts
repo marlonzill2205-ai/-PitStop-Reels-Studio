@@ -104,6 +104,17 @@ export interface StageStatsConfig {
   showAvgSpeed: boolean;
 }
 
+export type CrewFlagId =
+  | 'none'
+  | 'br'
+  | 'rs'
+  | 'ar'
+  | 'uy'
+  | 'py'
+  | 'cl'
+  | 'pt'
+  | 'it';
+
 export interface CrewBadgeConfig {
   carNumber: string;
   driver: string;
@@ -112,6 +123,8 @@ export interface CrewBadgeConfig {
   instagram: string;
   placement: string; // '' | '1º' | '2º' | '3º' | custom
   category: string;
+  flag: CrewFlagId;
+  carModel: string;
 }
 
 export interface EventHeaderConfig {

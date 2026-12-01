@@ -1,4 +1,5 @@
 import type {
+  CrewFlagId,
   OverlayId,
   OverlayRect,
   OverlayStyle,
@@ -332,7 +333,28 @@ function drawDefaultMotorsportCrest(
   ctx.restore();
 }
 
-function drawCompassIcon(
+function chamferedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  cut: number
+) {
+  const c = Math.min(cut, w / 3, h / 3);
+  ctx.beginPath();
+  ctx.moveTo(x + c, y);
+  ctx.lineTo(x + w - c, y);
+  ctx.lineTo(x + w, y + c);
+  ctx.lineTo(x + w, y + h - c);
+  ctx.lineTo(x + w - c, y + h);
+  ctx.lineTo(x + c, y + h);
+  ctx.lineTo(x, y + h - c);
+  ctx.lineTo(x, y + c);
+  ctx.closePath();
+}
+
+function drawSteeringWheelIcon(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
@@ -341,37 +363,227 @@ function drawCompassIcon(
   ctx.save();
   ctx.translate(cx, cy);
 
-  // Outer dial ring
+  // Outer wheel rim
   ctx.beginPath();
   ctx.arc(0, 0, radius, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(228, 228, 231, 0.72)';
-  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = '#E4E4E7';
+  ctx.lineWidth = 2.2;
   ctx.stroke();
 
-  // North/South angled needle
-  ctx.rotate(Math.PI / 5);
+  // Red 12-o'clock motorsport center stripe
   ctx.beginPath();
-  ctx.moveTo(0, -radius * 0.68);
-  ctx.lineTo(radius * 0.28, 0);
-  ctx.lineTo(-radius * 0.28, 0);
-  ctx.closePath();
-  ctx.fillStyle = '#EF4444';
+  ctx.arc(0, 0, radius, -Math.PI / 2 - 0.3, -Math.PI / 2 + 0.3);
+  ctx.strokeStyle = '#DC2626';
+  ctx.lineWidth = 2.8;
+  ctx.stroke();
+
+  // 3 steering spokes
+  ctx.strokeStyle = '#D4D4D8';
+  ctx.lineWidth = 2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-radius * 0.82, 0);
+  ctx.lineTo(radius * 0.82, 0);
+  ctx.moveTo(0, 0);
+  ctx.lineTo(0, radius * 0.82);
+  ctx.stroke();
+
+  // Center horn/hub cap
+  ctx.beginPath();
+  ctx.arc(0, 0, radius * 0.28, 0, Math.PI * 2);
+  ctx.fillStyle = '#DC2626';
   ctx.fill();
 
+  ctx.restore();
+}
+
+function drawStopwatchIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number
+) {
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // Top crown & side pusher
+  ctx.strokeStyle = '#E4E4E7';
+  ctx.lineWidth = 1.8;
+  ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.moveTo(0, radius * 0.68);
-  ctx.lineTo(radius * 0.28, 0);
-  ctx.lineTo(-radius * 0.28, 0);
-  ctx.closePath();
-  ctx.fillStyle = '#E4E4E7';
-  ctx.fill();
+  ctx.moveTo(0, -radius * 0.92);
+  ctx.lineTo(0, -radius * 1.28);
+  ctx.moveTo(-radius * 0.28, -radius * 1.28);
+  ctx.lineTo(radius * 0.28, -radius * 1.28);
+  ctx.moveTo(radius * 0.68, -radius * 0.68);
+  ctx.lineTo(radius * 0.96, -radius * 0.96);
+  ctx.stroke();
+
+  // Watch body bezel
+  ctx.beginPath();
+  ctx.arc(0, radius * 0.08, radius * 0.88, 0, Math.PI * 2);
+  ctx.strokeStyle = '#E4E4E7';
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+
+  // Red sweep hand
+  ctx.beginPath();
+  ctx.moveTo(0, radius * 0.08);
+  ctx.lineTo(radius * 0.48, -radius * 0.34);
+  ctx.strokeStyle = '#EF4444';
+  ctx.lineWidth = 2;
+  ctx.stroke();
 
   // Center pivot
   ctx.beginPath();
-  ctx.arc(0, 0, 1.8, 0, Math.PI * 2);
-  ctx.fillStyle = '#09090B';
+  ctx.arc(0, radius * 0.08, 1.7, 0, Math.PI * 2);
+  ctx.fillStyle = '#FFFFFF';
   ctx.fill();
 
+  ctx.restore();
+}
+
+function drawMiniFlag(
+  ctx: CanvasRenderingContext2D,
+  flag: CrewFlagId,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+) {
+  if (!flag || flag === 'none') return;
+
+  ctx.save();
+  roundRectPath(ctx, x, y, w, h, 2.5);
+  ctx.clip();
+
+  switch (flag) {
+    case 'br': {
+      ctx.fillStyle = '#009C3B';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = '#FFDF00';
+      ctx.beginPath();
+      ctx.moveTo(x + w / 2, y + 2);
+      ctx.lineTo(x + w - 2.5, y + h / 2);
+      ctx.lineTo(x + w / 2, y + h - 2);
+      ctx.lineTo(x + 2.5, y + h / 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#002776';
+      ctx.beginPath();
+      ctx.arc(x + w / 2, y + h / 2, h * 0.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(x + w / 2 - h * 0.24, y + h / 2 - 0.7, h * 0.48, 1.4);
+      break;
+    }
+    case 'rs': {
+      // Bandeira oficial do Rio Grande do Sul (diagonal verde / vermelho / amarelo)
+      ctx.fillStyle = '#DC2626';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = '#00923F';
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + w * 0.72, y);
+      ctx.lineTo(x, y + h * 0.85);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#FACC15';
+      ctx.beginPath();
+      ctx.moveTo(x + w, y + h);
+      ctx.lineTo(x + w * 0.28, y + h);
+      ctx.lineTo(x + w, y + h * 0.15);
+      ctx.closePath();
+      ctx.fill();
+      // Subtle center crest emblem
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.ellipse(x + w / 2, y + h / 2, w * 0.08, h * 0.17, 0, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'ar': {
+      ctx.fillStyle = '#74ACDF';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(x, y + h / 3, w, h / 3);
+      ctx.fillStyle = '#F6B40E';
+      ctx.beginPath();
+      ctx.arc(x + w / 2, y + h / 2, h * 0.14, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'uy': {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = '#0038A8';
+      const stripeH = h / 9;
+      for (let i = 1; i < 9; i += 2) {
+        ctx.fillRect(x, y + i * stripeH, w, stripeH);
+      }
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(x, y, w * 0.44, h * 0.56);
+      ctx.fillStyle = '#FCD116';
+      ctx.beginPath();
+      ctx.arc(x + w * 0.22, y + h * 0.28, h * 0.14, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'py': {
+      ctx.fillStyle = '#D52B1E';
+      ctx.fillRect(x, y, w, h / 3);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(x, y + h / 3, w, h / 3);
+      ctx.fillStyle = '#0038A8';
+      ctx.fillRect(x, y + (2 * h) / 3, w, h / 3);
+      ctx.fillStyle = '#FACC15';
+      ctx.beginPath();
+      ctx.arc(x + w / 2, y + h / 2, h * 0.12, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'cl': {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(x, y, w, h / 2);
+      ctx.fillStyle = '#D52B1E';
+      ctx.fillRect(x, y + h / 2, w, h / 2);
+      ctx.fillStyle = '#0039A6';
+      ctx.fillRect(x, y, w * 0.38, h / 2);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(x + w * 0.19, y + h * 0.25, h * 0.12, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'pt': {
+      ctx.fillStyle = '#006600';
+      ctx.fillRect(x, y, w * 0.4, h);
+      ctx.fillStyle = '#FF0000';
+      ctx.fillRect(x + w * 0.4, y, w * 0.6, h);
+      ctx.fillStyle = '#FFCC00';
+      ctx.beginPath();
+      ctx.arc(x + w * 0.4, y + h / 2, h * 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'it': {
+      ctx.fillStyle = '#009246';
+      ctx.fillRect(x, y, w / 3, h);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(x + w / 3, y, w / 3, h);
+      ctx.fillStyle = '#CE2B37';
+      ctx.fillRect(x + (2 * w) / 3, y, w / 3, h);
+      break;
+    }
+  }
+
+  ctx.restore();
+
+  ctx.save();
+  roundRectPath(ctx, x, y, w, h, 2.5);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -900,8 +1112,8 @@ export function renderStudioFrame(
     });
   }
 
-  // === OVERLAY 4: CREW BADGE & PODIUM (COMPACT WRC/TV STYLE) ===
-  placeOverlay('crewBadge', 640, 164, (w, h) => {
+  // === OVERLAY 4: CREW BADGE & PODIUM (COMPACT FIA TIMING / WRC TV STYLE) ===
+  placeOverlay('crewBadge', 640, 178, (w, h) => {
     const cfg = state.crewBadge;
     const style = state.overlays.crewBadge.bgStyle;
     drawOverlaySurface(ctx, 0, 0, w, h, style, 20);
@@ -916,77 +1128,114 @@ export function renderStudioFrame(
     const isBronze = normPlace === '3º' || normPlace === '3';
     const isTop3 = isGold || isSilver || isBronze;
 
-    // 1. Left: Sporty Car Number Plate
+    // 1. Left: Official Rally Door Plate (white high-contrast plate, red top band, chamfered border)
     const plateX = 18;
     const plateY = 18;
-    const plateW = 104;
+    const plateW = 108;
     const plateH = h - 36;
+    const plateCut = 12;
 
     ctx.save();
     resetShadow(ctx);
-    roundRectPath(ctx, plateX, plateY, plateW, plateH, 16);
-    const plateGrad = ctx.createLinearGradient(plateX, plateY, plateX + plateW, plateY + plateH);
-    plateGrad.addColorStop(0, '#EF4444');
-    plateGrad.addColorStop(1, '#B91C1C');
+    chamferedRectPath(ctx, plateX, plateY, plateW, plateH, plateCut);
+    const plateGrad = ctx.createLinearGradient(plateX, plateY, plateX, plateY + plateH);
+    plateGrad.addColorStop(0, '#FFFFFF');
+    plateGrad.addColorStop(1, '#E4E4E7');
     ctx.fillStyle = plateGrad;
     ctx.fill();
 
-    // Diagonal racing gloss inside plate
+    // Red top header band ("CAR · Nº") inside clipped chamfered plate
     ctx.save();
-    roundRectPath(ctx, plateX, plateY, plateW, plateH, 16);
+    chamferedRectPath(ctx, plateX, plateY, plateW, plateH, plateCut);
     ctx.clip();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
-    ctx.beginPath();
-    ctx.moveTo(plateX + plateW * 0.35, plateY);
-    ctx.lineTo(plateX + plateW, plateY);
-    ctx.lineTo(plateX + plateW * 0.55, plateY + plateH);
-    ctx.lineTo(plateX + plateW * 0.15, plateY + plateH);
-    ctx.closePath();
-    ctx.fill();
+
+    const bandGrad = ctx.createLinearGradient(plateX, plateY, plateX + plateW, plateY + 30);
+    bandGrad.addColorStop(0, '#DC2626');
+    bandGrad.addColorStop(1, '#B91C1C');
+    ctx.fillStyle = bandGrad;
+    ctx.fillRect(plateX, plateY, plateW, 30);
+
+    // Subtle dark hairline under red header band
+    ctx.fillStyle = '#18181B';
+    ctx.fillRect(plateX, plateY + 30, plateW, 2);
+
+    // Subtle corner technical tick marks at bottom
+    ctx.fillStyle = 'rgba(24, 24, 27, 0.25)';
+    ctx.fillRect(plateX + 12, plateY + plateH - 7, 14, 2);
+    ctx.fillRect(plateX + plateW - 26, plateY + plateH - 7, 14, 2);
     ctx.restore();
 
-    // Sporty outer border
-    roundRectPath(ctx, plateX, plateY, plateW, plateH, 16);
-    ctx.lineWidth = 2.2;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
+    // Chamfered technical outer border
+    chamferedRectPath(ctx, plateX, plateY, plateW, plateH, plateCut);
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
     ctx.stroke();
 
     ctx.font = `800 13px ${FONT_SANS}`;
-    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.fillStyle = '#FFFFFF';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    ctx.fillText('CARRO', plateX + plateW / 2, plateY + 13);
+    ctx.fillText('CAR · Nº', plateX + plateW / 2, plateY + 8);
 
-    ctx.font = `800 66px ${FONT_DISPLAY}`;
-    ctx.fillStyle = '#FFFFFF';
+    ctx.font = `800 76px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#09090B';
     ctx.fillText(
       truncateText(ctx, cfg.carNumber || '00', plateW - 14),
       plateX + plateW / 2,
-      plateY + 38
+      plateY + 42
     );
     ctx.restore();
 
-    // 2. Center: Driver, Co-Driver (with compass icon), and Clean Footer (Team + @Instagram)
-    const infoX = plateX + plateW + 20;
+    // 2. Center: Flags + Steering Wheel (Driver) / Stopwatch (Co-Driver) + FIA Timing Car Model
+    const infoX = plateX + plateW + 18;
     const sealW = 132;
     const podiumReserve = hasPlacement ? sealW + 34 : 24;
     const infoMaxW = w - infoX - podiumReserve;
 
+    const flagId = cfg.flag || 'none';
+    const hasFlag = flagId !== 'none';
+    const flagW = 24;
+    const flagH = 16;
+
     ctx.textBaseline = 'top';
+
+    // Driver row: [Flag] + [Steering Wheel] + Driver Name
+    if (hasFlag) {
+      drawMiniFlag(ctx, flagId, infoX, 24, flagW, flagH);
+    }
+    const driverIconX = (hasFlag ? infoX + flagW + 9 : infoX) + 10;
+    drawSteeringWheelIcon(ctx, driverIconX, 32, 9.5);
+    const driverTextX = driverIconX + 16;
+
     ctx.font = `800 35px ${FONT_DISPLAY}`;
     ctx.fillStyle = '#FFFFFF';
-    ctx.fillText(truncateText(ctx, cfg.driver || 'Piloto', infoMaxW), infoX, 20);
+    ctx.fillText(
+      truncateText(ctx, cfg.driver || 'Piloto', infoMaxW - (driverTextX - infoX)),
+      driverTextX,
+      15
+    );
 
-    // Compass / pacenote icon + Co-driver
-    drawCompassIcon(ctx, infoX + 10, 74, 9.5);
-    ctx.font = `600 24px ${FONT_DISPLAY}`;
-    ctx.fillStyle = '#E4E4E7';
-    ctx.fillText(truncateText(ctx, cfg.coDriver || 'Navegador', infoMaxW - 28), infoX + 27, 62);
+    // Co-Driver row: [Flag] + [Stopwatch] + Larger Co-Driver Name
+    if (hasFlag) {
+      drawMiniFlag(ctx, flagId, infoX, 61, flagW, flagH);
+    }
+    const coDriverIconX = (hasFlag ? infoX + flagW + 9 : infoX) + 10;
+    drawStopwatchIcon(ctx, coDriverIconX, 69, 9.5);
+    const coDriverTextX = coDriverIconX + 16;
 
-    // Clean divider + footer (Team + @Instagram, no duplicated category)
+    ctx.font = `700 30px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#F4F4F5';
+    ctx.fillText(
+      truncateText(ctx, cfg.coDriver || 'Navegador', infoMaxW - (coDriverTextX - infoX)),
+      coDriverTextX,
+      54
+    );
+
+    // Divider above FIA Timing footer
     ctx.fillStyle = style === 'card' ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.35)';
-    ctx.fillRect(infoX, 104, infoMaxW, 1.5);
+    ctx.fillRect(infoX, 94, infoMaxW, 1.5);
 
+    const carModelText = (cfg.carModel || '').trim();
     const handleRaw = cfg.instagram.trim();
     const handle = handleRaw
       ? handleRaw.startsWith('@')
@@ -994,22 +1243,47 @@ export function renderStudioFrame(
         : `@${handleRaw}`
       : '';
     const teamText = cfg.team.trim();
-
     const footerParts = [teamText, handle].filter(Boolean);
     const footerFull = footerParts.join(' · ') || 'Equipe Rally';
-    const categoryWhenNoPodium = !hasPlacement ? cfg.category.trim().toUpperCase() : '';
-    const footerAvailW = categoryWhenNoPodium ? Math.max(120, infoMaxW - 120) : infoMaxW;
 
-    ctx.font = `600 19px ${FONT_SANS}`;
-    ctx.fillStyle = '#E4E4E7';
-    ctx.fillText(truncateText(ctx, footerFull, footerAvailW), infoX, 118);
+    if (carModelText) {
+      // FIA Timing condensed Car Model / Category line
+      ctx.font = `700 22px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillText(
+        truncateText(ctx, carModelText.toUpperCase(), infoMaxW),
+        infoX,
+        101
+      );
 
-    if (categoryWhenNoPodium) {
-      ctx.font = `700 16px ${FONT_MONO}`;
-      ctx.fillStyle = '#FCA5A5';
-      ctx.textAlign = 'right';
-      ctx.fillText(truncateText(ctx, categoryWhenNoPodium, 110), w - 22, 120);
-      ctx.textAlign = 'left';
+      const categoryWhenNoPodium = !hasPlacement ? cfg.category.trim().toUpperCase() : '';
+      const teamAvailW = categoryWhenNoPodium ? Math.max(110, infoMaxW - 115) : infoMaxW;
+      ctx.font = `600 17px ${FONT_SANS}`;
+      ctx.fillStyle = '#D4D4D8';
+      ctx.fillText(truncateText(ctx, footerFull, teamAvailW), infoX, 133);
+
+      if (categoryWhenNoPodium) {
+        ctx.font = `700 16px ${FONT_MONO}`;
+        ctx.fillStyle = '#FCA5A5';
+        ctx.textAlign = 'right';
+        ctx.fillText(truncateText(ctx, categoryWhenNoPodium, 108), w - 22, 134);
+        ctx.textAlign = 'left';
+      }
+    } else {
+      const categoryWhenNoPodium = !hasPlacement ? cfg.category.trim().toUpperCase() : '';
+      const footerAvailW = categoryWhenNoPodium ? Math.max(120, infoMaxW - 120) : infoMaxW;
+
+      ctx.font = `600 19px ${FONT_SANS}`;
+      ctx.fillStyle = '#E4E4E7';
+      ctx.fillText(truncateText(ctx, footerFull, footerAvailW), infoX, 114);
+
+      if (categoryWhenNoPodium) {
+        ctx.font = `700 16px ${FONT_MONO}`;
+        ctx.fillStyle = '#FCA5A5';
+        ctx.textAlign = 'right';
+        ctx.fillText(truncateText(ctx, categoryWhenNoPodium, 110), w - 22, 115);
+        ctx.textAlign = 'left';
+      }
     }
 
     // 3. Right: Sleek Vertical Metallic Translucent Podium Seal
@@ -1077,11 +1351,11 @@ export function renderStudioFrame(
         // Radial glow behind trophy
         const glowGrad = ctx.createRadialGradient(
           sealCenterX,
-          sealY + 30,
+          sealY + 34,
           2,
           sealCenterX,
-          sealY + 30,
-          36
+          sealY + 34,
+          38
         );
         glowGrad.addColorStop(
           0,
@@ -1094,7 +1368,7 @@ export function renderStudioFrame(
         glowGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
         ctx.fillStyle = glowGrad;
         ctx.beginPath();
-        ctx.arc(sealCenterX, sealY + 30, 36, 0, Math.PI * 2);
+        ctx.arc(sealCenterX, sealY + 34, 38, 0, Math.PI * 2);
         ctx.fill();
 
         ctx.save();
@@ -1103,39 +1377,39 @@ export function renderStudioFrame(
         drawMetallicTrophy(
           ctx,
           sealCenterX,
-          sealY + 31,
-          38,
+          sealY + 34,
+          40,
           isGold ? 'gold' : isSilver ? 'silver' : 'bronze'
         );
         ctx.restore();
 
-        ctx.font = `800 38px ${FONT_DISPLAY}`;
+        ctx.font = `800 40px ${FONT_DISPLAY}`;
         ctx.fillStyle = accentColor;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillText(normPlace, sealCenterX, sealY + 55);
+        ctx.fillText(normPlace, sealCenterX, sealY + 60);
       } else {
         ctx.font = `700 13px ${FONT_SANS}`;
         ctx.fillStyle = '#D4D4D8';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillText('POSIÇÃO', sealCenterX, sealY + 18);
+        ctx.fillText('POSIÇÃO', sealCenterX, sealY + 22);
 
-        ctx.font = `800 44px ${FONT_DISPLAY}`;
+        ctx.font = `800 46px ${FONT_DISPLAY}`;
         ctx.fillStyle = '#FFFFFF';
-        ctx.fillText(truncateText(ctx, normPlace, sealW - 16), sealCenterX, sealY + 38);
+        ctx.fillText(truncateText(ctx, normPlace, sealW - 16), sealCenterX, sealY + 42);
       }
 
       // Subtle divider + placement label right below ("GERAL", "RALLY 5", etc.)
       ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
-      ctx.fillRect(sealX + 18, sealY + 97, sealW - 36, 1.2);
+      ctx.fillRect(sealX + 18, sealY + 108, sealW - 36, 1.2);
 
       const placementTag = (cfg.category.trim() || 'GERAL').toUpperCase();
-      ctx.font = `700 14px ${FONT_MONO}`;
+      ctx.font = `700 15px ${FONT_MONO}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillText(truncateText(ctx, placementTag, sealW - 18), sealCenterX, sealY + 104);
+      ctx.fillText(truncateText(ctx, placementTag, sealW - 18), sealCenterX, sealY + 116);
 
       ctx.restore();
     }
@@ -1293,7 +1567,7 @@ export function getOverlayRect(id: OverlayId, state: StudioState): OverlayRect |
     }
     case 'crewBadge':
       baseW = 640;
-      baseH = 164;
+      baseH = 178;
       break;
     case 'elevationChart':
       baseW = 940;

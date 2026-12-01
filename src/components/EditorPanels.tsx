@@ -29,6 +29,7 @@ import type {
   AudioConfig,
   AudioTrackId,
   CrewBadgeConfig,
+  CrewFlagId,
   EventHeaderConfig,
   LayoutPresetId,
   MinimapConfig,
@@ -42,6 +43,7 @@ import { BUILTIN_AUDIO_TRACKS } from '../utils/audioEngine';
 import { VISUAL_FILTERS } from '../utils/canvasFilters';
 import { calculateAvgSpeedKmh } from '../utils/kmlParser';
 import { LAYOUT_PRESETS } from '../utils/layoutPresets';
+import { CREW_FLAG_OPTIONS } from '../utils/storage';
 
 export type StudioTab = 'pista' | 'midia' | 'cards' | 'minimapa' | 'audio';
 
@@ -991,6 +993,41 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                 onChange={(e) => onUpdateCrewBadge({ coDriver: e.target.value })}
                 placeholder="Nome do Navegador"
                 className="w-full h-9 rounded-lg border border-white/10 bg-zinc-950 px-2.5 text-sm text-white focus:border-[#DC2626] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] text-zinc-400 mb-1">Bandeira</label>
+              <div className="relative">
+                <select
+                  aria-label="Selecionar Bandeira"
+                  value={state.crewBadge.flag || 'none'}
+                  onChange={(e) =>
+                    onUpdateCrewBadge({ flag: e.target.value as CrewFlagId })
+                  }
+                  className="w-full h-9 appearance-none rounded-lg border border-white/10 bg-zinc-950 pl-2.5 pr-7 text-xs font-medium text-white focus:border-[#DC2626] focus:outline-none cursor-pointer"
+                >
+                  {CREW_FLAG_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id} className="bg-zinc-950 text-white">
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-400" />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] text-zinc-400 mb-1">
+                Modelo / Categoria do Carro
+              </label>
+              <input
+                type="text"
+                value={state.crewBadge.carModel}
+                onChange={(e) => onUpdateCrewBadge({ carModel: e.target.value })}
+                placeholder="Peugeot 208 Rally4"
+                className="w-full h-9 rounded-lg border border-white/10 bg-zinc-950 px-2.5 text-sm text-white placeholder-zinc-500 focus:border-[#DC2626] focus:outline-none"
               />
             </div>
           </div>
