@@ -1,127 +1,230 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Camera,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
+  Eye,
   Film,
   Grid,
   Home,
-  Layers,
   Map as MapIcon,
   Maximize2,
-  Minimize2,
-  Music,
   Pause,
   Play,
+  Redo2,
   RotateCcw,
   Route,
+  Scissors,
   SlidersHorizontal,
+  Type,
+  Undo2,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import { CanvasPreview } from './components/CanvasPreview';
-import { EditorPanels, type StudioTab } from './components/EditorPanels';
+import { CanvasPreview, ELEMENT_LABELS } from './components/CanvasPreview';
+import {
+  EditorPanels,
+  type FocusedAccordionRequest,
+  type StudioTab,
+} from './components/EditorPanels';
 import { HomeScreen } from './components/HomeScreen';
+import { TimelineStudio } from './components/TimelineStudio';
 import type {
-  AudioConfig,
-  AudioTrackId,
+  BroadcastBarConfig,
   CrewBadgeConfig,
+  EnterAnimationType,
   EventHeaderConfig,
+  EventWatermarkConfig,
+  ExitAnimationType,
+  FreeTextItem,
+  GpsLocationConfig,
+  InterviewHeadlineConfig,
   LayoutPresetId,
+  LoopAnimationType,
+  MainMenuStep,
   MinimapConfig,
   OverlayId,
+  OverlayTransform,
   RallyStage,
+  SavedCrewProfile,
+  SelectedElement,
+  StageIntroConfig,
+  StageScheduleConfig,
   StageStatsConfig,
   StudioState,
+  TimelineClip,
 } from './types/studio';
-import { LiveAudioController } from './utils/audioEngine';
+import {
+  deleteOfflineDraft,
+  duplicateOfflineDraft,
+  exportPitstopBackupFile,
+  hydrateStudioStateFromOffline,
+  listOfflineDrafts,
+  parsePitstopBackupFile,
+  saveOfflineDraft,
+  type OfflineDraftItem,
+} from './utils/draftsStorage';
 import { enrichStageElevation } from './utils/elevation';
 import { exportPng1080x1920, exportVerticalVideo } from './utils/exporter';
 import { parseKmlDocument, SAMPLE_RALLY_KML } from './utils/kmlParser';
 import { applyLayoutPreset } from './utils/layoutPresets';
 import {
+  DEFAULT_CREW_BADGE,
+  DEFAULT_EVENT_WATERMARK,
   hasSavedStudioSession,
+  loadActiveCrewProfileId,
   loadCrewProfileCache,
+  loadCrewProfiles,
+  loadEventWatermarkCache,
   loadStudioSessionCache,
+  normalizeCrewBadge,
+  saveActiveCrewProfileId,
   saveCrewProfileCache,
+  saveCrewProfiles,
+  saveEventWatermarkCache,
   saveStudioSessionCache,
 } from './utils/storage';
+import { getTotalTimelineDuration, resolveClipAtTime } from './utils/timeline';
+import { fileToCompactDataUrl, generateProcessedWatermarkCanvas } from './utils/watermarkProcessor';
 
 const DEFAULT_RALLY_IMAGE = '/src/assets/images/rally_stage_default_1796150577751.jpg';
 const DEFAULT_HEADER_TITLE = 'RALLY DA SERRA GAÚCHA';
 const DEFAULT_HEADER_SUBTITLE = 'Bento Gonçalves · RS · Etapa Oficial';
 
-function buildInitialState(): StudioState {
-  const { documentName, stages: initialStages } = parseKmlDocument(SAMPLE_RALLY_KML);
+function formatClock(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function makeClip(
+  partial: Partial<TimelineClip> & Pick<TimelineClip, 'type' | 'src' | 'fileName'>
+): TimelineClip {
+  const rawDur = partial.rawDuration ?? (partial.type === 'image' ? 5 : 10);
+  return {
+    id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    type: partial.type,
+    src: partial.src,
+    fileName: partial.fileName,
+    rawDuration: rawDur,
+    trimStart: partial.trimStart ?? 0,
+    trimEnd: partial.trimEnd ?? rawDur,
+    speed: partial.speed ?? 1,
+    transitionIn: partial.transitionIn ?? 'cut',
+    volume: partial.volume ?? 1,
+    panX: partial.panX ?? 0,
+    panY: partial.panY ?? 0,
+    zoom: partial.zoom ?? 1,
+    kenBurns: partial.kenBurns ?? partial.type === 'image',
+  };
+}
+
+function createDefaultFreeText(index: number): FreeTextItem {
+  return {
+    id: `txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    text:
+      index === 0
+        ? 'VAMOS PRA CIMA!'
+        : index === 1
+        ? 'PÉ EMBAIXO'
+        : index === 2
+        ? 'ESPECIAL COMPLETA'
+        : index === 3
+        ? 'FLAT OUT!'
+        : 'ONBOARD RALLY',
+    color: '#FFFFFF',
+    style: 'red-banner',
+    font: 'condensed',
+    startTime: 0,
+    endTime: null,
+    enterAnimation: 'slide',
+    loopAnimation: 'none',
+    exitAnimation: 'none',
+    x: 0.5,
+    y: 0.3 + (index % 4) * 0.09,
+    scale: 1,
+    visible: true,
+  };
+}
+
+function makeBaseOverlay(
+  x: number,
+  y: number,
+  scale: number,
+  visible: boolean,
+  bgStyle: 'clean' | 'card',
+  enterAnimation: EnterAnimationType = 'none',
+  loopAnimation: LoopAnimationType = 'none',
+  exitAnimation: ExitAnimationType = 'none'
+): OverlayTransform {
+  return {
+    x,
+    y,
+    scale,
+    visible,
+    bgStyle,
+    startTime: 0,
+    endTime: null,
+    enterAnimation,
+    loopAnimation,
+    exitAnimation,
+  };
+}
+
+function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
+  const {
+    documentName,
+    supportLocationName,
+    supportLocationCoordsDms,
+    stages: initialStages,
+  } = parseKmlDocument(SAMPLE_RALLY_KML);
   const firstVisible =
     initialStages.find((s) => !s.isIgnoredByDefault) || initialStages[0];
 
-  const baseState: StudioState = {
+  const defaultClip = makeClip({
+    id: 'clip-default',
+    type: 'image',
+    src: DEFAULT_RALLY_IMAGE,
+    fileName: 'rally-serra-padrao.jpg',
+    rawDuration: 15,
+    trimStart: 0,
+    trimEnd: 15,
+    kenBurns: true,
+  });
+
+  const cachedWatermark = loadEventWatermarkCache();
+
+  return {
     stages: initialStages,
     activeStageId: firstVisible?.id || '',
     ignoreTransit: true,
     durationSec: 15,
+    clips: [defaultClip],
+    activeClipId: defaultClip.id,
     media: {
-      type: 'image',
-      src: DEFAULT_RALLY_IMAGE,
-      fileName: 'rally-serra-padrao.jpg',
-      panX: 0,
-      panY: 0,
-      zoom: 1,
-      kenBurns: true,
       brightness: 1,
       contrast: 1,
       vignette: 0.35,
       visualFilter: 'original',
       filterIntensity: 1,
-      originalVideoDuration: null,
-    },
-    audio: {
-      trackId: 'none',
-      countdownSfx: false,
-      engineTurboSfx: false,
-      musicVolume: 0.75,
-      videoVolume: 1,
+      backgroundMode: 'media',
+      transparentVideoBg: 'chroma-green',
     },
     overlays: {
-      eventHeader: {
-        x: 0.5,
-        y: 0.095,
-        scale: 0.96,
-        visible: true,
-        bgStyle: 'card',
-      },
-      minimap: {
-        x: 0.74,
-        y: 0.31,
-        scale: 0.95,
-        visible: true,
-        bgStyle: 'clean',
-      },
-      stageStats: {
-        x: 0.32,
-        y: 0.59,
-        scale: 0.95,
-        visible: true,
-        bgStyle: 'card',
-      },
-      crewBadge: {
-        x: 0.36,
-        y: 0.735,
-        scale: 0.96,
-        visible: true,
-        bgStyle: 'card',
-      },
-      elevationChart: {
-        x: 0.5,
-        y: 0.875,
-        scale: 0.96,
-        visible: true,
-        bgStyle: 'card',
-      },
+      eventHeader: makeBaseOverlay(0.5, 0.095, 0.96, true, 'card'),
+      minimap: makeBaseOverlay(0.74, 0.31, 0.95, true, 'clean'),
+      stageStats: makeBaseOverlay(0.32, 0.59, 0.95, true, 'card'),
+      crewBadge: makeBaseOverlay(0.35, 0.735, 0.96, true, 'card'),
+      podiumSeal: makeBaseOverlay(0.83, 0.735, 0.96, true, 'card'),
+      elevationChart: makeBaseOverlay(0.5, 0.875, 0.96, true, 'card'),
+      gpsLocation: makeBaseOverlay(0.42, 0.22, 0.95, false, 'clean', 'slide'),
+      stageSchedule: makeBaseOverlay(0.5, 0.49, 0.96, false, 'card', 'slide'),
+      stageIntro: makeBaseOverlay(0.5, 0.46, 0.94, false, 'card', 'zoom-in'),
+      broadcastBar: makeBaseOverlay(0.5, 0.88, 0.98, false, 'card', 'slide', 'none', 'slide-out'),
+      interviewHeadline: makeBaseOverlay(0.5, 0.78, 0.96, false, 'card', 'typewriter', 'none', 'fade-out'),
+      eventWatermark: makeBaseOverlay(0.8, 0.78, 0.9, true, 'clean'),
     },
     minimap: {
       color: '#DC2626',
@@ -134,25 +237,44 @@ function buildInitialState(): StudioState {
       showTime: true,
       showAvgSpeed: true,
     },
-    crewBadge: {
-      carNumber: '11',
-      driver: 'Lucas Martins',
-      coDriver: 'Rafael Souza',
-      team: 'Apex Rally Team',
-      instagram: '@martinsrally',
-      placement: '1º',
-      category: 'GERAL',
-      flag: 'br',
-      carModel: 'Peugeot 208 Rally4',
-    },
+    crewBadge: crewOverride ? normalizeCrewBadge(crewOverride) : { ...DEFAULT_CREW_BADGE },
     eventHeader: {
       title: documentName || DEFAULT_HEADER_TITLE,
       subtitle: DEFAULT_HEADER_SUBTITLE,
       logoSrc: null,
       showLogo: true,
     },
+    eventWatermark: cachedWatermark || { ...DEFAULT_EVENT_WATERMARK },
+    gpsLocation: {
+      title: supportLocationName || 'SHAKEDOWN',
+      coordsOrCity: supportLocationCoordsDms || "29°08'40.2\"S 51°29'45.6\"W",
+      dayShift: 'SEXTA-FEIRA',
+    },
+    stageSchedule: {
+      headerLabel: 'CRONOGRAMA',
+      maxItems: 6,
+    },
+    stageIntro: {
+      topBannerText: documentName || DEFAULT_HEADER_TITLE,
+      passCountText: '2 PASSAGENS',
+      lengthBadgeText: '',
+    },
+    broadcastBar: {
+      rightBlockColor: '#DC2626',
+      rightMetricMode: 'time',
+    },
+    interviewHeadline: {
+      tag: 'ENTREVISTA',
+      tagColor: '#DC2626',
+      headline: 'PILOTO ANDERSON GRAEFF PROJETA PRÓXIMA ESPECIAL',
+    },
+    freeTexts: [],
   };
+}
 
+function buildInitialState(): StudioState {
+  const baseState = buildBaseTemplateState();
+  const fallbackClip = baseState.clips[0];
   const cachedSession = loadStudioSessionCache();
   const cachedCrew = loadCrewProfileCache();
 
@@ -170,78 +292,232 @@ function buildInitialState(): StudioState {
           }))
         : baseState.stages;
 
+    const mergedOverlays = { ...baseState.overlays };
+    if (cachedSession.overlays) {
+      (Object.keys(baseState.overlays) as OverlayId[]).forEach((key) => {
+        const oldOv = cachedSession.overlays?.[key] as
+          | (Partial<OverlayTransform> & { animation?: string })
+          | undefined;
+        if (oldOv) {
+          const legacyEnter: EnterAnimationType =
+            oldOv.enterAnimation ||
+            (oldOv.animation === 'dynamic' || oldOv.animation === 'lower-third'
+              ? 'slide'
+              : baseState.overlays[key].enterAnimation);
+          const legacyExit: ExitAnimationType =
+            oldOv.exitAnimation ||
+            (oldOv.animation === 'lower-third'
+              ? 'slide-out'
+              : baseState.overlays[key].exitAnimation);
+          mergedOverlays[key] = {
+            ...baseState.overlays[key],
+            ...oldOv,
+            startTime: oldOv.startTime ?? 0,
+            endTime: oldOv.endTime ?? null,
+            enterAnimation: legacyEnter,
+            loopAnimation: oldOv.loopAnimation ?? 'none',
+            exitAnimation: legacyExit,
+          };
+        }
+      });
+    }
+
+    const mergedClips: TimelineClip[] =
+      Array.isArray(cachedSession.clips) && cachedSession.clips.length > 0
+        ? cachedSession.clips.map((c) => ({
+            ...fallbackClip,
+            ...c,
+          }))
+        : baseState.clips;
+
+    const mergedTexts: FreeTextItem[] = Array.isArray(cachedSession.freeTexts)
+      ? cachedSession.freeTexts.map((t) => {
+          const legacy = t as FreeTextItem & { animation?: string; exitMidway?: boolean };
+          return {
+            ...createDefaultFreeText(0),
+            ...legacy,
+            startTime: legacy.startTime ?? 0,
+            endTime: legacy.endTime ?? null,
+            enterAnimation:
+              legacy.enterAnimation ||
+              (legacy.animation === 'slide-wrc'
+                ? 'slide'
+                : legacy.animation === 'bounce-pop'
+                ? 'bounce'
+                : legacy.animation === 'spin-in'
+                ? 'spin'
+                : legacy.animation === 'neon-flash'
+                ? 'neon-flash'
+                : legacy.animation === 'typewriter'
+                ? 'typewriter'
+                : 'none'),
+            loopAnimation: legacy.loopAnimation ?? 'none',
+            exitAnimation:
+              legacy.exitAnimation || (legacy.exitMidway ? 'fade-out' : 'none'),
+          };
+        })
+      : [];
+
     return {
       ...baseState,
       ...cachedSession,
       stages: mergedStages,
+      clips: mergedClips,
+      activeClipId: cachedSession.activeClipId || mergedClips[0]?.id || fallbackClip.id,
       media: {
         ...baseState.media,
         ...(cachedSession.media || {}),
-        src: cachedSession.media?.src || baseState.media.src,
+        backgroundMode: cachedSession.media?.backgroundMode || 'media',
+        transparentVideoBg: cachedSession.media?.transparentVideoBg || 'chroma-green',
       },
-      audio: { ...baseState.audio, ...(cachedSession.audio || {}) },
-      overlays: { ...baseState.overlays, ...(cachedSession.overlays || {}) },
+      overlays: mergedOverlays,
       minimap: { ...baseState.minimap, ...(cachedSession.minimap || {}) },
       stageStats: { ...baseState.stageStats, ...(cachedSession.stageStats || {}) },
-      crewBadge: {
+      crewBadge: normalizeCrewBadge({
         ...baseState.crewBadge,
         ...(cachedSession.crewBadge || {}),
         ...(cachedCrew || {}),
-      },
+      }),
       eventHeader: { ...baseState.eventHeader, ...(cachedSession.eventHeader || {}) },
+      eventWatermark: {
+        ...baseState.eventWatermark,
+        ...(cachedSession.eventWatermark || {}),
+      },
+      gpsLocation: { ...baseState.gpsLocation, ...(cachedSession.gpsLocation || {}) },
+      stageSchedule: { ...baseState.stageSchedule, ...(cachedSession.stageSchedule || {}) },
+      stageIntro: { ...baseState.stageIntro, ...(cachedSession.stageIntro || {}) },
+      broadcastBar: { ...baseState.broadcastBar, ...(cachedSession.broadcastBar || {}) },
+      interviewHeadline: {
+        ...baseState.interviewHeadline,
+        ...(cachedSession.interviewHeadline || {}),
+      },
+      freeTexts: mergedTexts,
     };
   }
 
   if (cachedCrew) {
     return {
       ...baseState,
-      crewBadge: {
+      crewBadge: normalizeCrewBadge({
         ...baseState.crewBadge,
         ...cachedCrew,
-      },
+      }),
     };
   }
 
   return baseState;
 }
 
-function formatClock(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
-}
-
 export default function App() {
   const [state, setState] = useState<StudioState>(() => buildInitialState());
-  const [showHome, setShowHome] = useState<boolean>(true);
+  const [historyPast, setHistoryPast] = useState<StudioState[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<StudioState[]>([]);
+  const lastCoalesceRef = useRef<{ key: string; ts: number } | null>(null);
+
+  // Commit state change into Undo/Redo history stack (coalescing rapid slider/drag ticks)
+  const commitState = useCallback(
+    (updater: (prev: StudioState) => StudioState, coalesceKey?: string) => {
+      setState((prev) => {
+        const next = updater(prev);
+        if (next === prev) return prev;
+
+        const now = performance.now();
+        const lastCoalesce = lastCoalesceRef.current;
+        const shouldCoalesce =
+          Boolean(coalesceKey) &&
+          lastCoalesce !== null &&
+          lastCoalesce.key === coalesceKey &&
+          now - lastCoalesce.ts < 550;
+
+        if (coalesceKey) {
+          lastCoalesceRef.current = { key: coalesceKey, ts: now };
+        } else {
+          lastCoalesceRef.current = null;
+        }
+
+        if (!shouldCoalesce) {
+          setHistoryPast((past) => [...past.slice(-39), prev]);
+          setHistoryFuture([]);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    setHistoryPast((past) => {
+      if (past.length === 0) return past;
+      const previous = past[past.length - 1];
+      setState((cur) => {
+        setHistoryFuture((fut) => [cur, ...fut.slice(0, 39)]);
+        return previous;
+      });
+      return past.slice(0, -1);
+    });
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setHistoryFuture((fut) => {
+      if (fut.length === 0) return fut;
+      const next = fut[0];
+      setState((cur) => {
+        setHistoryPast((past) => [...past.slice(-39), cur]);
+        return next;
+      });
+      return fut.slice(1);
+    });
+  }, []);
+
+  const [mainStep, setMainStep] = useState<MainMenuStep>('home');
   const [savedSessionExists, setSavedSessionExists] = useState<boolean>(() =>
     hasSavedStudioSession()
   );
+  const [crewProfiles, setCrewProfiles] = useState<SavedCrewProfile[]>(() => loadCrewProfiles());
+  const [activeCrewProfileId, setActiveCrewProfileId] = useState<string>(() =>
+    loadActiveCrewProfileId()
+  );
+  const [drafts, setDrafts] = useState<OfflineDraftItem[]>([]);
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
+
   const [activeTab, setActiveTab] = useState<StudioTab>('pista');
-  const [selectedOverlay, setSelectedOverlay] = useState<OverlayId | null>(null);
+  const [mobileStep, setMobileStep] = useState<'edit' | 'preview'>('edit');
+  const [mobileSubTab, setMobileSubTab] = useState<StudioTab>('pista');
+  const [timelineCollapsed, setTimelineCollapsed] = useState(false);
+  const [focusedSection, setFocusedSection] = useState<FocusedAccordionRequest | null>(null);
+
+  const handleNavigateMenuStep = useCallback((step: MainMenuStep) => {
+    setSelectedElement(null);
+    if (step === 'home') {
+      setIsPlaying(false);
+    } else if (step === 'video') {
+      setTimelineCollapsed(false);
+      setMobileStep('edit');
+    } else if (step === 'dados') {
+      setActiveTab((cur) => (cur === 'midia' ? 'pista' : cur));
+      setMobileSubTab((cur) => (cur === 'midia' ? 'pista' : cur));
+    }
+    setMainStep(step);
+  }, []);
+
+  const [selectedElement, setSelectedElement] = useState<SelectedElement>(null);
   const [activeLayoutPreset, setActiveLayoutPreset] = useState<LayoutPresetId | null>(null);
   const [showInstagramGuides, setShowInstagramGuides] = useState(false);
 
   // Playback
-  const [currentTime, setCurrentTime] = useState<number>(10.5);
+  const [currentTime, setCurrentTime] = useState<number>(3.5);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
 
-  // Web Audio controller for live timeline & preview
-  const audioControllerRef = useRef<LiveAudioController | null>(null);
-  if (!audioControllerRef.current) {
-    audioControllerRef.current = new LiveAudioController();
-  }
-  const [previewingTrackId, setPreviewingTrackId] = useState<AudioTrackId | null>(null);
-
-  // Mobile drawer collapse toggle & fullscreen preview mode
-  const [mobileDrawerCollapsed, setMobileDrawerCollapsed] = useState(false);
+  // Fullscreen preview ("Ver Limpo (Tela Cheia)")
   const [isFullscreenPreview, setIsFullscreenPreview] = useState(false);
 
-  // Loaded media & logo HTML elements for Canvas 2D
-  const [mediaEl, setMediaEl] = useState<HTMLImageElement | HTMLVideoElement | null>(null);
+  // Multi-clip loaded HTML media elements pool
+  const mediaMapRef = useRef<Map<string, HTMLImageElement | HTMLVideoElement>>(new Map());
+  const loadedSrcRef = useRef<Map<string, string>>(new Map());
+  const [mediaVersion, setMediaVersion] = useState(0);
   const [logoEl, setLogoEl] = useState<HTMLImageElement | null>(null);
+  const [watermarkEl, setWatermarkEl] = useState<HTMLCanvasElement | null>(null);
   const objectUrlsRef = useRef<string[]>([]);
 
   // Export & notifications
@@ -260,30 +536,64 @@ export default function App() {
     }, 4500);
   }, []);
 
-  // Cleanup created Object URLs and live audio on unmount
+  const totalDuration = useMemo(() => getTotalTimelineDuration(state), [state]);
+
+  // Clamp currentTime if clips are deleted/trimmed shorter
+  useEffect(() => {
+    setCurrentTime((t) => Math.min(t, Math.max(0, totalDuration - 0.01)));
+  }, [totalDuration]);
+
+  // Cleanup created Object URLs and media elements on unmount
   useEffect(() => {
     return () => {
       objectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
-      audioControllerRef.current?.stop();
+      mediaMapRef.current.forEach((el) => {
+        if (el instanceof HTMLVideoElement) {
+          el.pause();
+          el.removeAttribute('src');
+          el.load();
+        }
+      });
+      mediaMapRef.current.clear();
     };
   }, []);
 
-  // Allow Escape key to exit fullscreen preview
+  // Keyboard shortcuts: Escape exits fullscreen, Ctrl+Z / Ctrl+Y for Undo/Redo
   useEffect(() => {
-    if (!isFullscreenPreview) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && isFullscreenPreview) {
         setIsFullscreenPreview(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isFullscreenPreview]);
+  }, [isFullscreenPreview, handleUndo, handleRedo]);
 
-  // Auto-save Crew Profile and Studio Session to localStorage
+  // Load offline drafts from IndexedDB on mount
+  useEffect(() => {
+    void listOfflineDrafts().then(setDrafts);
+  }, []);
+
+  // Auto-save Crew Profile, Event Watermark, and Studio Session to localStorage
   useEffect(() => {
     saveCrewProfileCache(state.crewBadge);
   }, [state.crewBadge]);
+
+  useEffect(() => {
+    saveEventWatermarkCache(state.eventWatermark);
+  }, [state.eventWatermark]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -293,80 +603,120 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [state]);
 
-  // Load media element whenever state.media.src or type changes
+  // Debounced auto-save back into active IndexedDB draft if user opened an existing draft
   useEffect(() => {
-    let cancelled = false;
+    if (!activeDraftId) return;
+    const timer = window.setTimeout(() => {
+      void saveOfflineDraft(state, activeDraftId).then(({ list }) => {
+        setDrafts(list);
+      });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [state, activeDraftId]);
 
-    if (state.media.type === 'image') {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        if (!cancelled) setMediaEl(img);
-      };
-      img.onerror = () => {
-        if (!cancelled) {
-          setMediaEl(null);
-          showToast('Não foi possível carregar a imagem selecionada.', 'error');
-        }
-      };
-      img.src = state.media.src;
-      return () => {
-        cancelled = true;
-      };
-    } else {
-      const vid = document.createElement('video');
-      vid.crossOrigin = 'anonymous';
-      vid.playsInline = true;
-      vid.loop = true;
-      vid.muted = isMuted;
-      vid.preload = 'auto';
-
-      vid.onloadedmetadata = () => {
-        if (cancelled) return;
-        const origDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null;
-        setState((prev) => {
-          if (prev.media.originalVideoDuration === origDur) return prev;
-          return {
-            ...prev,
-            media: {
-              ...prev.media,
-              originalVideoDuration: origDur,
-            },
-          };
-        });
-      };
-      vid.onloadeddata = () => {
-        if (!cancelled) {
-          vid.currentTime = Math.min(currentTime, vid.duration || 0);
-          setMediaEl(vid);
-        }
-      };
-      vid.onerror = () => {
-        if (!cancelled) {
-          setMediaEl(null);
-          showToast('Formato de vídeo não suportado neste navegador.', 'error');
-        }
-      };
-      vid.src = state.media.src;
-
-      return () => {
-        cancelled = true;
-        vid.pause();
-        vid.removeAttribute('src');
-        vid.load();
-      };
-    }
-  }, [state.media.src, state.media.type]);
-
-  // Sync mute & volume state on active video element
+  // Sync loaded media elements for every clip in state.clips
   useEffect(() => {
-    if (mediaEl instanceof HTMLVideoElement) {
-      mediaEl.volume = state.audio.videoVolume;
-      mediaEl.muted = isMuted || state.audio.videoVolume <= 0.005;
-    }
-  }, [isMuted, state.audio.videoVolume, mediaEl]);
+    const validIds = new Set(state.clips.map((c) => c.id));
 
-  // Load logo image whenever logoSrc changes
+    // Dispose removed clips
+    for (const [id, el] of mediaMapRef.current.entries()) {
+      if (!validIds.has(id)) {
+        if (el instanceof HTMLVideoElement) {
+          el.pause();
+          el.removeAttribute('src');
+          el.load();
+        }
+        mediaMapRef.current.delete(id);
+        loadedSrcRef.current.delete(id);
+      }
+    }
+
+    // Load new or changed clip sources
+    for (const clip of state.clips) {
+      const prevSrc = loadedSrcRef.current.get(clip.id);
+      if (prevSrc === clip.src && mediaMapRef.current.has(clip.id)) {
+        continue;
+      }
+
+      // Dispose old element if src changed
+      const oldEl = mediaMapRef.current.get(clip.id);
+      if (oldEl instanceof HTMLVideoElement) {
+        oldEl.pause();
+        oldEl.removeAttribute('src');
+        oldEl.load();
+      }
+
+      loadedSrcRef.current.set(clip.id, clip.src);
+
+      if (clip.type === 'image') {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          if (loadedSrcRef.current.get(clip.id) === clip.src) {
+            mediaMapRef.current.set(clip.id, img);
+            setMediaVersion((v) => v + 1);
+          }
+        };
+        img.onerror = () => {
+          if (loadedSrcRef.current.get(clip.id) === clip.src) {
+            showToast(`Não foi possível carregar a imagem "${clip.fileName}".`, 'error');
+          }
+        };
+        img.src = clip.src;
+      } else {
+        const vid = document.createElement('video');
+        vid.crossOrigin = 'anonymous';
+        vid.playsInline = true;
+        vid.muted = true;
+        vid.preload = 'auto';
+
+        vid.onloadedmetadata = () => {
+          if (loadedSrcRef.current.get(clip.id) !== clip.src) return;
+          const origDur = Number.isFinite(vid.duration) && vid.duration > 0 ? Number(vid.duration.toFixed(2)) : null;
+          if (origDur) {
+            setState((prev) => ({
+              ...prev,
+              clips: prev.clips.map((c) => {
+                if (c.id !== clip.id) return c;
+                const needsInit = Math.abs(c.rawDuration - origDur) > 0.15;
+                if (!needsInit) return c;
+                const nextTrimEnd = Math.min(origDur, c.trimEnd > 0 && c.trimEnd < origDur ? c.trimEnd : origDur);
+                return {
+                  ...c,
+                  rawDuration: origDur,
+                  trimStart: Math.min(c.trimStart, Math.max(0, nextTrimEnd - 0.5)),
+                  trimEnd: Math.max(0.5, nextTrimEnd),
+                };
+              }),
+            }));
+          }
+        };
+
+        vid.onloadeddata = () => {
+          if (loadedSrcRef.current.get(clip.id) !== clip.src) return;
+          mediaMapRef.current.set(clip.id, vid);
+          vid.currentTime = Math.min(clip.trimStart, vid.duration || 0);
+          setMediaVersion((v) => v + 1);
+        };
+
+        vid.onseeked = () => {
+          if (loadedSrcRef.current.get(clip.id) === clip.src) {
+            setMediaVersion((v) => v + 1);
+          }
+        };
+
+        vid.onerror = () => {
+          if (loadedSrcRef.current.get(clip.id) === clip.src) {
+            showToast(`Formato de vídeo "${clip.fileName}" não suportado.`, 'error');
+          }
+        };
+
+        vid.src = clip.src;
+      }
+    }
+  }, [state.clips, showToast]);
+
+  // Load header logo image whenever logoSrc changes
   useEffect(() => {
     if (!state.eventHeader.logoSrc) {
       setLogoEl(null);
@@ -384,7 +734,31 @@ export default function App() {
     };
   }, [state.eventHeader.logoSrc]);
 
-  // Fetch real elevation for active stage if not yet loaded (guarded against duplicate in-flight fetches)
+  // Process automatic Event Watermark whenever src or mode changes
+  useEffect(() => {
+    const src = state.eventWatermark.src;
+    if (!src) {
+      setWatermarkEl(null);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (cancelled) return;
+      const processed = generateProcessedWatermarkCanvas(img, state.eventWatermark.mode);
+      setWatermarkEl(processed);
+    };
+    img.onerror = () => {
+      if (!cancelled) setWatermarkEl(null);
+    };
+    img.src = src;
+    return () => {
+      cancelled = true;
+    };
+  }, [state.eventWatermark.src, state.eventWatermark.mode]);
+
+  // Fetch real elevation for active stage if not yet loaded
   const fetchingElevationIdsRef = useRef<Set<string>>(new Set());
   const fetchElevationForStage = useCallback((stage: RallyStage, force = false) => {
     if (!force && fetchingElevationIdsRef.current.has(stage.id)) return;
@@ -408,96 +782,126 @@ export default function App() {
     }
   }, [state.activeStageId, state.stages, fetchElevationForStage]);
 
-  // Keep ref to latest audio config and currentTime for playback sync
-  const audioConfigRef = useRef(state.audio);
-  audioConfigRef.current = state.audio;
-  const currentTimeRef = useRef(currentTime);
-  currentTimeRef.current = currentTime;
+  // Sync multi-clip video elements during playback & scrubbing
+  const clipsRef = useRef(state.clips);
+  clipsRef.current = state.clips;
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
+  const bgModeRef = useRef(state.media.backgroundMode);
+  bgModeRef.current = state.media.backgroundMode;
 
-  // Playback loop (60fps smooth clock & video sync)
+  // Effect A: Paused scrubbing & frame seek
   useEffect(() => {
-    if (!isPlaying) {
-      if (mediaEl instanceof HTMLVideoElement && !mediaEl.paused) {
-        mediaEl.pause();
+    if (isPlaying) return;
+    for (const el of mediaMapRef.current.values()) {
+      if (el instanceof HTMLVideoElement && !el.paused) {
+        el.pause();
       }
-      return;
     }
+    if (state.media.backgroundMode !== 'transparent') {
+      const resolved = resolveClipAtTime(state.clips, currentTime);
+      if (resolved) {
+        const curEl = mediaMapRef.current.get(resolved.segment.clip.id);
+        if (curEl instanceof HTMLVideoElement && curEl.readyState >= 1) {
+          const target = Math.max(0, Math.min(resolved.sourceTime, (curEl.duration || 999) - 0.02));
+          if (Math.abs(curEl.currentTime - target) > 0.04) {
+            curEl.currentTime = target;
+          }
+        }
+        if (
+          resolved.transitionType === 'fade' &&
+          resolved.prevSegment &&
+          resolved.prevSourceTime !== null
+        ) {
+          const prevEl = mediaMapRef.current.get(resolved.prevSegment.clip.id);
+          if (prevEl instanceof HTMLVideoElement && prevEl.readyState >= 1) {
+            const prevTarget = Math.max(
+              0,
+              Math.min(resolved.prevSourceTime, (prevEl.duration || 999) - 0.02)
+            );
+            if (Math.abs(prevEl.currentTime - prevTarget) > 0.05) {
+              prevEl.currentTime = prevTarget;
+            }
+          }
+        }
+      }
+    }
+  }, [isPlaying, currentTime, state.clips, state.media.backgroundMode, mediaVersion]);
 
-    if (mediaEl instanceof HTMLVideoElement) {
-      mediaEl.play().catch(() => undefined);
-    }
+  // Effect B: Active requestAnimationFrame playback loop (never depends on currentTime)
+  useEffect(() => {
+    if (!isPlaying) return;
 
     let rafId = 0;
     let lastTs = performance.now();
 
     const step = (now: number) => {
-      const dt = (now - lastTs) / 1000;
+      const dt = Math.min(0.1, (now - lastTs) / 1000);
       lastTs = now;
 
       setCurrentTime((prev) => {
-        const next = prev + dt;
-        if (next >= state.durationSec) {
-          if (mediaEl instanceof HTMLVideoElement) {
-            mediaEl.currentTime = 0;
+        const dur = Math.max(1, totalDuration);
+        const next = prev + dt >= dur ? 0 : prev + dt;
+
+        // Sync active video clip playback seamlessly
+        if (bgModeRef.current !== 'transparent') {
+          const resolved = resolveClipAtTime(clipsRef.current, next);
+          const activeId = resolved?.segment.clip.id;
+
+          for (const [id, el] of mediaMapRef.current.entries()) {
+            if (!(el instanceof HTMLVideoElement)) continue;
+            if (id === activeId && resolved) {
+              const clip = resolved.segment.clip;
+              el.playbackRate = clip.speed || 1;
+              el.volume = clip.volume;
+              el.muted = isMutedRef.current || clip.volume <= 0.005;
+
+              if (Math.abs(el.currentTime - resolved.sourceTime) > 0.28) {
+                el.currentTime = Math.max(
+                  0,
+                  Math.min(resolved.sourceTime, (el.duration || 999) - 0.02)
+                );
+              }
+              if (el.paused) {
+                el.play().catch(() => undefined);
+              }
+            } else if (!el.paused) {
+              el.pause();
+            }
           }
-          audioControllerRef.current?.startTimeline(
-            audioConfigRef.current,
-            0,
-            state.durationSec,
-            isMuted
-          );
-          return 0;
         }
+
         return next;
       });
+
       rafId = requestAnimationFrame(step);
     };
 
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, state.durationSec, mediaEl, isMuted]);
+  }, [isPlaying, totalDuration]);
 
-  // Single unified live audio sync effect
-  useEffect(() => {
-    if (!isPlaying) {
-      audioControllerRef.current?.stop();
-      return;
-    }
-    audioControllerRef.current?.startTimeline(
-      state.audio,
-      currentTimeRef.current,
-      state.durationSec,
-      isMuted
-    );
-    return () => {
-      audioControllerRef.current?.stop();
-    };
-  }, [state.audio, isPlaying, state.durationSec, isMuted]);
-
-  // Seek video element when paused & scrubbing
-  useEffect(() => {
-    if (!isPlaying && mediaEl instanceof HTMLVideoElement && mediaEl.duration > 0) {
-      const target = currentTime % mediaEl.duration;
-      if (Math.abs(mediaEl.currentTime - target) > 0.04) {
-        mediaEl.currentTime = target;
+  const handleTogglePlay = useCallback(() => {
+    setIsPlaying((p) => {
+      if (!p && currentTime >= totalDuration - 0.05) {
+        setCurrentTime(0);
       }
-    }
-  }, [currentTime, isPlaying, mediaEl]);
-
-  const handleTogglePlay = () => {
-    setPreviewingTrackId(null);
-    if (!isPlaying && currentTime >= state.durationSec - 0.05) {
-      setCurrentTime(0);
-    }
-    setIsPlaying((p) => !p);
-  };
+      return !p;
+    });
+  }, [currentTime, totalDuration]);
 
   // === KML HANDLERS ===
   const handleUploadKml = async (file: File, enterEditor = false) => {
     try {
       const text = await file.text();
-      const { documentName, supportLocationName, stages: parsed } = parseKmlDocument(text);
-      setState((prev) => {
+      const {
+        documentName,
+        supportLocationName,
+        supportLocationCoordsDms,
+        stages: parsed,
+      } = parseKmlDocument(text);
+
+      commitState((prev) => {
         const visible = prev.ignoreTransit
           ? parsed.filter((s) => !s.isIgnoredByDefault)
           : parsed;
@@ -523,11 +927,23 @@ export default function App() {
             title: documentName || prev.eventHeader.title,
             subtitle: nextSubtitle,
           },
+          gpsLocation: {
+            ...prev.gpsLocation,
+            title: supportLocationName || prev.gpsLocation.title,
+            coordsOrCity: supportLocationCoordsDms || prev.gpsLocation.coordsOrCity,
+          },
+          stageIntro: {
+            ...prev.stageIntro,
+            topBannerText: documentName || prev.stageIntro.topBannerText,
+          },
         };
       });
+
       if (enterEditor) {
         setActiveTab('pista');
-        setShowHome(false);
+        setMobileStep('edit');
+        setMobileSubTab('pista');
+        setMainStep('dados');
       }
       showToast(
         documentName
@@ -540,8 +956,13 @@ export default function App() {
   };
 
   const handleResetSampleKml = () => {
-    const { documentName, stages: parsed } = parseKmlDocument(SAMPLE_RALLY_KML);
-    setState((prev) => {
+    const {
+      documentName,
+      supportLocationName,
+      supportLocationCoordsDms,
+      stages: parsed,
+    } = parseKmlDocument(SAMPLE_RALLY_KML);
+    commitState((prev) => {
       const visible = prev.ignoreTransit
         ? parsed.filter((s) => !s.isIgnoredByDefault)
         : parsed;
@@ -554,13 +975,22 @@ export default function App() {
           title: documentName || DEFAULT_HEADER_TITLE,
           subtitle: DEFAULT_HEADER_SUBTITLE,
         },
+        gpsLocation: {
+          ...prev.gpsLocation,
+          title: supportLocationName || 'SHAKEDOWN',
+          coordsOrCity: supportLocationCoordsDms || prev.gpsLocation.coordsOrCity,
+        },
+        stageIntro: {
+          ...prev.stageIntro,
+          topBannerText: documentName || DEFAULT_HEADER_TITLE,
+        },
       };
     });
     showToast('KML de exemplo restaurado.');
   };
 
   const handleToggleIgnoreTransit = (ignore: boolean) => {
-    setState((prev) => {
+    commitState((prev) => {
       const visible = ignore ? prev.stages.filter((s) => !s.isIgnoredByDefault) : prev.stages;
       const currentStillVisible = visible.some((s) => s.id === prev.activeStageId);
       return {
@@ -580,159 +1010,718 @@ export default function App() {
         s.id === stageId ? { ...s, elevationSource: 'loading' } : s
       ),
     }));
-    fetchElevationForStage({ ...stage, elevationSource: 'loading' });
+    fetchElevationForStage({ ...stage, elevationSource: 'loading' }, true);
   };
 
-  // === MEDIA HANDLERS ===
-  const handleUploadMedia = (file: File) => {
+  // === MULTI-CLIP MEDIA HANDLERS ===
+  const handleAddClips = (files: FileList | File[]) => {
+    const arr = Array.from(files);
+    if (arr.length === 0) return;
+    setIsPlaying(false);
+
+    const newClips: TimelineClip[] = arr.map((file) => {
+      const url = URL.createObjectURL(file);
+      objectUrlsRef.current.push(url);
+      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(file.name);
+      return makeClip({
+        type: isVideo ? 'video' : 'image',
+        src: url,
+        fileName: file.name,
+        rawDuration: isVideo ? 15 : 5,
+        trimStart: 0,
+        trimEnd: isVideo ? 15 : 5,
+        kenBurns: !isVideo,
+      });
+    });
+
+    commitState((prev) => {
+      // If the project only has the untouched default rally photo, replace it when user adds their first clip(s)
+      const hasOnlyDefaultImage =
+        prev.clips.length === 1 && prev.clips[0].src === DEFAULT_RALLY_IMAGE;
+      const nextClips = hasOnlyDefaultImage ? newClips : [...prev.clips, ...newClips];
+      return {
+        ...prev,
+        clips: nextClips,
+        activeClipId: newClips[0].id,
+        media: { ...prev.media, backgroundMode: 'media' },
+      };
+    });
+
+    showToast(
+      newClips.length === 1
+        ? `Clipe "${newClips[0].fileName}" adicionado à linha do tempo!`
+        : `${newClips.length} clipes adicionados à linha do tempo!`
+    );
+  };
+
+  const handleReplaceActiveClipMedia = (file: File) => {
     const url = URL.createObjectURL(file);
     objectUrlsRef.current.push(url);
     const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(file.name);
     setIsPlaying(false);
-    setCurrentTime(isVideo ? 0 : state.durationSec * 0.65);
 
-    setState((prev) => ({
-      ...prev,
-      media: {
-        ...prev.media,
-        type: isVideo ? 'video' : 'image',
-        src: url,
-        fileName: file.name,
-        panX: 0,
-        panY: 0,
-        zoom: 1,
-        originalVideoDuration: null,
-      },
-    }));
+    commitState((prev) => {
+      const targetId = prev.activeClipId || prev.clips[0]?.id;
+      return {
+        ...prev,
+        media: { ...prev.media, backgroundMode: 'media' },
+        clips: prev.clips.map((c) =>
+          c.id === targetId
+            ? {
+                ...c,
+                type: isVideo ? 'video' : 'image',
+                src: url,
+                fileName: file.name,
+                rawDuration: isVideo ? 15 : 6,
+                trimStart: 0,
+                trimEnd: isVideo ? 15 : 6,
+                panX: 0,
+                panY: 0,
+                zoom: 1,
+                kenBurns: !isVideo,
+              }
+            : c
+        ),
+      };
+    });
   };
 
   const handleResetSampleMedia = () => {
     setIsPlaying(false);
-    setState((prev) => ({
+    const defaultClip = makeClip({
+      type: 'image',
+      src: DEFAULT_RALLY_IMAGE,
+      fileName: 'rally-serra-padrao.jpg',
+      rawDuration: 15,
+      trimStart: 0,
+      trimEnd: 15,
+      kenBurns: true,
+    });
+    commitState((prev) => ({
       ...prev,
-      media: {
-        ...prev.media,
-        type: 'image',
-        src: DEFAULT_RALLY_IMAGE,
-        fileName: 'rally-serra-padrao.jpg',
-        panX: 0,
-        panY: 0,
-        zoom: 1,
-        originalVideoDuration: null,
-      },
+      clips: [defaultClip],
+      activeClipId: defaultClip.id,
+      media: { ...prev.media, backgroundMode: 'media' },
     }));
+    setCurrentTime(0);
   };
 
-  const handleCenterMedia = () => {
-    setState((prev) => ({
-      ...prev,
-      media: { ...prev.media, panX: 0, panY: 0, zoom: 1 },
-    }));
+  const handleUpdateClip = useCallback(
+    (clipId: string, patch: Partial<TimelineClip>, coalesceKey?: string) => {
+      commitState(
+        (prev) => ({
+          ...prev,
+          clips: prev.clips.map((c) => (c.id === clipId ? { ...c, ...patch } : c)),
+        }),
+        coalesceKey
+      );
+    },
+    [commitState]
+  );
+
+  const handleMoveClip = useCallback(
+    (clipId: string, dir: -1 | 1) => {
+      commitState((prev) => {
+        const idx = prev.clips.findIndex((c) => c.id === clipId);
+        const nextIdx = idx + dir;
+        if (idx < 0 || nextIdx < 0 || nextIdx >= prev.clips.length) return prev;
+        const arr = [...prev.clips];
+        const [item] = arr.splice(idx, 1);
+        arr.splice(nextIdx, 0, item);
+        return { ...prev, clips: arr };
+      });
+    },
+    [commitState]
+  );
+
+  const handleDuplicateClip = useCallback(
+    (clipId: string) => {
+      commitState((prev) => {
+        const idx = prev.clips.findIndex((c) => c.id === clipId);
+        if (idx < 0) return prev;
+        const orig = prev.clips[idx];
+        const clone: TimelineClip = {
+          ...orig,
+          id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        };
+        const arr = [...prev.clips];
+        arr.splice(idx + 1, 0, clone);
+        return { ...prev, clips: arr, activeClipId: clone.id };
+      });
+      showToast('Clipe duplicado na timeline.');
+    },
+    [commitState, showToast]
+  );
+
+  const handleDeleteClip = useCallback(
+    (clipId: string) => {
+      commitState((prev) => {
+        if (prev.clips.length <= 1) return prev;
+        const nextClips = prev.clips.filter((c) => c.id !== clipId);
+        const nextActive =
+          prev.activeClipId === clipId ? nextClips[0]?.id || '' : prev.activeClipId;
+        return { ...prev, clips: nextClips, activeClipId: nextActive };
+      });
+    },
+    [commitState]
+  );
+
+  const handleCenterClip = useCallback(
+    (clipId: string) => {
+      handleUpdateClip(clipId, { panX: 0, panY: 0, zoom: 1 });
+    },
+    [handleUpdateClip]
+  );
+
+  const handleUploadLogo = async (file: File) => {
+    try {
+      const dataUrl = await fileToCompactDataUrl(file, 640);
+      commitState((prev) => ({
+        ...prev,
+        eventHeader: { ...prev.eventHeader, logoSrc: dataUrl, showLogo: true },
+      }));
+    } catch {
+      const url = URL.createObjectURL(file);
+      objectUrlsRef.current.push(url);
+      commitState((prev) => ({
+        ...prev,
+        eventHeader: { ...prev.eventHeader, logoSrc: url, showLogo: true },
+      }));
+    }
   };
 
-  const handleUseOriginalVideoDuration = () => {
-    const orig = state.media.originalVideoDuration;
-    if (!orig) return;
-    const clamped = Math.max(3, Math.min(120, Math.round(orig * 10) / 10));
-    setState((prev) => ({ ...prev, durationSec: clamped }));
-    setCurrentTime((t) => Math.min(t, clamped));
+  const handleUploadEventWatermark = async (file: File) => {
+    try {
+      const dataUrl = await fileToCompactDataUrl(file, 900);
+      commitState((prev) => ({
+        ...prev,
+        eventWatermark: {
+          ...prev.eventWatermark,
+          src: dataUrl,
+          enabled: true,
+        },
+        overlays: {
+          ...prev.overlays,
+          eventWatermark: {
+            ...prev.overlays.eventWatermark,
+            visible: true,
+          },
+        },
+      }));
+      showToast("Logotipo do evento aplicado como Marca d'Água!");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Erro ao processar marca d'água.", 'error');
+    }
   };
 
-  const handleUploadLogo = (file: File) => {
-    const url = URL.createObjectURL(file);
-    objectUrlsRef.current.push(url);
-    setState((prev) => ({
-      ...prev,
-      eventHeader: { ...prev.eventHeader, logoSrc: url, showLogo: true },
-    }));
+  const handleUpdateEventWatermark = useCallback(
+    (patch: Partial<EventWatermarkConfig>, coalesceKey?: string) => {
+      commitState(
+        (prev) => ({
+          ...prev,
+          eventWatermark: { ...prev.eventWatermark, ...patch },
+        }),
+        coalesceKey
+      );
+    },
+    [commitState]
+  );
+
+  // === MULTI-PROFILE CREW HANDLERS ===
+  const handleSelectCrewProfile = useCallback(
+    (profileId: string) => {
+      const found = crewProfiles.find((p) => p.id === profileId);
+      if (!found) return;
+      setActiveCrewProfileId(profileId);
+      saveActiveCrewProfileId(profileId);
+      commitState((prev) => ({
+        ...prev,
+        crewBadge: normalizeCrewBadge(found.crew),
+      }));
+      showToast(`Perfil #${found.crew.carNumber} (${found.crew.driver}) selecionado.`);
+    },
+    [crewProfiles, commitState, showToast]
+  );
+
+  const handleSaveCrewProfileChanges = useCallback(
+    (nextCrew: CrewBadgeConfig, asNew: boolean) => {
+      const normalized = normalizeCrewBadge(nextCrew);
+      if (asNew) {
+        const newProfile: SavedCrewProfile = {
+          id: `crew-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          crew: normalized,
+          updatedAt: Date.now(),
+        };
+        const updatedList = [newProfile, ...crewProfiles].slice(0, 12);
+        setCrewProfiles(updatedList);
+        saveCrewProfiles(updatedList);
+        setActiveCrewProfileId(newProfile.id);
+        saveActiveCrewProfileId(newProfile.id);
+        commitState((prev) => ({ ...prev, crewBadge: normalized }));
+        showToast(`Novo perfil #${normalized.carNumber} salvo!`);
+      } else {
+        const updatedList = crewProfiles.map((p) =>
+          p.id === activeCrewProfileId
+            ? { ...p, crew: normalized, updatedAt: Date.now() }
+            : p
+        );
+        setCrewProfiles(updatedList);
+        saveCrewProfiles(updatedList);
+        commitState((prev) => ({ ...prev, crewBadge: normalized }));
+        showToast('Perfil da dupla atualizado!');
+      }
+    },
+    [crewProfiles, activeCrewProfileId, commitState, showToast]
+  );
+
+  const handleDeleteCrewProfile = useCallback(
+    (profileId: string) => {
+      if (crewProfiles.length <= 1) return;
+      const nextList = crewProfiles.filter((p) => p.id !== profileId);
+      setCrewProfiles(nextList);
+      saveCrewProfiles(nextList);
+      const nextActive = nextList[0];
+      if (nextActive) {
+        setActiveCrewProfileId(nextActive.id);
+        saveActiveCrewProfileId(nextActive.id);
+        commitState((prev) => ({ ...prev, crewBadge: normalizeCrewBadge(nextActive.crew) }));
+      }
+      showToast('Perfil removido.');
+    },
+    [crewProfiles, commitState, showToast]
+  );
+
+  // === OFFLINE DRAFTS & .pitstop BACKUP HANDLERS ===
+  const handleStartNewProject = () => {
+    setIsPlaying(false);
+    setSelectedElement(null);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    setActiveDraftId(null);
+    const fresh = buildBaseTemplateState(state.crewBadge);
+    setState(fresh);
+    setCurrentTime(0);
+    setActiveTab('pista');
+    setMobileStep('edit');
+    setMobileSubTab('pista');
+    setTimelineCollapsed(false);
+    setMainStep('video');
+    showToast('Novo projeto pronto! Adicione seus clipes ou avance para Dados & Mapa.');
   };
 
-  // === OVERLAY HANDLERS ===
-  const handleMoveOverlay = useCallback((id: OverlayId, x: number, y: number) => {
-    setState((prev) => ({
-      ...prev,
-      overlays: {
-        ...prev.overlays,
-        [id]: { ...prev.overlays[id], x, y },
-      },
-    }));
-  }, []);
+  const handleSaveCurrentDraft = async () => {
+    try {
+      const { draft, list } = await saveOfflineDraft(state);
+      setDrafts(list);
+      setActiveDraftId(draft.id);
+      showToast(`Rascunho "${draft.title}" salvo offline!`);
+    } catch {
+      showToast('Não foi possível salvar o rascunho offline.', 'error');
+    }
+  };
 
-  const handleResizeOverlay = useCallback((id: OverlayId, delta: number) => {
-    setState((prev) => {
-      const cur = prev.overlays[id].scale;
-      const next = Math.max(0.6, Math.min(1.8, Number((cur + delta).toFixed(2))));
-      return {
+  const handleOpenDraft = (draft: OfflineDraftItem) => {
+    setIsPlaying(false);
+    setSelectedElement(null);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    const base = buildBaseTemplateState();
+    const { state: hydrated, createdUrls } = hydrateStudioStateFromOffline(draft.state, base);
+    createdUrls.forEach((u) => objectUrlsRef.current.push(u));
+    setState(hydrated);
+    setActiveDraftId(draft.id);
+    setCurrentTime(0);
+    setActiveTab('pista');
+    setMobileSubTab('pista');
+    setMobileStep('preview');
+    setMainStep('dados');
+    showToast(`Rascunho "${draft.title}" restaurado!`);
+  };
+
+  const handleDownloadDraftBackup = async (draft: OfflineDraftItem) => {
+    try {
+      const filename = await exportPitstopBackupFile(draft);
+      showToast(`Backup "${filename}" baixado!`);
+    } catch {
+      showToast('Erro ao gerar arquivo .pitstop.', 'error');
+    }
+  };
+
+  const handleDuplicateDraft = async (id: string) => {
+    const next = await duplicateOfflineDraft(id);
+    setDrafts(next);
+    showToast('Rascunho duplicado!');
+  };
+
+  const handleDeleteDraft = async (id: string) => {
+    const next = await deleteOfflineDraft(id);
+    setDrafts(next);
+    if (activeDraftId === id) setActiveDraftId(null);
+    showToast('Rascunho excluído.');
+  };
+
+  const handleImportBackupFile = async (file: File) => {
+    try {
+      const { title, rawState } = await parsePitstopBackupFile(file);
+      const base = buildBaseTemplateState();
+      const { state: hydrated, createdUrls } = hydrateStudioStateFromOffline(rawState, base);
+      createdUrls.forEach((u) => objectUrlsRef.current.push(u));
+      setIsPlaying(false);
+      setSelectedElement(null);
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      setState(hydrated);
+      const { draft, list } = await saveOfflineDraft(hydrated);
+      setDrafts(list);
+      setActiveDraftId(draft.id);
+      setCurrentTime(0);
+      setActiveTab('pista');
+      setMobileSubTab('pista');
+      setMobileStep('preview');
+      setMainStep('dados');
+      showToast(`Backup "${title}" importado com sucesso!`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao importar arquivo .pitstop.', 'error');
+    }
+  };
+
+  // === UNIFIED OVERLAY & FREE TEXT SELECTION HANDLERS ===
+  const ensurePlayheadInWindow = useCallback(
+    (startTime: number, endTime: number | null) => {
+      const effEnd = endTime ?? totalDuration;
+      if (currentTime < startTime || currentTime > effEnd) {
+        setCurrentTime(Number(Math.min(effEnd, startTime + 0.1).toFixed(2)));
+      }
+    },
+    [currentTime, totalDuration]
+  );
+
+  const handleSelectElementFromPanel = useCallback(
+    (sel: SelectedElement) => {
+      setSelectedElement(sel);
+      if (sel) {
+        if (sel.kind === 'overlay') {
+          const ov = state.overlays[sel.id];
+          ensurePlayheadInWindow(ov.startTime ?? 0, ov.endTime ?? null);
+        } else {
+          const txt = state.freeTexts.find((t) => t.id === sel.id);
+          if (txt) ensurePlayheadInWindow(txt.startTime ?? 0, txt.endTime ?? null);
+        }
+      }
+    },
+    [state.overlays, state.freeTexts, ensurePlayheadInWindow]
+  );
+
+  const handleMoveElement = useCallback(
+    (sel: NonNullable<SelectedElement>, x: number, y: number) => {
+      const key = `move-${sel.kind}-${sel.id}`;
+      if (sel.kind === 'overlay') {
+        const id = sel.id;
+        commitState(
+          (prev) => ({
+            ...prev,
+            overlays: {
+              ...prev.overlays,
+              [id]: { ...prev.overlays[id], x, y },
+            },
+          }),
+          key
+        );
+      } else {
+        commitState(
+          (prev) => ({
+            ...prev,
+            freeTexts: prev.freeTexts.map((t) => (t.id === sel.id ? { ...t, x, y } : t)),
+          }),
+          key
+        );
+      }
+    },
+    [commitState]
+  );
+
+  const handleResizeElement = useCallback(
+    (sel: NonNullable<SelectedElement>, delta: number) => {
+      if (sel.kind === 'overlay') {
+        const id = sel.id;
+        commitState((prev) => {
+          const cur = prev.overlays[id].scale;
+          const next = Math.max(0.6, Math.min(1.8, Number((cur + delta).toFixed(2))));
+          return {
+            ...prev,
+            overlays: {
+              ...prev.overlays,
+              [id]: { ...prev.overlays[id], scale: next },
+            },
+          };
+        });
+      } else {
+        commitState((prev) => ({
+          ...prev,
+          freeTexts: prev.freeTexts.map((t) => {
+            if (t.id !== sel.id) return t;
+            const next = Math.max(0.6, Math.min(2.2, Number((t.scale + delta).toFixed(2))));
+            return { ...t, scale: next };
+          }),
+        }));
+      }
+    },
+    [commitState]
+  );
+
+  const handleSetElementScale = useCallback(
+    (sel: NonNullable<SelectedElement>, scale: number) => {
+      const key = `scale-${sel.kind}-${sel.id}`;
+      if (sel.kind === 'overlay') {
+        const id = sel.id;
+        const clamped = Math.max(0.6, Math.min(1.8, Number(scale.toFixed(2))));
+        commitState(
+          (prev) => ({
+            ...prev,
+            overlays: {
+              ...prev.overlays,
+              [id]: { ...prev.overlays[id], scale: clamped },
+            },
+          }),
+          key
+        );
+      } else {
+        const clamped = Math.max(0.6, Math.min(2.2, Number(scale.toFixed(2))));
+        commitState(
+          (prev) => ({
+            ...prev,
+            freeTexts: prev.freeTexts.map((t) =>
+              t.id === sel.id ? { ...t, scale: clamped } : t
+            ),
+          }),
+          key
+        );
+      }
+    },
+    [commitState]
+  );
+
+  const handleSetOverlayBgStyle = useCallback(
+    (id: OverlayId, bgStyle: 'clean' | 'card') => {
+      commitState((prev) => ({
         ...prev,
         overlays: {
           ...prev.overlays,
-          [id]: { ...prev.overlays[id], scale: next },
+          [id]: { ...prev.overlays[id], bgStyle },
         },
-      };
-    });
-  }, []);
-
-  const handleToggleOverlayBg = useCallback((id: OverlayId) => {
-    setState((prev) => ({
-      ...prev,
-      overlays: {
-        ...prev.overlays,
-        [id]: {
-          ...prev.overlays[id],
-          bgStyle: prev.overlays[id].bgStyle === 'card' ? 'clean' : 'card',
-        },
-      },
-    }));
-  }, []);
-
-  const handleHideOverlay = useCallback((id: OverlayId) => {
-    setState((prev) => ({
-      ...prev,
-      overlays: {
-        ...prev.overlays,
-        [id]: { ...prev.overlays[id], visible: false },
-      },
-    }));
-    setSelectedOverlay(null);
-  }, []);
-
-  const handleApplyLayoutPreset = useCallback((presetId: LayoutPresetId) => {
-    setSelectedOverlay(null);
-    setActiveLayoutPreset(presetId);
-    setState((prev) => applyLayoutPreset(prev, presetId));
-  }, []);
-
-  const handleTogglePreviewTrack = useCallback(
-    (trackId: AudioTrackId) => {
-      setIsPlaying(false);
-      if (previewingTrackId === trackId) {
-        audioControllerRef.current?.stop();
-        setPreviewingTrackId(null);
-        return;
-      }
-      setPreviewingTrackId(trackId);
-      audioControllerRef.current?.previewTrack(trackId, state.audio.musicVolume, () => {
-        setPreviewingTrackId((cur) => (cur === trackId ? null : cur));
-      });
+      }));
     },
-    [previewingTrackId, state.audio.musicVolume]
+    [commitState]
   );
 
-  const handleTestSfx = useCallback(
-    (sfx: 'countdown' | 'engine') => {
+  const handleEditElementFromCanvas = useCallback((sel: NonNullable<SelectedElement>) => {
+    if (sel.kind === 'text') {
+      setActiveTab('camadas');
+      setMobileSubTab('camadas');
+      setFocusedSection({ tab: 'camadas', sectionId: 'freeTexts', nonce: Date.now() });
+      if (window.innerWidth < 1024) {
+        setMobileStep('edit');
+      }
+      return;
+    }
+    if (sel.id === 'eventWatermark') {
       setIsPlaying(false);
-      setPreviewingTrackId(null);
-      audioControllerRef.current?.previewSfx(sfx, state.audio.musicVolume);
+      setSelectedElement(null);
+      setMainStep('home');
+      return;
+    }
+    if (sel.id === 'minimap') {
+      setActiveTab('minimapa');
+      setMobileSubTab('minimapa');
+      setFocusedSection({ tab: 'minimapa', sectionId: 'visual', nonce: Date.now() });
+    } else {
+      setActiveTab('cards');
+      setMobileSubTab('cards');
+      setFocusedSection({ tab: 'cards', sectionId: sel.id, nonce: Date.now() });
+    }
+    if (window.innerWidth < 1024) {
+      setMobileStep('edit');
+    }
+  }, []);
+
+  const handleToggleElementStyle = useCallback(
+    (sel: NonNullable<SelectedElement>) => {
+      if (sel.kind === 'overlay') {
+        const id = sel.id;
+        commitState((prev) => ({
+          ...prev,
+          overlays: {
+            ...prev.overlays,
+            [id]: {
+              ...prev.overlays[id],
+              bgStyle: prev.overlays[id].bgStyle === 'card' ? 'clean' : 'card',
+            },
+          },
+        }));
+      } else {
+        commitState((prev) => ({
+          ...prev,
+          freeTexts: prev.freeTexts.map((t) => {
+            if (t.id !== sel.id) return t;
+            const nextStyle =
+              t.style === 'clean-outline'
+                ? 'red-banner'
+                : t.style === 'red-banner'
+                ? 'dark-box'
+                : 'clean-outline';
+            return { ...t, style: nextStyle };
+          }),
+        }));
+      }
     },
-    [state.audio.musicVolume]
+    [commitState]
+  );
+
+  const handleHideElement = useCallback(
+    (sel: NonNullable<SelectedElement>) => {
+      if (sel.kind === 'overlay') {
+        const id = sel.id;
+        commitState((prev) => ({
+          ...prev,
+          overlays: {
+            ...prev.overlays,
+            [id]: { ...prev.overlays[id], visible: false },
+          },
+        }));
+      } else {
+        commitState((prev) => ({
+          ...prev,
+          freeTexts: prev.freeTexts.map((t) =>
+            t.id === sel.id ? { ...t, visible: false } : t
+          ),
+        }));
+      }
+      setSelectedElement(null);
+    },
+    [commitState]
+  );
+
+  const handleApplyLayoutPreset = useCallback(
+    (presetId: LayoutPresetId) => {
+      setSelectedElement(null);
+      setActiveLayoutPreset(presetId);
+      commitState((prev) => applyLayoutPreset(prev, presetId));
+    },
+    [commitState]
+  );
+
+  // === FREE TEXT CRUD + LAYER DUPLICATION ===
+  const handleAddFreeText = useCallback(() => {
+    commitState((prev) => {
+      if (prev.freeTexts.length >= 5) return prev;
+      const newItem = createDefaultFreeText(prev.freeTexts.length);
+      return {
+        ...prev,
+        freeTexts: [...prev.freeTexts, newItem],
+      };
+    });
+  }, [commitState]);
+
+  const handleUpdateFreeText = useCallback(
+    (id: string, patch: Partial<FreeTextItem>, coalesceKey?: string) => {
+      commitState(
+        (prev) => ({
+          ...prev,
+          freeTexts: prev.freeTexts.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+        }),
+        coalesceKey
+      );
+    },
+    [commitState]
+  );
+
+  const handleDeleteFreeText = useCallback(
+    (id: string) => {
+      commitState((prev) => ({
+        ...prev,
+        freeTexts: prev.freeTexts.filter((t) => t.id !== id),
+      }));
+      setSelectedElement((cur) => (cur?.kind === 'text' && cur.id === id ? null : cur));
+    },
+    [commitState]
+  );
+
+  const handleDuplicateLayer = useCallback(
+    (sel: NonNullable<SelectedElement>) => {
+      if (state.freeTexts.length >= 5) {
+        showToast('Limite máximo de 5 textos livres atingido.', 'error');
+        return;
+      }
+
+      if (sel.kind === 'text') {
+        commitState((prev) => {
+          const orig = prev.freeTexts.find((t) => t.id === sel.id);
+          if (!orig || prev.freeTexts.length >= 5) return prev;
+          const copy: FreeTextItem = {
+            ...orig,
+            id: `txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            y: Math.min(0.92, orig.y + 0.065),
+            visible: true,
+          };
+          return { ...prev, freeTexts: [...prev.freeTexts, copy] };
+        });
+        showToast('Texto duplicado!');
+      } else {
+        // Duplicating a Rally Card spawns a styled editable Text Banner copy of its key info
+        const active =
+          state.stages.find((s) => s.id === state.activeStageId) || state.stages[0];
+        const cardCopyText =
+          sel.id === 'eventHeader'
+            ? state.eventHeader.title
+            : sel.id === 'crewBadge'
+            ? `#${state.crewBadge.carNumber} ${state.crewBadge.driver}`
+            : sel.id === 'podiumSeal'
+            ? `${state.crewBadge.placement || '1º'} ${state.crewBadge.podiumLabel || 'PÓDIO'}`
+            : sel.id === 'stageStats'
+            ? `${active?.customName || 'ESPECIAL'} · ${state.stageStats.officialTime}`
+            : sel.id === 'gpsLocation'
+            ? state.gpsLocation.title
+            : sel.id === 'interviewHeadline'
+            ? state.interviewHeadline.headline
+            : ELEMENT_LABELS[sel.id].toUpperCase();
+
+        commitState((prev) => {
+          if (prev.freeTexts.length >= 5) return prev;
+          const ov = prev.overlays[sel.id];
+          const copy: FreeTextItem = {
+            id: `txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            text: cardCopyText || 'RALLY',
+            color: '#FFFFFF',
+            style: 'red-banner',
+            font: 'condensed',
+            startTime: ov.startTime ?? 0,
+            endTime: ov.endTime ?? null,
+            enterAnimation: ov.enterAnimation,
+            loopAnimation: ov.loopAnimation,
+            exitAnimation: ov.exitAnimation,
+            x: ov.x,
+            y: Math.min(0.92, ov.y + 0.06),
+            scale: 0.92,
+            visible: true,
+          };
+          return { ...prev, freeTexts: [...prev.freeTexts, copy] };
+        });
+        showToast(`Card "${ELEMENT_LABELS[sel.id]}" duplicado como Texto Livre!`);
+      }
+    },
+    [state.freeTexts.length, state.stages, state.activeStageId, state.eventHeader.title, state.crewBadge, state.stageStats.officialTime, state.gpsLocation.title, state.interviewHeadline.headline, commitState, showToast]
   );
 
   // === EXPORT HANDLERS ===
   const handleExportPng = async () => {
     try {
-      setSelectedOverlay(null);
-      await exportPng1080x1920(state, currentTime, mediaEl, logoEl);
-      showToast('Foto 1080x1920 PNG exportada com sucesso!');
+      setSelectedElement(null);
+      await exportPng1080x1920(state, currentTime, mediaMapRef.current, logoEl, watermarkEl);
+      showToast(
+        state.media.backgroundMode === 'transparent'
+          ? 'Adesivo PNG Transparente 1080×1920 exportado com sucesso!'
+          : 'Foto 1080×1920 PNG exportada com sucesso!'
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao exportar PNG.', 'error');
     }
@@ -740,9 +1729,7 @@ export default function App() {
 
   const handleExportVideo = async () => {
     setIsPlaying(false);
-    setPreviewingTrackId(null);
-    audioControllerRef.current?.stop();
-    setSelectedOverlay(null);
+    setSelectedElement(null);
     const abort = new AbortController();
     exportAbortRef.current = abort;
     setExportProgress({ active: true, percent: 1, label: 'Iniciando renderização...' });
@@ -750,10 +1737,11 @@ export default function App() {
     try {
       const res = await exportVerticalVideo(
         state,
-        mediaEl,
+        mediaMapRef.current,
         logoEl,
         (percent, label) => setExportProgress({ active: true, percent, label }),
-        abort.signal
+        abort.signal,
+        watermarkEl
       );
       setExportProgress({ active: false, percent: 100, label: '' });
       showToast(
@@ -771,449 +1759,712 @@ export default function App() {
     }
   };
 
-  const tabs: Array<{ id: StudioTab; label: string; icon: React.ReactNode }> = [
-    { id: 'pista', label: 'Pista', icon: <Route className="h-3.5 w-3.5 shrink-0" /> },
-    { id: 'midia', label: 'Mídia', icon: <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" /> },
-    { id: 'cards', label: 'Cards', icon: <Layers className="h-3.5 w-3.5 shrink-0" /> },
-    { id: 'minimapa', label: 'Minimapa', icon: <MapIcon className="h-3.5 w-3.5 shrink-0" /> },
-    { id: 'audio', label: 'Áudio', icon: <Music className="h-3.5 w-3.5 shrink-0" /> },
+  const dadosTabs: Array<{ id: StudioTab; label: string; icon: React.ReactNode }> = [
+    { id: 'pista', label: 'Pista', icon: <Route className="h-4 w-4 shrink-0" /> },
+    { id: 'cards', label: 'Cards', icon: <LayoutTemplateIcon /> },
+    { id: 'minimapa', label: 'Mapa', icon: <MapIcon className="h-4 w-4 shrink-0" /> },
+    { id: 'camadas', label: 'Textos', icon: <Type className="h-4 w-4 shrink-0" /> },
   ];
 
-  const hasActiveAudio =
-    state.media.type === 'video' ||
-    state.audio.trackId !== 'none' ||
-    state.audio.countdownSfx ||
-    state.audio.engineTurboSfx;
+  const activeSegAtTime = resolveClipAtTime(state.clips, currentTime)?.segment;
+  const hasVideoAudio =
+    state.media.backgroundMode !== 'transparent' &&
+    Boolean(activeSegAtTime?.clip.type === 'video' || state.clips.some((c) => c.type === 'video'));
 
-  const panelsElement = (
+  const renderPanels = (tab: StudioTab, videoMenuMode = false) => (
     <EditorPanels
-      activeTab={activeTab}
+      activeTab={tab}
+      videoMenuMode={videoMenuMode}
+      focusedSection={focusedSection}
       state={state}
-      selectedOverlay={selectedOverlay}
       activeLayoutPreset={activeLayoutPreset}
-      previewingTrackId={previewingTrackId}
-      onSelectOverlay={setSelectedOverlay}
+      onSelectElement={handleSelectElementFromPanel}
+      onNavigateHome={() => handleNavigateMenuStep('home')}
       onApplyLayoutPreset={handleApplyLayoutPreset}
       onUploadKml={handleUploadKml}
       onResetSampleKml={handleResetSampleKml}
-      onSelectStage={(stageId) => setState((prev) => ({ ...prev, activeStageId: stageId }))}
+      onSelectStage={(stageId) =>
+        commitState((prev) => ({ ...prev, activeStageId: stageId }))
+      }
       onRenameStage={(stageId, customName) =>
-        setState((prev) => ({
-          ...prev,
-          stages: prev.stages.map((s) => (s.id === stageId ? { ...s, customName } : s)),
-        }))
+        commitState(
+          (prev) => ({
+            ...prev,
+            stages: prev.stages.map((s) => (s.id === stageId ? { ...s, customName } : s)),
+          }),
+          `rename-stage-${stageId}`
+        )
       }
       onUpdateStageDetails={(stageId, patch) =>
-        setState((prev) => ({
-          ...prev,
-          stages: prev.stages.map((s) =>
-            s.id === stageId ? { ...s, ...patch } : s
-          ),
-        }))
+        commitState(
+          (prev) => ({
+            ...prev,
+            stages: prev.stages.map((s) => (s.id === stageId ? { ...s, ...patch } : s)),
+          }),
+          `details-stage-${stageId}`
+        )
       }
       onToggleIgnoreTransit={handleToggleIgnoreTransit}
       onRefreshElevation={handleRefreshElevation}
-      onUploadMedia={handleUploadMedia}
+      onAddClips={handleAddClips}
+      onReplaceActiveClipMedia={handleReplaceActiveClipMedia}
       onResetSampleMedia={handleResetSampleMedia}
-      onCenterMedia={handleCenterMedia}
-      onUpdateMedia={(patch) =>
-        setState((prev) => ({ ...prev, media: { ...prev.media, ...patch } }))
+      onCenterClip={handleCenterClip}
+      onUpdateClip={handleUpdateClip}
+      onUpdateMedia={(patch, coalesceKey) =>
+        commitState(
+          (prev) => ({ ...prev, media: { ...prev.media, ...patch } }),
+          coalesceKey
+        )
       }
       onUpdateDuration={(durationSec) => {
-        setState((prev) => ({ ...prev, durationSec }));
+        commitState((prev) => ({ ...prev, durationSec }));
         setCurrentTime((t) => Math.min(t, durationSec));
       }}
-      onUseOriginalVideoDuration={handleUseOriginalVideoDuration}
-      onUpdateOverlay={(id, patch) =>
-        setState((prev) => ({
-          ...prev,
-          overlays: { ...prev.overlays, [id]: { ...prev.overlays[id], ...patch } },
-        }))
+      onUpdateOverlay={(id, patch, coalesceKey) =>
+        commitState(
+          (prev) => ({
+            ...prev,
+            overlays: { ...prev.overlays, [id]: { ...prev.overlays[id], ...patch } },
+          }),
+          coalesceKey
+        )
       }
       onUpdateMinimap={(patch: Partial<MinimapConfig>) =>
-        setState((prev) => ({ ...prev, minimap: { ...prev.minimap, ...patch } }))
+        commitState(
+          (prev) => ({ ...prev, minimap: { ...prev.minimap, ...patch } }),
+          'minimap-cfg'
+        )
       }
       onUpdateStageStats={(patch: Partial<StageStatsConfig>) =>
-        setState((prev) => ({ ...prev, stageStats: { ...prev.stageStats, ...patch } }))
+        commitState(
+          (prev) => ({ ...prev, stageStats: { ...prev.stageStats, ...patch } }),
+          'stage-stats'
+        )
       }
       onUpdateCrewBadge={(patch: Partial<CrewBadgeConfig>) =>
-        setState((prev) => ({ ...prev, crewBadge: { ...prev.crewBadge, ...patch } }))
+        commitState(
+          (prev) => ({ ...prev, crewBadge: { ...prev.crewBadge, ...patch } }),
+          'crew-badge'
+        )
       }
       onUpdateEventHeader={(patch: Partial<EventHeaderConfig>) =>
-        setState((prev) => ({ ...prev, eventHeader: { ...prev.eventHeader, ...patch } }))
+        commitState(
+          (prev) => ({ ...prev, eventHeader: { ...prev.eventHeader, ...patch } }),
+          'event-header'
+        )
       }
-      onUploadLogo={handleUploadLogo}
-      onUpdateAudio={(patch: Partial<AudioConfig>) =>
-        setState((prev) => ({ ...prev, audio: { ...prev.audio, ...patch } }))
+      onUploadLogo={(file) => void handleUploadLogo(file)}
+      onUpdateGpsLocation={(patch: Partial<GpsLocationConfig>) =>
+        commitState(
+          (prev) => ({ ...prev, gpsLocation: { ...prev.gpsLocation, ...patch } }),
+          'gps-loc'
+        )
       }
-      onTogglePreviewTrack={handleTogglePreviewTrack}
-      onTestSfx={handleTestSfx}
+      onUpdateStageSchedule={(patch: Partial<StageScheduleConfig>) =>
+        commitState(
+          (prev) => ({ ...prev, stageSchedule: { ...prev.stageSchedule, ...patch } }),
+          'stage-sched'
+        )
+      }
+      onUpdateStageIntro={(patch: Partial<StageIntroConfig>) =>
+        commitState(
+          (prev) => ({ ...prev, stageIntro: { ...prev.stageIntro, ...patch } }),
+          'stage-intro'
+        )
+      }
+      onUpdateBroadcastBar={(patch: Partial<BroadcastBarConfig>) =>
+        commitState(
+          (prev) => ({ ...prev, broadcastBar: { ...prev.broadcastBar, ...patch } }),
+          'broadcast-bar'
+        )
+      }
+      onUpdateInterviewHeadline={(patch: Partial<InterviewHeadlineConfig>) =>
+        commitState(
+          (prev) => ({ ...prev, interviewHeadline: { ...prev.interviewHeadline, ...patch } }),
+          'interview-hl'
+        )
+      }
+      onAddFreeText={handleAddFreeText}
+      onUpdateFreeText={handleUpdateFreeText}
+      onDeleteFreeText={handleDeleteFreeText}
+      onDuplicateLayer={handleDuplicateLayer}
     />
   );
 
   const activeStage =
     state.stages.find((s) => s.id === state.activeStageId) || state.stages[0];
 
-  if (showHome) {
-    return (
-      <>
-        <HomeScreen
-          crewBadge={state.crewBadge}
-          hasSavedSession={savedSessionExists}
-          activeStageName={activeStage?.customName || ''}
-          onStartNewWithKml={(file) => void handleUploadKml(file, true)}
-          onContinueLastEdit={() => setShowHome(false)}
-          onQuickMediaEdit={() => {
-            setActiveTab('midia');
-            setShowHome(false);
-          }}
-          onEditCrewProfile={() => {
-            setActiveTab('cards');
-            setShowHome(false);
-          }}
-        />
-        {toast && (
-          <div className="fixed top-4 right-4 z-50 flex max-w-xs items-center gap-2.5 rounded-xl border border-white/15 bg-zinc-950/95 px-3.5 py-2.5 text-xs font-medium text-white shadow-xl backdrop-blur-md">
-            {toast.type === 'error' ? (
-              <AlertCircle className="h-4 w-4 shrink-0 text-[#DC2626]" />
-            ) : (
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-            )}
-            <span className="flex-1">{toast.message}</span>
-            <button
-              type="button"
-              onClick={() => setToast(null)}
-              aria-label="Fechar aviso"
-              className="text-zinc-400 hover:text-white"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-      </>
-    );
-  }
+  const timelineProps = {
+    state,
+    currentTime,
+    selectedClipId: state.activeClipId,
+    selectedElement,
+    onSeek: (t: number) => {
+      setIsPlaying(false);
+      setCurrentTime(t);
+    },
+    onAddClips: handleAddClips,
+    onSelectClip: (clipId: string) =>
+      setState((prev) => ({ ...prev, activeClipId: clipId })),
+    onUpdateClip: handleUpdateClip,
+    onMoveClip: handleMoveClip,
+    onDuplicateClip: handleDuplicateClip,
+    onDeleteClip: handleDeleteClip,
+    onSelectElement: setSelectedElement,
+    onUpdateOverlayTiming: (
+      id: OverlayId,
+      startTime: number,
+      endTime: number | null,
+      coalesceKey?: string
+    ) =>
+      commitState(
+        (prev) => ({
+          ...prev,
+          overlays: {
+            ...prev.overlays,
+            [id]: { ...prev.overlays[id], startTime, endTime },
+          },
+        }),
+        coalesceKey
+      ),
+    onUpdateFreeTextTiming: (
+      id: string,
+      startTime: number,
+      endTime: number | null,
+      coalesceKey?: string
+    ) =>
+      commitState(
+        (prev) => ({
+          ...prev,
+          freeTexts: prev.freeTexts.map((t) =>
+            t.id === id ? { ...t, startTime, endTime } : t
+          ),
+        }),
+        coalesceKey
+      ),
+  };
+
+  const topMenuItems: Array<{ id: MainMenuStep; label: string; icon: React.ReactNode }> = [
+    { id: 'home', label: 'Início', icon: <Home className="h-4 w-4 shrink-0" /> },
+    { id: 'video', label: 'Montar Vídeo', icon: <Scissors className="h-4 w-4 shrink-0" /> },
+    { id: 'dados', label: 'Dados & Mapa', icon: <MapIcon className="h-4 w-4 shrink-0" /> },
+  ];
+
+  const isVideoStep = mainStep === 'video';
+  const isDadosStep = mainStep === 'dados';
 
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-[#09090B] text-zinc-100">
-      {/* TOP STUDIO BAR (hidden in fullscreen preview) */}
+      {/* CLEAN FIXED TOP NAVIGATION BAR (hidden only in clean fullscreen preview) */}
       {!isFullscreenPreview && (
-        <header className="flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-white/10 bg-[#111114] px-2.5 sm:px-5">
-          <div className="flex items-center gap-2 min-w-0">
-            <button
-              type="button"
-              onClick={() => {
-                setIsPlaying(false);
-                setPreviewingTrackId(null);
-                audioControllerRef.current?.stop();
-                setShowHome(true);
-              }}
-              title="Voltar para a Tela Inicial"
-              aria-label="Início"
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-900/80 px-2.5 text-xs font-medium text-zinc-300 hover:border-white/25 hover:text-white transition shrink-0 whitespace-nowrap"
-            >
-              <Home className="h-3.5 w-3.5 text-[#DC2626]" />
-              <span>Início</span>
-            </button>
+        <>
+          <header className="flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-white/10 bg-[#111114] px-3 sm:px-4">
+            {/* Zone 1: Brand + Undo / Redo */}
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => handleNavigateMenuStep('home')}
+                className="flex h-10 items-center gap-2 text-left shrink-0 rounded-lg focus:outline-none"
+                title="Ir para Início"
+              >
+                <img
+                  src="/app-icon.png"
+                  alt="PitStop Reels Studio"
+                  className="h-8 w-8 shrink-0 rounded-lg object-cover border border-white/10"
+                />
+                <span className="hidden xl:inline font-display text-lg font-extrabold tracking-wide text-white whitespace-nowrap">
+                  PitStop Reels Studio
+                </span>
+              </button>
 
-            <img
-              src="/app-icon.png"
-              alt="PitStop Reels Studio"
-              className="h-8 w-8 sm:h-7 sm:w-7 shrink-0 rounded-lg sm:rounded-md object-cover border border-white/10"
-            />
-            <span className="hidden sm:inline font-display text-lg sm:text-xl font-extrabold tracking-wide text-white whitespace-nowrap truncate">
-              PitStop Reels Studio
-            </span>
-          </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={historyPast.length === 0}
+                  onClick={handleUndo}
+                  title="Desfazer (Ctrl+Z)"
+                  aria-label="Desfazer"
+                  className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-zinc-900 text-zinc-200 hover:border-white/25 disabled:opacity-30 transition"
+                >
+                  <Undo2 className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={historyFuture.length === 0}
+                  onClick={handleRedo}
+                  title="Refazer (Ctrl+Y)"
+                  aria-label="Refazer"
+                  className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-zinc-900 text-zinc-200 hover:border-white/25 disabled:opacity-30 transition"
+                >
+                  <Redo2 className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleExportPng}
-              disabled={exportProgress.active}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 px-2.5 sm:px-3.5 text-xs font-semibold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 disabled:opacity-50 transition whitespace-nowrap shrink-0"
+            {/* Zone 2: Desktop 3-Step Navigation */}
+            <nav
+              aria-label="Navegação principal"
+              className="hidden md:flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1 shrink-0"
             >
-              <Camera className="h-3.5 w-3.5 text-zinc-300" />
-              <span className="hidden md:inline">Baixar Foto (1080x1920 PNG)</span>
-              <span className="md:hidden">Foto PNG</span>
-            </button>
+              {topMenuItems.map((item) => {
+                const active = mainStep === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleNavigateMenuStep(item.id)}
+                    className={`inline-flex h-10 items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#DC2626] text-white shadow-sm'
+                        : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
+                    }`}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
 
-            <button
-              type="button"
-              onClick={handleExportVideo}
-              disabled={exportProgress.active}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#DC2626] px-3 sm:px-4 text-xs font-semibold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
-            >
-              <Film className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">Exportar Vídeo Vertical (Reels)</span>
-              <span className="md:hidden">Exportar Reels</span>
-            </button>
-          </div>
-        </header>
+            {/* Zone 3: Delivery Actions (Baixar PNG & Exportar MP4) */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleExportPng}
+                disabled={exportProgress.active}
+                title={
+                  state.media.backgroundMode === 'transparent'
+                    ? 'Baixar PNG Transparente 1080×1920'
+                    : 'Baixar PNG 1080×1920'
+                }
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 px-2.5 sm:px-3.5 text-xs font-bold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 disabled:opacity-50 transition whitespace-nowrap shrink-0"
+              >
+                <Camera className="h-4 w-4 text-zinc-300 shrink-0" />
+                <span className="hidden sm:inline">Baixar PNG</span>
+                <span className="sm:hidden">PNG</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleExportVideo}
+                disabled={exportProgress.active}
+                title="Exportar Vídeo Reels MP4 9:16"
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#DC2626] px-2.5 sm:px-4 text-xs font-bold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
+              >
+                <Film className="h-4 w-4 shrink-0" />
+                <span className="hidden sm:inline">Exportar MP4</span>
+                <span className="sm:hidden">MP4</span>
+              </button>
+            </div>
+          </header>
+
+          {/* Mobile 3-Menu Segmented Bar (< md) */}
+          <nav
+            aria-label="Navegação principal mobile"
+            className="md:hidden shrink-0 border-b border-white/10 bg-[#111114] px-3 py-2"
+          >
+            <div className="grid grid-cols-3 gap-1 rounded-xl bg-zinc-950 p-1 border border-white/10">
+              {topMenuItems.map((item) => {
+                const active = mainStep === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleNavigateMenuStep(item.id)}
+                    className={`flex h-10 items-center justify-center gap-1 rounded-lg px-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
+                      active
+                        ? 'bg-[#DC2626] text-white shadow-sm'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+        </>
       )}
 
-      {/* WORKSPACE BODY */}
-      <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
-        {/* DESKTOP LEFT SIDEBAR (hidden in fullscreen preview) */}
-        {!isFullscreenPreview && (
-          <aside className="hidden lg:flex w-[420px] xl:w-[440px] shrink-0 flex-col border-r border-white/10 bg-[#111114]">
-            {/* 5 Pill Tabs */}
-            <div className="p-2.5 border-b border-white/10">
-              <div className="grid grid-cols-5 gap-1 rounded-full bg-zinc-950 p-1 border border-white/10">
-                {tabs.map((tab) => {
-                  const active = activeTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`flex h-9 items-center justify-center gap-1 rounded-full px-1.5 text-[11px] font-semibold transition whitespace-nowrap ${
-                        active
-                          ? 'bg-[#DC2626] text-white shadow-sm'
-                          : 'text-zinc-400 hover:text-zinc-100'
-                      }`}
-                    >
-                      {tab.icon}
-                      <span>{tab.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Scrollable Tab Body */}
-            <div className="studio-scroll flex-1 overflow-y-auto p-4">
-              {panelsElement}
-              <div className="mt-6 border-t border-white/8 pt-3 text-center text-[11px] font-medium text-zinc-500">
-                Desenvolvido por Márlon Zill · PitStop-Sports
-              </div>
-            </div>
-          </aside>
-        )}
-
-        {/* CENTER 9:16 INTERACTIVE STAGE */}
-        <main
-          className={`relative flex flex-1 min-h-0 flex-col items-center justify-between overflow-hidden ${
-            isFullscreenPreview
-              ? 'bg-[#050507] p-2 sm:p-4'
-              : 'bg-[#09090B] px-3 pt-2.5 pb-2 lg:p-5'
-          }`}
-        >
-          <div className="flex flex-1 min-h-0 w-full items-center justify-center">
-            <CanvasPreview
-              state={state}
-              currentTime={currentTime}
-              isPlaying={isPlaying}
-              selectedOverlay={isFullscreenPreview ? null : selectedOverlay}
-              showInstagramGuides={showInstagramGuides}
-              isFullscreen={isFullscreenPreview}
-              mediaEl={mediaEl}
-              logoEl={logoEl}
-              onSelectOverlay={setSelectedOverlay}
-              onMoveOverlay={handleMoveOverlay}
-              onResizeOverlay={handleResizeOverlay}
-              onToggleOverlayBg={handleToggleOverlayBg}
-              onHideOverlay={handleHideOverlay}
-              onPanMedia={(panX, panY) =>
-                setState((prev) => ({ ...prev, media: { ...prev.media, panX, panY } }))
-              }
-              onZoomMedia={(zoom) =>
-                setState((prev) => ({ ...prev, media: { ...prev.media, zoom } }))
-              }
-            />
-          </div>
-
-          {/* FULLSCREEN FLOATING CONTROLS */}
-          {isFullscreenPreview ? (
-            <>
-              <button
-                type="button"
-                onClick={() => setIsFullscreenPreview(false)}
-                title="Sair da Tela Cheia"
-                aria-label="Sair da Tela Cheia"
-                className="fixed top-3 right-3 z-40 inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/20 bg-zinc-950/85 px-3 text-xs font-semibold text-zinc-100 shadow-xl backdrop-blur-md hover:border-[#DC2626] hover:bg-zinc-900 transition"
-              >
-                <Minimize2 className="h-4 w-4 text-[#DC2626]" />
-                <span>Sair da Tela Cheia</span>
-              </button>
-
-              <div className="fixed bottom-4 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-2xl border border-white/15 bg-zinc-950/85 px-3 py-1.5 shadow-2xl backdrop-blur-md">
+      {/* === MENU 1: INÍCIO (CENTRAL DE PROJETOS E PERFIL) === */}
+      {mainStep === 'home' ? (
+        <div className="studio-scroll flex-1 min-h-0 overflow-y-auto">
+          <HomeScreen
+            crewBadge={state.crewBadge}
+            crewProfiles={crewProfiles}
+            activeCrewProfileId={activeCrewProfileId}
+            eventWatermark={state.eventWatermark}
+            watermarkPreviewEl={watermarkEl}
+            hasSavedSession={savedSessionExists}
+            activeStageName={activeStage?.customName || ''}
+            drafts={drafts}
+            onCreateFullVideo={() => {
+              commitState((prev) =>
+                prev.media.backgroundMode === 'transparent'
+                  ? { ...prev, media: { ...prev.media, backgroundMode: 'media' } }
+                  : prev
+              );
+              setTimelineCollapsed(false);
+              setMobileStep('edit');
+              setMainStep('video');
+            }}
+            onOpenStravaOverlay={() => {
+              commitState((prev) => ({
+                ...prev,
+                media: { ...prev.media, backgroundMode: 'transparent' },
+              }));
+              setActiveTab('pista');
+              setMobileSubTab('pista');
+              setMobileStep('preview');
+              setMainStep('dados');
+            }}
+            onResumeCurrentSession={() => {
+              setActiveTab('pista');
+              setMobileSubTab('pista');
+              setMobileStep('preview');
+              setMainStep('dados');
+            }}
+            onStartNewProject={handleStartNewProject}
+            onSelectCrewProfile={handleSelectCrewProfile}
+            onSaveCrewProfileChanges={handleSaveCrewProfileChanges}
+            onDeleteCrewProfile={handleDeleteCrewProfile}
+            onUploadEventWatermark={(file) => void handleUploadEventWatermark(file)}
+            onUpdateEventWatermark={handleUpdateEventWatermark}
+            onSaveCurrentDraft={() => void handleSaveCurrentDraft()}
+            onOpenDraft={handleOpenDraft}
+            onDownloadDraftBackup={(draft) => void handleDownloadDraftBackup(draft)}
+            onDuplicateDraft={(id) => void handleDuplicateDraft(id)}
+            onDeleteDraft={(id) => void handleDeleteDraft(id)}
+            onImportBackupFile={(file) => void handleImportBackupFile(file)}
+          />
+        </div>
+      ) : (
+        /* === MENU 2 (MONTAR VÍDEO) & MENU 3 (DADOS & MAPA) WORKSPACE === */
+        <>
+          {/* MOBILE 2-STEP SUB-SWITCHER (< lg, hidden in clean fullscreen preview) */}
+          {!isFullscreenPreview && (
+            <div className="lg:hidden shrink-0 border-b border-white/10 bg-[#111114] px-3 py-2">
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-zinc-950 p-1 border border-white/10">
                 <button
                   type="button"
-                  onClick={handleTogglePlay}
-                  aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                  onClick={() => {
+                    setSelectedElement(null);
+                    setMobileStep('edit');
+                  }}
+                  className={`flex h-10 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition whitespace-nowrap ${
+                    mobileStep === 'edit'
+                      ? 'bg-[#DC2626] text-white shadow-sm'
+                      : 'text-zinc-400 hover:text-zinc-100'
+                  }`}
                 >
-                  {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
+                  {isVideoStep ? (
+                    <>
+                      <Scissors className="h-4 w-4 shrink-0" />
+                      <span>1. Clipes &amp; Filtros</span>
+                    </>
+                  ) : (
+                    <>
+                      <SlidersHorizontal className="h-4 w-4 shrink-0" />
+                      <span>1. Editar Dados</span>
+                    </>
+                  )}
                 </button>
 
-                <span className="font-mono-tabular text-xs font-medium text-zinc-200 whitespace-nowrap px-1">
-                  {formatClock(currentTime)} / {formatClock(state.durationSec)}
-                </span>
-
-                {hasActiveAudio && (
-                  <button
-                    type="button"
-                    onClick={() => setIsMuted((m) => !m)}
-                    title={isMuted ? 'Ativar áudio' : 'Silenciar'}
-                    aria-label="Alternar áudio"
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-zinc-300 hover:text-white border border-white/10 transition"
-                  >
-                    {isMuted ? (
-                      <VolumeX className="h-3.5 w-3.5" />
-                    ) : (
-                      <Volume2 className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                )}
-              </div>
-            </>
-          ) : (
-            /* PLAYBACK & SAFE-GUIDE BAR */
-            <div className="mt-2.5 flex w-full max-w-[490px] shrink-0 items-center gap-1.5 sm:gap-2 rounded-xl border border-white/10 bg-[#111114] px-2 sm:px-2.5 py-1.5">
-              <button
-                type="button"
-                onClick={handleTogglePlay}
-                aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
-              >
-                {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
-              </button>
-
-              <input
-                type="range"
-                min={0}
-                max={state.durationSec}
-                step={0.05}
-                value={currentTime}
-                onChange={(e) => {
-                  setIsPlaying(false);
-                  setCurrentTime(Number.parseFloat(e.target.value));
-                }}
-                aria-label="Linha do tempo"
-                className="studio-slider flex-1 min-w-[48px]"
-              />
-
-              <span className="font-mono-tabular text-[11px] font-medium text-zinc-300 whitespace-nowrap shrink-0">
-                {formatClock(currentTime)} / {formatClock(state.durationSec)}
-              </span>
-
-              {hasActiveAudio && (
                 <button
                   type="button"
-                  onClick={() => setIsMuted((m) => !m)}
-                  title={isMuted ? 'Ativar áudio' : 'Silenciar'}
-                  aria-label="Alternar áudio"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-zinc-300 hover:text-white border border-white/10 transition"
+                  onClick={() => setMobileStep('preview')}
+                  className={`flex h-10 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition whitespace-nowrap ${
+                    mobileStep === 'preview'
+                      ? 'bg-[#DC2626] text-white shadow-sm'
+                      : 'text-zinc-400 hover:text-zinc-100'
+                  }`}
                 >
-                  {isMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                  <Eye className="h-4 w-4 shrink-0" />
+                  <span>2. Preview 9:16</span>
                 </button>
-              )}
-
-              <button
-                type="button"
-                onClick={handleCenterMedia}
-                title="Centralizar fundo"
-                aria-label="Centralizar fundo"
-                className="hidden sm:flex h-8 items-center gap-1 rounded-lg bg-zinc-900 px-2 text-[11px] font-medium text-zinc-300 hover:text-white border border-white/10 transition shrink-0"
-              >
-                <RotateCcw className="h-3 w-3" />
-                <span>Centralizar</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowInstagramGuides((g) => !g)}
-                title="Guias Instagram"
-                className={`flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition shrink-0 whitespace-nowrap ${
-                  showInstagramGuides
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
-                    : 'bg-zinc-900 text-zinc-300 border border-white/10 hover:text-white'
-                }`}
-              >
-                <Grid className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Guias Instagram</span>
-                <span className="sm:hidden">Guias</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedOverlay(null);
-                  setIsFullscreenPreview(true);
-                }}
-                title="Tela Cheia"
-                aria-label="Tela Cheia"
-                className="flex h-8 items-center gap-1 rounded-lg bg-zinc-900 px-2 text-[11px] font-medium text-zinc-300 border border-white/10 hover:text-white hover:border-white/25 transition shrink-0 whitespace-nowrap"
-              >
-                <Maximize2 className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Tela Cheia</span>
-              </button>
+              </div>
             </div>
           )}
-        </main>
 
-        {/* MOBILE BOTTOM COMPACT DRAWER (< lg, hidden in fullscreen preview) */}
-        {!isFullscreenPreview && (
-          <section className="lg:hidden shrink-0 border-t border-white/10 bg-[#111114] rounded-t-2xl flex flex-col">
-            {/* Drawer Collapse/Expand Bar + 5 Thumb Tabs */}
-            <div
-              className={`flex items-center gap-1.5 px-2 pt-2 pb-1.5 ${
-                mobileDrawerCollapsed ? '' : 'border-b border-white/8'
-              }`}
-            >
-              <div className="grid flex-1 grid-cols-5 gap-0.5 rounded-full bg-zinc-950 p-1 border border-white/10">
-                {tabs.map((tab) => {
-                  const active = activeTab === tab.id && !mobileDrawerCollapsed;
-                  return (
+          {/* WORKSPACE BODY */}
+          <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+            <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
+              {/* DESKTOP LEFT SIDEBAR (hidden on < lg and hidden in clean fullscreen) */}
+              {!isFullscreenPreview && (
+                <aside className="hidden lg:flex w-[400px] xl:w-[430px] shrink-0 flex-col border-r border-white/10 bg-[#111114]">
+                  {isVideoStep ? (
+                    <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-white/10">
+                      <div className="flex items-center gap-2">
+                        <SlidersHorizontal className="h-5 w-5 text-[#DC2626]" />
+                        <span className="text-xs font-bold uppercase tracking-wider text-zinc-200">
+                          Clipes, Enquadramento &amp; Filtros
+                        </span>
+                      </div>
+                      <span className="text-xs font-mono-tabular text-zinc-400">
+                        {state.clips.length} {state.clips.length === 1 ? 'clipe' : 'clipes'}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="p-3 border-b border-white/10">
+                      <div className="grid grid-cols-4 gap-1 rounded-xl bg-zinc-950 p-1 border border-white/10">
+                        {dadosTabs.map((tab) => {
+                          const active = activeTab === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setActiveTab(tab.id)}
+                              className={`flex h-10 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition whitespace-nowrap ${
+                                active
+                                  ? 'bg-[#DC2626] text-white shadow-sm'
+                                  : 'text-zinc-400 hover:text-zinc-100'
+                              }`}
+                            >
+                              {tab.icon}
+                              <span>{tab.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="studio-scroll flex-1 overflow-y-auto p-4">
+                    {isVideoStep
+                      ? renderPanels('midia', true)
+                      : renderPanels(activeTab === 'midia' ? 'pista' : activeTab, false)}
+                    <div className="mt-6 border-t border-white/8 pt-3 text-center text-[11px] font-medium text-zinc-500">
+                      Desenvolvido por Márlon Zill · PitStop-Sports
+                    </div>
+                  </div>
+                </aside>
+              )}
+
+              {/* MOBILE ETAPA 1 (< lg when mobileStep === 'edit') */}
+              {!isFullscreenPreview && mobileStep === 'edit' && (
+                <section className="lg:hidden flex flex-1 min-h-0 flex-col bg-[#09090B]">
+                  {isDadosStep && (
+                    <div className="shrink-0 border-b border-white/10 bg-[#111114]/95 px-3 py-2">
+                      <div className="grid grid-cols-4 gap-1 rounded-xl bg-zinc-950 p-1 border border-white/10">
+                        {dadosTabs.map((tab) => {
+                          const active = mobileSubTab === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setMobileSubTab(tab.id)}
+                              className={`flex h-10 items-center justify-center gap-1 rounded-lg px-1.5 text-xs font-bold transition whitespace-nowrap ${
+                                active
+                                  ? 'bg-[#DC2626] text-white shadow-sm'
+                                  : 'text-zinc-400 hover:text-zinc-100'
+                              }`}
+                            >
+                              {tab.icon}
+                              <span>{tab.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="studio-scroll flex-1 overflow-y-auto px-4 py-4 space-y-4">
+                    {isVideoStep ? (
+                      <>
+                        <div className="rounded-2xl border border-white/10 overflow-hidden">
+                          <TimelineStudio {...timelineProps} compactMode videoOnlyMode />
+                        </div>
+                        {renderPanels('midia', true)}
+                      </>
+                    ) : (
+                      renderPanels(mobileSubTab === 'midia' ? 'pista' : mobileSubTab, false)
+                    )}
+
                     <button
-                      key={tab.id}
                       type="button"
-                      onClick={() => {
-                        setActiveTab(tab.id);
-                        setMobileDrawerCollapsed(false);
-                      }}
-                      className={`flex h-9 items-center justify-center gap-1 rounded-full px-1 text-[10px] sm:text-[11px] font-semibold transition whitespace-nowrap ${
-                        active ? 'bg-[#DC2626] text-white' : 'text-zinc-400 hover:text-zinc-100'
-                      }`}
+                      onClick={() => setMobileStep('preview')}
+                      className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-bold text-white shadow-lg shadow-[#DC2626]/20 hover:bg-[#B91C1C] transition"
                     >
-                      {tab.icon}
-                      <span>{tab.label}</span>
+                      <Eye className="h-4 w-4 shrink-0" />
+                      <span>
+                        {isVideoStep
+                          ? 'Visualizar Vídeo (9:16)'
+                          : 'Visualizar & Ajustar no Preview 9:16'}
+                      </span>
                     </button>
-                  );
-                })}
-              </div>
 
-              <button
-                type="button"
-                onClick={() => setMobileDrawerCollapsed((v) => !v)}
-                aria-label={mobileDrawerCollapsed ? 'Expandir menu inferior' : 'Recolher menu inferior'}
-                title={mobileDrawerCollapsed ? 'Expandir menu inferior' : 'Recolher menu inferior'}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-900 text-zinc-300 hover:text-white"
+                    <div className="border-t border-white/8 pt-3 pb-2 text-center text-[11px] font-medium text-zinc-500">
+                      Desenvolvido por Márlon Zill · PitStop-Sports
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {/* 9:16 INTERACTIVE STAGE (Clean video-only in Menu 2; Full telemetry/cards/drag in Menu 3) */}
+              <main
+                className={`relative flex-1 min-h-0 flex-col items-center justify-between overflow-hidden ${
+                  isFullscreenPreview
+                    ? 'flex bg-[#050507] p-2 sm:p-4'
+                    : mobileStep === 'preview'
+                    ? 'flex bg-[#09090B] px-3 pt-2 pb-2 lg:p-3'
+                    : 'hidden lg:flex bg-[#09090B] lg:p-3'
+                }`}
               >
-                {mobileDrawerCollapsed ? (
-                  <ChevronUp className="h-4 w-4" />
+                <div className="flex flex-1 min-h-0 w-full items-center justify-center">
+                  <CanvasPreview
+                    state={state}
+                    currentTime={currentTime}
+                    isPlaying={isPlaying}
+                    selectedElement={isFullscreenPreview || isVideoStep ? null : selectedElement}
+                    showInstagramGuides={showInstagramGuides}
+                    isFullscreen={isFullscreenPreview}
+                    hideOverlays={isVideoStep}
+                    mediaMap={mediaMapRef.current}
+                    mediaVersion={mediaVersion}
+                    logoEl={logoEl}
+                    watermarkEl={watermarkEl}
+                    onSelectElement={setSelectedElement}
+                    onMoveElement={handleMoveElement}
+                    onResizeElement={handleResizeElement}
+                    onSetElementScale={handleSetElementScale}
+                    onSetOverlayBgStyle={handleSetOverlayBgStyle}
+                    onToggleElementStyle={handleToggleElementStyle}
+                    onHideElement={handleHideElement}
+                    onEditElement={handleEditElementFromCanvas}
+                    onPanClip={(clipId, panX, panY) =>
+                      handleUpdateClip(clipId, { panX, panY }, `pan-${clipId}`)
+                    }
+                    onZoomClip={(clipId, zoom) =>
+                      handleUpdateClip(clipId, { zoom }, `zoom-${clipId}`)
+                    }
+                    onFullscreenTap={handleTogglePlay}
+                  />
+                </div>
+
+                {/* CLEAN FULLSCREEN MODE: ONLY A DISCREET "X" BUTTON IN TOP-RIGHT */}
+                {isFullscreenPreview ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsFullscreenPreview(false)}
+                    title="Fechar Visualização Limpa"
+                    aria-label="Fechar Visualização Limpa"
+                    className="fixed top-3 right-3 z-50 flex h-11 w-11 items-center justify-center rounded-full border border-white/25 bg-zinc-950/80 text-white shadow-xl backdrop-blur-md hover:border-[#DC2626] hover:bg-zinc-900 transition"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
                 ) : (
-                  <ChevronDown className="h-4 w-4" />
+                  <div className="w-full max-w-[540px] shrink-0 pt-2">
+                    {/* PLAYBACK, GUIDES & VER LIMPO BAR */}
+                    <div className="flex w-full items-center gap-2 rounded-xl border border-white/10 bg-[#111114] px-2.5 py-1.5">
+                      <button
+                        type="button"
+                        onClick={handleTogglePlay}
+                        aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                      >
+                        {isPlaying ? (
+                          <Pause className="h-4 w-4" />
+                        ) : (
+                          <Play className="h-4 w-4 ml-0.5" />
+                        )}
+                      </button>
+
+                      <input
+                        type="range"
+                        min={0}
+                        max={totalDuration}
+                        step={0.05}
+                        value={currentTime}
+                        onChange={(e) => {
+                          setIsPlaying(false);
+                          setCurrentTime(Number.parseFloat(e.target.value));
+                        }}
+                        aria-label="Linha do tempo"
+                        className="studio-slider flex-1 min-w-[48px]"
+                      />
+
+                      <span className="font-mono-tabular text-xs font-medium text-zinc-300 whitespace-nowrap shrink-0">
+                        {formatClock(currentTime)} / {formatClock(totalDuration)}
+                      </span>
+
+                      {hasVideoAudio && (
+                        <button
+                          type="button"
+                          onClick={() => setIsMuted((m) => !m)}
+                          title={isMuted ? 'Ativar áudio do vídeo' : 'Silenciar vídeo'}
+                          aria-label="Alternar áudio do vídeo"
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-zinc-300 hover:text-white border border-white/10 transition"
+                        >
+                          {isMuted ? (
+                            <VolumeX className="h-4 w-4" />
+                          ) : (
+                            <Volume2 className="h-4 w-4" />
+                          )}
+                        </button>
+                      )}
+
+                      {state.media.backgroundMode !== 'transparent' && activeSegAtTime && (
+                        <button
+                          type="button"
+                          onClick={() => handleCenterClip(activeSegAtTime.clip.id)}
+                          title="Centralizar clipe atual"
+                          aria-label="Centralizar clipe atual"
+                          className="hidden sm:flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-semibold text-zinc-300 hover:text-white border border-white/10 transition shrink-0 whitespace-nowrap"
+                        >
+                          <RotateCcw className="h-4 w-4" />
+                          <span>Centralizar</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => setShowInstagramGuides((g) => !g)}
+                        title="Guias Instagram"
+                        className={`flex h-10 items-center gap-1.5 rounded-lg px-2.5 sm:px-3 text-xs font-semibold transition shrink-0 whitespace-nowrap ${
+                          showInstagramGuides
+                            ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
+                            : 'bg-zinc-900 text-zinc-300 border border-white/10 hover:text-white'
+                        }`}
+                      >
+                        <Grid className="h-4 w-4 shrink-0" />
+                        <span className="hidden sm:inline">Guias</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedElement(null);
+                          setIsFullscreenPreview(true);
+                        }}
+                        title="Ver Limpo (100% Tela Cheia)"
+                        aria-label="Ver Limpo (100% Tela Cheia)"
+                        className="flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-bold text-zinc-100 border border-white/15 hover:text-white hover:border-[#DC2626] transition shrink-0 whitespace-nowrap"
+                      >
+                        <Maximize2 className="h-4 w-4 text-[#DC2626] shrink-0" />
+                        <span>Ver Limpo</span>
+                      </button>
+                    </div>
+                  </div>
                 )}
-              </button>
+              </main>
             </div>
 
-            <div
-              className={`studio-scroll overflow-y-auto transition-all duration-200 ${
-                mobileDrawerCollapsed
-                  ? 'h-0 py-0 px-3.5 overflow-hidden opacity-0 pointer-events-none'
-                  : 'h-[31dvh] px-3.5 py-3 opacity-100'
-              }`}
-            >
-              {panelsElement}
-              <div className="mt-5 border-t border-white/8 pt-3 pb-1 text-center text-[11px] font-medium text-zinc-500">
-                Desenvolvido por Márlon Zill · PitStop-Sports
-              </div>
-            </div>
-          </section>
-        )}
-      </div>
+            {/* DESKTOP BOTTOM VIDEO-ONLY TIMELINE DOCK (ONLY IN MENU 2: MONTAR VÍDEO) */}
+            {!isFullscreenPreview && isVideoStep && (
+              <section className="hidden lg:block shrink-0 border-t border-white/10 bg-[#111114]">
+                <TimelineStudio
+                  {...timelineProps}
+                  videoOnlyMode
+                  isCollapsed={timelineCollapsed}
+                  onToggleCollapse={() => setTimelineCollapsed((c) => !c)}
+                />
+              </section>
+            )}
+          </div>
+        </>
+      )}
 
       {/* EXPORT VIDEO PROGRESS MODAL */}
       {exportProgress.active && (
@@ -1240,7 +2491,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => exportAbortRef.current?.abort()}
-              className="w-full h-10 rounded-xl border border-white/15 bg-zinc-900 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 transition"
+              className="w-full h-11 rounded-xl border border-white/15 bg-zinc-900 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 transition"
             >
               Cancelar Exportação
             </button>
@@ -1250,7 +2501,7 @@ export default function App() {
 
       {/* TOAST FEEDBACK */}
       {toast && (
-        <div className="fixed top-16 right-4 z-50 flex max-w-xs items-center gap-2.5 rounded-xl border border-white/15 bg-zinc-950/95 px-3.5 py-2.5 text-xs font-medium text-white shadow-xl backdrop-blur-md">
+        <div className="fixed top-16 right-4 z-50 flex max-w-xs items-center gap-2.5 rounded-xl border border-white/15 bg-zinc-950/95 px-4 py-3 text-xs font-medium text-white shadow-xl backdrop-blur-md">
           {toast.type === 'error' ? (
             <AlertCircle className="h-4 w-4 shrink-0 text-[#DC2626]" />
           ) : (
@@ -1263,10 +2514,14 @@ export default function App() {
             aria-label="Fechar aviso"
             className="text-zinc-400 hover:text-white"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
       )}
     </div>
   );
+}
+
+function LayoutTemplateIcon() {
+  return <Film className="h-4 w-4 shrink-0" />;
 }

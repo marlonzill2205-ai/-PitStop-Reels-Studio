@@ -3,9 +3,36 @@ export type OverlayId =
   | 'minimap'
   | 'stageStats'
   | 'crewBadge'
-  | 'elevationChart';
+  | 'podiumSeal'
+  | 'elevationChart'
+  | 'gpsLocation'
+  | 'stageSchedule'
+  | 'stageIntro'
+  | 'broadcastBar'
+  | 'interviewHeadline'
+  | 'eventWatermark';
 
+export type EditorMode = 'quick' | 'timeline';
+export type MainMenuStep = 'home' | 'video' | 'dados';
 export type OverlayStyle = 'clean' | 'card';
+
+export type EnterAnimationType =
+  | 'none'
+  | 'neon-flash'
+  | 'slide'
+  | 'bounce'
+  | 'spin'
+  | 'zoom-in'
+  | 'typewriter';
+
+export type LoopAnimationType = 'none' | 'neon-pulse' | 'pulse';
+
+export type ExitAnimationType =
+  | 'none'
+  | 'slide-out'
+  | 'flicker-off'
+  | 'shrink'
+  | 'fade-out';
 
 export type VisualFilterId =
   | 'original'
@@ -19,20 +46,36 @@ export type VisualFilterId =
   | 'noir'
   | 'serra-neblina';
 
-export type AudioTrackId =
-  | 'none'
-  | 'adrenaline'
-  | 'synthwave'
-  | 'percussion'
-  | 'podium'
-  | 'apex';
-
 export type LayoutPresetId =
   | 'resultado'
   | 'tracado'
   | 'minimalista'
   | 'dupla'
-  | 'capa';
+  | 'capa'
+  | 'transmissao';
+
+export type BackgroundMode = 'media' | 'transparent';
+export type TransparentVideoBg = 'chroma-green' | 'blend-black';
+
+export type ClipSpeed = 0.5 | 1 | 1.5;
+export type ClipTransitionType = 'cut' | 'flash' | 'fade';
+
+export interface TimelineClip {
+  id: string;
+  type: 'image' | 'video';
+  src: string;
+  fileName: string;
+  rawDuration: number; // Max duration of source (video length or 60s for image)
+  trimStart: number; // Source start sec
+  trimEnd: number; // Source end sec
+  speed: ClipSpeed;
+  transitionIn: ClipTransitionType;
+  volume: number; // 0..1 original clip audio
+  panX: number; // -1.25..1.25
+  panY: number; // -1.25..1.25
+  zoom: number; // 1..3
+  kenBurns: boolean;
+}
 
 export interface TrackPoint {
   lat: number;
@@ -63,32 +106,23 @@ export interface OverlayTransform {
   scale: number; // 0.6..1.8
   visible: boolean;
   bgStyle: OverlayStyle;
+  startTime: number; // Timeline In (seconds)
+  endTime: number | null; // Timeline Out (seconds, null = end of timeline)
+  enterAnimation: EnterAnimationType;
+  loopAnimation: LoopAnimationType;
+  exitAnimation: ExitAnimationType;
 }
 
 export type OverlayMap = Record<OverlayId, OverlayTransform>;
 
 export interface MediaState {
-  type: 'image' | 'video';
-  src: string;
-  fileName: string;
-  panX: number; // -1..1
-  panY: number; // -1..1
-  zoom: number; // 1.0..3.0
-  kenBurns: boolean;
   brightness: number; // 0.5..1.5
   contrast: number; // 0.5..1.5
   vignette: number; // 0..1
   visualFilter: VisualFilterId;
   filterIntensity: number; // 0..1
-  originalVideoDuration: number | null;
-}
-
-export interface AudioConfig {
-  trackId: AudioTrackId;
-  countdownSfx: boolean;
-  engineTurboSfx: boolean;
-  musicVolume: number; // 0..1
-  videoVolume: number; // 0..1
+  backgroundMode: BackgroundMode;
+  transparentVideoBg: TransparentVideoBg;
 }
 
 export interface MinimapConfig {
@@ -106,8 +140,8 @@ export interface StageStatsConfig {
 
 export type CrewFlagId =
   | 'none'
-  | 'br'
   | 'rs'
+  | 'br'
   | 'ar'
   | 'uy'
   | 'py'
@@ -115,16 +149,57 @@ export type CrewFlagId =
   | 'pt'
   | 'it';
 
+export type CarBrandId =
+  | 'none'
+  | 'fiat'
+  | 'peugeot'
+  | 'volkswagen'
+  | 'hyundai'
+  | 'renault'
+  | 'ford'
+  | 'mitsubishi'
+  | 'subaru'
+  | 'toyota'
+  | 'citroen';
+
+export type CrewDisplayMode = 'both' | 'driver' | 'coDriver';
+
+export type CrewBadgeVisualStyle =
+  | 'classic'
+  | 'wrc-strip'
+  | 'footer-bar'
+  | 'vertical-sport';
+
 export interface CrewBadgeConfig {
   carNumber: string;
   driver: string;
   coDriver: string;
   team: string;
   instagram: string;
-  placement: string; // '' | '1º' | '2º' | '3º' | custom
+  placement: string; // '1º' | '2º' | '3º' | custom
+  podiumLabel?: string; // e.g. 'PÓDIO' | 'GERAL'
   category: string;
   flag: CrewFlagId;
+  coDriverFlag: CrewFlagId;
+  carBrand: CarBrandId;
   carModel: string;
+  displayMode?: CrewDisplayMode;
+  visualStyle?: CrewBadgeVisualStyle;
+}
+
+export interface SavedCrewProfile {
+  id: string;
+  crew: CrewBadgeConfig;
+  updatedAt: number;
+}
+
+export type WatermarkMode = 'cutout' | 'badge' | 'original';
+
+export interface EventWatermarkConfig {
+  enabled: boolean;
+  src: string | null;
+  mode: WatermarkMode;
+  opacity: number; // 0.15..1.0
 }
 
 export interface EventHeaderConfig {
@@ -134,22 +209,84 @@ export interface EventHeaderConfig {
   showLogo: boolean;
 }
 
+export interface GpsLocationConfig {
+  title: string;
+  coordsOrCity: string;
+  dayShift: string;
+}
+
+export interface StageScheduleConfig {
+  headerLabel: string;
+  maxItems: number;
+}
+
+export interface StageIntroConfig {
+  topBannerText: string;
+  passCountText: string;
+  lengthBadgeText: string;
+}
+
+export interface BroadcastBarConfig {
+  rightBlockColor: string;
+  rightMetricMode: 'time' | 'distance';
+}
+
+export interface InterviewHeadlineConfig {
+  tag: string;
+  tagColor: string;
+  headline: string;
+}
+
+export type FreeTextStyle = 'clean-outline' | 'red-banner' | 'dark-box';
+export type FreeTextFont = 'condensed' | 'impact' | 'modern';
+
+export interface FreeTextItem {
+  id: string;
+  text: string;
+  color: string;
+  style: FreeTextStyle;
+  font: FreeTextFont;
+  startTime: number;
+  endTime: number | null;
+  enterAnimation: EnterAnimationType;
+  loopAnimation: LoopAnimationType;
+  exitAnimation: ExitAnimationType;
+  x: number;
+  y: number;
+  scale: number;
+  visible: boolean;
+}
+
+export type SelectedElement =
+  | { kind: 'overlay'; id: OverlayId }
+  | { kind: 'text'; id: string }
+  | null;
+
 export interface StudioState {
   stages: RallyStage[];
   activeStageId: string;
   ignoreTransit: boolean;
-  durationSec: number;
+  durationSec: number; // Used when backgroundMode === 'transparent', or mirrors sum of clips
+  clips: TimelineClip[];
+  activeClipId: string;
   media: MediaState;
-  audio: AudioConfig;
   overlays: OverlayMap;
   minimap: MinimapConfig;
   stageStats: StageStatsConfig;
   crewBadge: CrewBadgeConfig;
   eventHeader: EventHeaderConfig;
+  eventWatermark: EventWatermarkConfig;
+  gpsLocation: GpsLocationConfig;
+  stageSchedule: StageScheduleConfig;
+  stageIntro: StageIntroConfig;
+  broadcastBar: BroadcastBarConfig;
+  interviewHeadline: InterviewHeadlineConfig;
+  freeTexts: FreeTextItem[];
 }
 
 export interface OverlayRect {
-  id: OverlayId;
+  kind: 'overlay' | 'text';
+  id: string;
   x: number; // 1080px space
   y: number; // 1920px space
   width: number;

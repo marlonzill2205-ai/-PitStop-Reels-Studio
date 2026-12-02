@@ -1,4 +1,14 @@
-import type { LayoutPresetId, StudioState } from '../types/studio';
+import type {
+  EnterAnimationType,
+  ExitAnimationType,
+  LayoutPresetId,
+  LoopAnimationType,
+  OverlayId,
+  OverlayMap,
+  OverlayStyle,
+  OverlayTransform,
+  StudioState,
+} from '../types/studio';
 
 export interface LayoutPresetDefinition {
   id: LayoutPresetId;
@@ -32,9 +42,75 @@ export const LAYOUT_PRESETS: LayoutPresetDefinition[] = [
     name: 'Capa de Etapa (Pódio)',
     description: 'Cabeçalho e logo ampliados + destaque central de colocação',
   },
+  {
+    id: 'transmissao',
+    name: 'Transmissão TV (WRC / BR)',
+    description: 'Localização GPS + Apresentação da Especial + Barra Inferior Oficial',
+  },
 ];
 
+function makeOverlay(
+  x: number,
+  y: number,
+  scale: number,
+  visible: boolean,
+  bgStyle: OverlayStyle,
+  enterAnimation: EnterAnimationType = 'none',
+  loopAnimation: LoopAnimationType = 'none',
+  exitAnimation: ExitAnimationType = 'none',
+  startTime = 0,
+  endTime: number | null = null
+): OverlayTransform {
+  return {
+    x,
+    y,
+    scale,
+    visible,
+    bgStyle,
+    startTime,
+    endTime,
+    enterAnimation,
+    loopAnimation,
+    exitAnimation,
+  };
+}
+
+function baseHiddenExtras(prev: OverlayMap): Pick<
+  OverlayMap,
+  | 'gpsLocation'
+  | 'stageSchedule'
+  | 'stageIntro'
+  | 'broadcastBar'
+  | 'interviewHeadline'
+  | 'eventWatermark'
+> {
+  const keys: Array<
+    'gpsLocation' | 'stageSchedule' | 'stageIntro' | 'broadcastBar' | 'interviewHeadline'
+  > = ['gpsLocation', 'stageSchedule', 'stageIntro', 'broadcastBar', 'interviewHeadline'];
+  const out = {} as Pick<
+    OverlayMap,
+    | 'gpsLocation'
+    | 'stageSchedule'
+    | 'stageIntro'
+    | 'broadcastBar'
+    | 'interviewHeadline'
+    | 'eventWatermark'
+  >;
+  for (const k of keys) {
+    out[k] = { ...prev[k], visible: false };
+  }
+  out.eventWatermark = prev.eventWatermark || makeOverlay(0.8, 0.78, 0.9, true, 'clean');
+  return out;
+}
+
 export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): StudioState {
+  const extrasHidden = baseHiddenExtras(prev.overlays);
+  const keepTiming = (id: OverlayId, next: OverlayTransform): OverlayTransform => ({
+    ...next,
+    startTime: prev.overlays[id]?.startTime ?? next.startTime,
+    endTime: prev.overlays[id]?.endTime ?? next.endTime,
+  });
+
   switch (presetId) {
     case 'resultado':
       return {
@@ -49,11 +125,13 @@ export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): 
           placement: prev.crewBadge.placement || '1º',
         },
         overlays: {
-          eventHeader: { x: 0.5, y: 0.085, scale: 0.9, visible: true, bgStyle: 'card' },
-          minimap: { x: 0.76, y: 0.27, scale: 0.84, visible: true, bgStyle: 'clean' },
-          stageStats: { x: 0.5, y: 0.54, scale: 1.16, visible: true, bgStyle: 'card' },
-          crewBadge: { x: 0.5, y: 0.725, scale: 1.06, visible: true, bgStyle: 'card' },
-          elevationChart: { x: 0.5, y: 0.89, scale: 0.94, visible: true, bgStyle: 'card' },
+          ...extrasHidden,
+          eventHeader: keepTiming('eventHeader', makeOverlay(0.5, 0.085, 0.9, true, 'card')),
+          minimap: keepTiming('minimap', makeOverlay(0.76, 0.27, 0.84, true, 'clean')),
+          stageStats: keepTiming('stageStats', makeOverlay(0.5, 0.525, 1.1, true, 'card', 'slide')),
+          crewBadge: keepTiming('crewBadge', makeOverlay(0.36, 0.725, 0.96, true, 'card', 'slide')),
+          podiumSeal: keepTiming('podiumSeal', makeOverlay(0.83, 0.725, 0.96, true, 'card', 'bounce')),
+          elevationChart: keepTiming('elevationChart', makeOverlay(0.5, 0.89, 0.94, true, 'card')),
         },
       };
 
@@ -61,11 +139,13 @@ export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): 
       return {
         ...prev,
         overlays: {
-          eventHeader: { x: 0.5, y: 0.08, scale: 0.88, visible: true, bgStyle: 'clean' },
-          minimap: { x: 0.72, y: 0.255, scale: 1.15, visible: true, bgStyle: 'clean' },
-          stageStats: { x: 0.30, y: 0.245, scale: 0.84, visible: true, bgStyle: 'card' },
-          crewBadge: { x: 0.5, y: 0.74, scale: 0.88, visible: false, bgStyle: 'card' },
-          elevationChart: { x: 0.5, y: 0.875, scale: 1.02, visible: true, bgStyle: 'card' },
+          ...extrasHidden,
+          eventHeader: keepTiming('eventHeader', makeOverlay(0.5, 0.08, 0.88, true, 'clean')),
+          minimap: keepTiming('minimap', makeOverlay(0.72, 0.255, 1.15, true, 'clean')),
+          stageStats: keepTiming('stageStats', makeOverlay(0.3, 0.245, 0.84, true, 'card')),
+          crewBadge: keepTiming('crewBadge', makeOverlay(0.36, 0.74, 0.88, false, 'card')),
+          podiumSeal: keepTiming('podiumSeal', makeOverlay(0.82, 0.74, 0.9, false, 'card')),
+          elevationChart: keepTiming('elevationChart', makeOverlay(0.5, 0.875, 1.02, true, 'card')),
         },
       };
 
@@ -73,11 +153,13 @@ export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): 
       return {
         ...prev,
         overlays: {
-          eventHeader: { x: 0.5, y: 0.085, scale: 0.92, visible: true, bgStyle: 'clean' },
-          minimap: { x: 0.74, y: 0.30, scale: 1.0, visible: true, bgStyle: 'clean' },
-          stageStats: { x: 0.34, y: 0.61, scale: 0.95, visible: true, bgStyle: 'clean' },
-          crewBadge: { x: 0.36, y: 0.75, scale: 0.94, visible: true, bgStyle: 'clean' },
-          elevationChart: { x: 0.5, y: 0.885, scale: 0.96, visible: true, bgStyle: 'clean' },
+          ...extrasHidden,
+          eventHeader: keepTiming('eventHeader', makeOverlay(0.5, 0.085, 0.92, true, 'clean')),
+          minimap: keepTiming('minimap', makeOverlay(0.74, 0.3, 1.0, true, 'clean')),
+          stageStats: keepTiming('stageStats', makeOverlay(0.34, 0.6, 0.94, true, 'clean')),
+          crewBadge: keepTiming('crewBadge', makeOverlay(0.35, 0.75, 0.92, true, 'clean')),
+          podiumSeal: keepTiming('podiumSeal', makeOverlay(0.83, 0.75, 0.92, true, 'clean')),
+          elevationChart: keepTiming('elevationChart', makeOverlay(0.5, 0.885, 0.96, true, 'clean')),
         },
       };
 
@@ -85,11 +167,13 @@ export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): 
       return {
         ...prev,
         overlays: {
-          eventHeader: { x: 0.5, y: 0.085, scale: 0.92, visible: true, bgStyle: 'card' },
-          minimap: { x: 0.76, y: 0.26, scale: 0.78, visible: true, bgStyle: 'clean' },
-          stageStats: { x: 0.34, y: 0.825, scale: 0.88, visible: true, bgStyle: 'card' },
-          crewBadge: { x: 0.5, y: 0.64, scale: 1.24, visible: true, bgStyle: 'card' },
-          elevationChart: { x: 0.5, y: 0.91, scale: 0.9, visible: false, bgStyle: 'card' },
+          ...extrasHidden,
+          eventHeader: keepTiming('eventHeader', makeOverlay(0.5, 0.085, 0.92, true, 'card')),
+          minimap: keepTiming('minimap', makeOverlay(0.76, 0.26, 0.78, true, 'clean')),
+          stageStats: keepTiming('stageStats', makeOverlay(0.34, 0.825, 0.88, true, 'card')),
+          crewBadge: keepTiming('crewBadge', makeOverlay(0.5, 0.64, 1.24, true, 'card')),
+          podiumSeal: keepTiming('podiumSeal', makeOverlay(0.82, 0.45, 0.95, false, 'card')),
+          elevationChart: keepTiming('elevationChart', makeOverlay(0.5, 0.91, 0.9, false, 'card')),
         },
       };
 
@@ -101,11 +185,43 @@ export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): 
           placement: prev.crewBadge.placement || '1º',
         },
         overlays: {
-          eventHeader: { x: 0.5, y: 0.115, scale: 1.06, visible: true, bgStyle: 'card' },
-          minimap: { x: 0.5, y: 0.33, scale: 1.02, visible: true, bgStyle: 'clean' },
-          crewBadge: { x: 0.5, y: 0.59, scale: 1.24, visible: true, bgStyle: 'card' },
-          stageStats: { x: 0.5, y: 0.79, scale: 0.98, visible: true, bgStyle: 'card' },
-          elevationChart: { x: 0.5, y: 0.91, scale: 0.92, visible: false, bgStyle: 'card' },
+          ...extrasHidden,
+          eventHeader: keepTiming('eventHeader', makeOverlay(0.5, 0.115, 1.04, true, 'card')),
+          minimap: keepTiming('minimap', makeOverlay(0.5, 0.33, 1.02, true, 'clean')),
+          crewBadge: keepTiming('crewBadge', makeOverlay(0.36, 0.59, 1.04, true, 'card')),
+          podiumSeal: keepTiming('podiumSeal', makeOverlay(0.83, 0.59, 1.08, true, 'card', 'bounce')),
+          stageStats: keepTiming('stageStats', makeOverlay(0.5, 0.79, 0.98, true, 'card')),
+          elevationChart: keepTiming('elevationChart', makeOverlay(0.5, 0.91, 0.92, false, 'card')),
+        },
+      };
+
+    case 'transmissao':
+      return {
+        ...prev,
+        overlays: {
+          eventHeader: makeOverlay(0.5, 0.08, 0.88, false, 'card'),
+          minimap: makeOverlay(0.74, 0.3, 0.95, false, 'clean', 'slide'),
+          stageStats: makeOverlay(0.34, 0.58, 0.92, false, 'card'),
+          crewBadge: makeOverlay(0.35, 0.73, 0.94, false, 'card'),
+          podiumSeal: makeOverlay(0.83, 0.73, 0.95, false, 'card'),
+          elevationChart: makeOverlay(0.5, 0.87, 0.94, false, 'card'),
+          gpsLocation: makeOverlay(0.4, 0.14, 0.95, true, 'clean', 'slide', 'none', 'slide-out', 0, 6),
+          stageSchedule: makeOverlay(0.5, 0.5, 0.95, false, 'card', 'slide'),
+          stageIntro: makeOverlay(0.5, 0.45, 0.94, true, 'card', 'zoom-in', 'none', 'fade-out', 0, 7),
+          broadcastBar: makeOverlay(0.5, 0.855, 0.98, true, 'card', 'slide', 'none', 'slide-out', 0.4, 8),
+          interviewHeadline: makeOverlay(
+            0.5,
+            0.73,
+            0.96,
+            false,
+            'card',
+            'typewriter',
+            'none',
+            'fade-out',
+            0.4,
+            8
+          ),
+          eventWatermark: extrasHidden.eventWatermark,
         },
       };
   }

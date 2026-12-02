@@ -1,50 +1,80 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { EyeOff, Layers, Minus, Plus } from 'lucide-react';
-import type { OverlayId, OverlayRect, StudioState } from '../types/studio';
-import { CANVAS_H, CANVAS_W, getOverlayRect, renderStudioFrame } from '../utils/canvasRenderer';
+import { Edit3, EyeOff, Minus, Plus, X } from 'lucide-react';
+import type { OverlayId, OverlayRect, SelectedElement, StudioState } from '../types/studio';
+import {
+  CANVAS_H,
+  CANVAS_W,
+  getFreeTextRect,
+  getOverlayRect,
+  renderStudioFrame,
+} from '../utils/canvasRenderer';
+import { resolveClipAtTime } from '../utils/timeline';
 
 interface CanvasPreviewProps {
   state: StudioState;
   currentTime: number;
   isPlaying: boolean;
-  selectedOverlay: OverlayId | null;
+  selectedElement: SelectedElement;
   showInstagramGuides: boolean;
   isFullscreen?: boolean;
-  mediaEl: HTMLImageElement | HTMLVideoElement | null;
+  hideFloatingToolbar?: boolean;
+  hideOverlays?: boolean;
+  mediaMap: Map<string, HTMLImageElement | HTMLVideoElement>;
+  mediaVersion: number;
   logoEl: HTMLImageElement | null;
-  onSelectOverlay: (id: OverlayId | null) => void;
-  onMoveOverlay: (id: OverlayId, x: number, y: number) => void;
-  onResizeOverlay: (id: OverlayId, delta: number) => void;
-  onToggleOverlayBg: (id: OverlayId) => void;
-  onHideOverlay: (id: OverlayId) => void;
-  onPanMedia: (panX: number, panY: number) => void;
-  onZoomMedia: (zoom: number) => void;
+  watermarkEl?: HTMLCanvasElement | HTMLImageElement | null;
+  onSelectElement: (sel: SelectedElement) => void;
+  onMoveElement: (sel: NonNullable<SelectedElement>, x: number, y: number) => void;
+  onResizeElement: (sel: NonNullable<SelectedElement>, delta: number) => void;
+  onSetElementScale?: (sel: NonNullable<SelectedElement>, scale: number) => void;
+  onSetOverlayBgStyle?: (id: OverlayId, bgStyle: 'clean' | 'card') => void;
+  onToggleElementStyle: (sel: NonNullable<SelectedElement>) => void;
+  onHideElement: (sel: NonNullable<SelectedElement>) => void;
+  onEditElement?: (sel: NonNullable<SelectedElement>) => void;
+  onPanClip: (clipId: string, panX: number, panY: number) => void;
+  onZoomClip: (clipId: string, zoom: number) => void;
+  onFullscreenTap?: () => void;
 }
 
-const OVERLAY_LABELS: Record<OverlayId, string> = {
-  eventHeader: 'Topo',
-  minimap: 'Mapa',
-  stageStats: 'Especial',
-  crewBadge: 'Pódio',
-  elevationChart: 'Perfil',
+export const ELEMENT_LABELS: Record<OverlayId, string> = {
+  eventHeader: 'Cabeçalho',
+  minimap: 'Minimapa',
+  stageStats: 'Especial & Tempo',
+  crewBadge: 'Badge da Dupla',
+  podiumSeal: 'Pódio / Troféu',
+  elevationChart: 'Altimetria',
+  gpsLocation: 'GPS WRC',
+  stageSchedule: 'Cronograma',
+  stageIntro: 'Apresentação',
+  broadcastBar: 'Barra TV',
+  interviewHeadline: 'Manchete Entrevista',
+  eventWatermark: "Marca d'Água",
 };
 
 export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   state,
   currentTime,
   isPlaying,
-  selectedOverlay,
+  selectedElement,
   showInstagramGuides,
   isFullscreen = false,
-  mediaEl,
+  hideFloatingToolbar = false,
+  hideOverlays = false,
+  mediaMap,
+  mediaVersion,
   logoEl,
-  onSelectOverlay,
-  onMoveOverlay,
-  onResizeOverlay,
-  onToggleOverlayBg,
-  onHideOverlay,
-  onPanMedia,
-  onZoomMedia,
+  watermarkEl = null,
+  onSelectElement,
+  onMoveElement,
+  onResizeElement,
+  onSetElementScale,
+  onSetOverlayBgStyle,
+  onToggleElementStyle,
+  onHideElement,
+  onEditElement,
+  onPanClip,
+  onZoomClip,
+  onFullscreenTap,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
@@ -52,31 +82,54 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   const rectsRef = useRef<OverlayRect[]>([]);
   const [fitSize, setFitSize] = useState<{ width: number; height: number } | null>(null);
 
-  // Latest render inputs ref for one-shot font-ready re-paint
-  const latestRenderRef = useRef({ state, currentTime, mediaEl, logoEl });
-  latestRenderRef.current = { state, currentTime, mediaEl, logoEl };
+  const latestRenderRef = useRef({ state, currentTime, mediaMap, logoEl, watermarkEl, hideOverlays });
+  latestRenderRef.current = { state, currentTime, mediaMap, logoEl, watermarkEl, hideOverlays };
 
-  // Pointer & multi-touch state
+  const activeClip =
+    resolveClipAtTime(state.clips, currentTime)?.segment.clip || state.clips[0] || null;
+
   const activePointers = useRef<Map<number, { x: number; y: number }>>(new Map());
   const dragMode = useRef<
     | { type: 'none' }
-    | { type: 'overlay'; id: OverlayId; startCanvasX: number; startCanvasY: number; origX: number; origY: number }
-    | { type: 'media'; startClientX: number; startClientY: number; origPanX: number; origPanY: number }
-    | { type: 'pinch'; initialDist: number; initialZoom: number }
+    | {
+        type: 'element';
+        target: NonNullable<SelectedElement>;
+        startCanvasX: number;
+        startCanvasY: number;
+        origX: number;
+        origY: number;
+      }
+    | {
+        type: 'media';
+        clipId: string;
+        startClientX: number;
+        startClientY: number;
+        origPanX: number;
+        origPanY: number;
+      }
+    | { type: 'pinch-media'; clipId: string; initialDist: number; initialZoom: number }
+    | {
+        type: 'pinch-element';
+        target: NonNullable<SelectedElement>;
+        initialDist: number;
+        initialScale: number;
+      }
   >({ type: 'none' });
 
-  // Render canvas frame purely into <canvas> (no setState inside useEffect)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const rects = renderStudioFrame(ctx, state, currentTime, mediaEl, logoEl);
+    const rects = renderStudioFrame(ctx, state, currentTime, null, logoEl, {
+      mediaMap,
+      watermarkCanvas: watermarkEl,
+      hideOverlays,
+    });
     rectsRef.current = rects;
-  }, [state, currentTime, mediaEl, logoEl, isPlaying]);
+  }, [state, currentTime, mediaMap, mediaVersion, logoEl, watermarkEl, isPlaying, hideOverlays]);
 
-  // Re-paint once Google Fonts finish loading so custom fonts appear crisply on Canvas
   useEffect(() => {
     let mounted = true;
     if (document.fonts && document.fonts.ready) {
@@ -86,7 +139,11 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
         const ctx = canvas?.getContext('2d');
         if (!ctx) return;
         const cur = latestRenderRef.current;
-        const rects = renderStudioFrame(ctx, cur.state, cur.currentTime, cur.mediaEl, cur.logoEl);
+        const rects = renderStudioFrame(ctx, cur.state, cur.currentTime, null, cur.logoEl, {
+          mediaMap: cur.mediaMap,
+          watermarkCanvas: cur.watermarkEl,
+          hideOverlays: cur.hideOverlays,
+        });
         rectsRef.current = rects;
       });
     }
@@ -95,7 +152,6 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     };
   }, []);
 
-  // Fit 9:16 canvas tightly to available parent stage (expands smoothly when drawer collapses or fullscreen activates)
   useEffect(() => {
     const el = stageWrapRef.current;
     if (!el) return;
@@ -128,8 +184,21 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     };
   };
 
+  const getCurrentElementScale = (sel: NonNullable<SelectedElement>): number => {
+    if (sel.kind === 'overlay') return state.overlays[sel.id].scale;
+    const txt = state.freeTexts.find((t) => t.id === sel.id);
+    return txt ? txt.scale : 1;
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('[data-floating-toolbar="true"]')) {
+      return;
+    }
+
+    if (isFullscreen) {
+      onSelectElement(null);
+      dragMode.current = { type: 'none' };
+      onFullscreenTap?.();
       return;
     }
 
@@ -139,23 +208,29 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     if (activePointers.current.size === 2) {
       const pts = Array.from(activePointers.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      dragMode.current = {
-        type: 'pinch',
-        initialDist: Math.max(dist, 1),
-        initialZoom: state.media.zoom,
-      };
-      return;
-    }
-
-    if (isFullscreen) {
-      onSelectOverlay(null);
-      dragMode.current = { type: 'none' };
-      return;
+      if (selectedElement && !hideOverlays) {
+        dragMode.current = {
+          type: 'pinch-element',
+          target: selectedElement,
+          initialDist: Math.max(dist, 1),
+          initialScale: getCurrentElementScale(selectedElement),
+        };
+        return;
+      }
+      if (state.media.backgroundMode !== 'transparent' && activeClip) {
+        dragMode.current = {
+          type: 'pinch-media',
+          clipId: activeClip.id,
+          initialDist: Math.max(dist, 1),
+          initialZoom: activeClip.zoom,
+        };
+        return;
+      }
     }
 
     const { cx, cy } = toCanvasCoords(e.clientX, e.clientY);
 
-    const rects = rectsRef.current;
+    const rects = hideOverlays ? [] : rectsRef.current;
     let hit: OverlayRect | null = null;
     for (let i = rects.length - 1; i >= 0; i--) {
       const r = rects[i];
@@ -166,49 +241,92 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     }
 
     if (hit) {
-      onSelectOverlay(hit.id);
-      const tr = state.overlays[hit.id];
-      dragMode.current = {
-        type: 'overlay',
-        id: hit.id,
-        startCanvasX: cx,
-        startCanvasY: cy,
-        origX: tr.x,
-        origY: tr.y,
-      };
-    } else {
-      onSelectOverlay(null);
-      dragMode.current = {
-        type: 'media',
-        startClientX: e.clientX,
-        startClientY: e.clientY,
-        origPanX: state.media.panX,
-        origPanY: state.media.panY,
-      };
+      if (hit.kind === 'text') {
+        const textItem = state.freeTexts.find((t) => t.id === hit!.id);
+        if (textItem) {
+          const target: NonNullable<SelectedElement> = { kind: 'text', id: textItem.id };
+          onSelectElement(target);
+          dragMode.current = {
+            type: 'element',
+            target,
+            startCanvasX: cx,
+            startCanvasY: cy,
+            origX: textItem.x,
+            origY: textItem.y,
+          };
+          return;
+        }
+      } else {
+        const overlayId = hit.id as OverlayId;
+        const tr = state.overlays[overlayId];
+        if (tr) {
+          const target: NonNullable<SelectedElement> = { kind: 'overlay', id: overlayId };
+          onSelectElement(target);
+          dragMode.current = {
+            type: 'element',
+            target,
+            startCanvasX: cx,
+            startCanvasY: cy,
+            origX: tr.x,
+            origY: tr.y,
+          };
+          return;
+        }
+      }
     }
+
+    onSelectElement(null);
+    if (state.media.backgroundMode === 'transparent' || !activeClip) {
+      dragMode.current = { type: 'none' };
+      return;
+    }
+    dragMode.current = {
+      type: 'media',
+      clipId: activeClip.id,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origPanX: activeClip.panX,
+      origPanY: activeClip.panY,
+    };
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!activePointers.current.has(e.pointerId)) return;
     activePointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-    if (activePointers.current.size === 2 && dragMode.current.type === 'pinch') {
+    if (activePointers.current.size === 2) {
       const pts = Array.from(activePointers.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const ratio = dist / dragMode.current.initialDist;
-      const nextZoom = Math.max(1, Math.min(3, dragMode.current.initialZoom * ratio));
-      onZoomMedia(Number(nextZoom.toFixed(2)));
-      return;
+      if (dragMode.current.type === 'pinch-element') {
+        const ratio = dist / dragMode.current.initialDist;
+        const maxScale = dragMode.current.target.kind === 'text' ? 2.2 : 1.8;
+        const nextScale = Number(
+          Math.max(0.6, Math.min(maxScale, dragMode.current.initialScale * ratio)).toFixed(2)
+        );
+        if (onSetElementScale) {
+          onSetElementScale(dragMode.current.target, nextScale);
+        } else {
+          const delta = nextScale - getCurrentElementScale(dragMode.current.target);
+          if (Math.abs(delta) >= 0.02) onResizeElement(dragMode.current.target, delta);
+        }
+        return;
+      }
+      if (dragMode.current.type === 'pinch-media') {
+        const ratio = dist / dragMode.current.initialDist;
+        const nextZoom = Math.max(1, Math.min(3, dragMode.current.initialZoom * ratio));
+        onZoomClip(dragMode.current.clipId, Number(nextZoom.toFixed(2)));
+        return;
+      }
     }
 
     const mode = dragMode.current;
-    if (mode.type === 'overlay') {
+    if (mode.type === 'element') {
       const { cx, cy } = toCanvasCoords(e.clientX, e.clientY);
       const dxNorm = (cx - mode.startCanvasX) / CANVAS_W;
       const dyNorm = (cy - mode.startCanvasY) / CANVAS_H;
       const nx = Math.max(0.06, Math.min(0.94, mode.origX + dxNorm));
-      const ny = Math.max(0.05, Math.min(0.95, mode.origY + dyNorm));
-      onMoveOverlay(mode.id, nx, ny);
+      const ny = Math.max(0.04, Math.min(0.96, mode.origY + dyNorm));
+      onMoveElement(mode.target, nx, ny);
     } else if (mode.type === 'media') {
       const box = containerRef.current?.getBoundingClientRect();
       if (!box) return;
@@ -216,13 +334,16 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       const dy = (e.clientY - mode.startClientY) / (box.height * 0.45);
       const nextX = Math.max(-1.25, Math.min(1.25, mode.origPanX + dx));
       const nextY = Math.max(-1.25, Math.min(1.25, mode.origPanY + dy));
-      onPanMedia(nextX, nextY);
+      onPanClip(mode.clipId, nextX, nextY);
     }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     activePointers.current.delete(e.pointerId);
-    if (activePointers.current.size < 2 && dragMode.current.type === 'pinch') {
+    if (
+      activePointers.current.size < 2 &&
+      (dragMode.current.type === 'pinch-media' || dragMode.current.type === 'pinch-element')
+    ) {
       dragMode.current = { type: 'none' };
     } else if (activePointers.current.size === 0) {
       dragMode.current = { type: 'none' };
@@ -230,147 +351,250 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (isFullscreen) return;
+    if (selectedElement && !hideOverlays) {
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 0.06 : -0.06;
+      onResizeElement(selectedElement, step);
+      return;
+    }
+    if (state.media.backgroundMode === 'transparent' || !activeClip) return;
     e.preventDefault();
     const step = e.deltaY < 0 ? 0.08 : -0.08;
-    const nextZoom = Math.max(1, Math.min(3, state.media.zoom + step));
-    onZoomMedia(Number(nextZoom.toFixed(2)));
+    const nextZoom = Math.max(1, Math.min(3, activeClip.zoom + step));
+    onZoomClip(activeClip.id, Number(nextZoom.toFixed(2)));
   };
 
-  const selectedRect =
-    !isFullscreen && selectedOverlay ? getOverlayRect(selectedOverlay, state) : null;
-  const selectedTransform =
-    !isFullscreen && selectedOverlay ? state.overlays[selectedOverlay] : null;
+  let selectedRect: OverlayRect | null = null;
+  let selectedLabel = '';
+  let selectedScale = 1;
+  let overlayBgStyle: 'clean' | 'card' | null = null;
+  let textStyleLabel = '';
+
+  if (!isFullscreen && !hideOverlays && selectedElement) {
+    if (selectedElement.kind === 'overlay') {
+      selectedRect = getOverlayRect(selectedElement.id, state);
+      selectedLabel = ELEMENT_LABELS[selectedElement.id];
+      const tr = state.overlays[selectedElement.id];
+      selectedScale = tr.scale;
+      overlayBgStyle = tr.bgStyle;
+    } else {
+      const txt = state.freeTexts.find((t) => t.id === selectedElement.id);
+      if (txt) {
+        selectedRect = getFreeTextRect(txt);
+        selectedLabel = txt.text.trim() ? txt.text.slice(0, 16) : 'Texto Livre';
+        selectedScale = txt.scale;
+        textStyleLabel =
+          txt.style === 'clean-outline'
+            ? 'Contorno'
+            : txt.style === 'red-banner'
+            ? 'Faixa'
+            : 'Caixa';
+      }
+    }
+  }
+
+  const isTransparentMode = state.media.backgroundMode === 'transparent';
 
   return (
-    <div
-      ref={stageWrapRef}
-      className="flex h-full w-full min-h-0 min-w-0 items-center justify-center"
-    >
+    <div className="flex h-full w-full min-h-0 min-w-0 flex-col items-center justify-center gap-2">
       <div
-        ref={containerRef}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-        onWheel={handleWheel}
-        style={
-          fitSize
-            ? { width: `${fitSize.width}px`, height: `${fitSize.height}px` }
-            : undefined
-        }
-        className={`relative aspect-[9/16] select-none overflow-hidden rounded-2xl border border-white/10 bg-[#09090B] shadow-2xl shadow-black/70 touch-none ${
-          fitSize ? '' : 'h-full w-auto max-w-full'
-        } ${isFullscreen ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'}`}
+        ref={stageWrapRef}
+        className="relative flex flex-1 w-full min-h-0 min-w-0 items-center justify-center"
       >
-        <canvas
-          ref={canvasRef}
-          width={CANVAS_W}
-          height={CANVAS_H}
-          className="block h-full w-full pointer-events-none"
-        />
+        <div
+          ref={containerRef}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onWheel={handleWheel}
+          style={
+            fitSize
+              ? { width: `${fitSize.width}px`, height: `${fitSize.height}px` }
+              : undefined
+          }
+          className={`relative aspect-[9/16] select-none overflow-hidden rounded-2xl border border-white/10 shadow-2xl shadow-black/70 touch-none ${
+            isTransparentMode ? 'studio-checkerboard' : 'bg-[#09090B]'
+          } ${fitSize ? '' : 'h-full w-auto max-w-full'} ${
+            isFullscreen ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
+          }`}
+        >
+          <canvas
+            ref={canvasRef}
+            width={CANVAS_W}
+            height={CANVAS_H}
+            className="block h-full w-full pointer-events-none drop-shadow-[0_2px_6px_rgba(0,0,0,0.65)]"
+          />
 
-      {/* Instagram Reels Safe-Zone Guides (never exported) */}
-      {showInstagramGuides && (
-        <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between">
-          <div className="h-[11%] w-full border-b border-dashed border-amber-400/50 bg-amber-500/10 px-3 pt-2 flex items-start justify-between">
-            <span className="text-[10px] font-medium text-amber-300/90">Área Superior Reels</span>
-            <span className="text-[10px] font-medium text-amber-300/90">Câmera / Áudio</span>
-          </div>
+          {/* Instagram Reels Safe-Zone Guides (never exported) */}
+          {showInstagramGuides && !isFullscreen && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between">
+              <div className="h-[11%] w-full border-b border-dashed border-amber-400/50 bg-amber-500/10 px-3 pt-2 flex items-start justify-between">
+                <span className="text-[10px] font-medium text-amber-300/90">Área Superior Reels</span>
+                <span className="text-[10px] font-medium text-amber-300/90">Câmera / Áudio</span>
+              </div>
 
-          <div className="relative flex-1">
-            <div className="absolute right-2 bottom-[22%] flex flex-col items-center gap-3 rounded-lg border border-dashed border-amber-400/50 bg-amber-500/10 px-1.5 py-2.5">
-              <div className="h-5 w-5 rounded-full border border-amber-300/70" />
-              <div className="h-5 w-5 rounded-full border border-amber-300/70" />
-              <div className="h-5 w-5 rounded-full border border-amber-300/70" />
-              <div className="h-4 w-4 rounded border border-amber-300/70" />
-              <span className="text-[9px] font-medium text-amber-300/90">Reels</span>
+              <div className="relative flex-1">
+                <div className="absolute right-2 bottom-[22%] flex flex-col items-center gap-3 rounded-lg border border-dashed border-amber-400/50 bg-amber-500/10 px-1.5 py-2.5">
+                  <div className="h-5 w-5 rounded-full border border-amber-300/70" />
+                  <div className="h-5 w-5 rounded-full border border-amber-300/70" />
+                  <div className="h-5 w-5 rounded-full border border-amber-300/70" />
+                  <div className="h-4 w-4 rounded border border-amber-300/70" />
+                  <span className="text-[9px] font-medium text-amber-300/90">Reels</span>
+                </div>
+              </div>
+
+              <div className="h-[20%] w-full border-t border-dashed border-amber-400/50 bg-amber-500/10 px-3 py-2 flex flex-col justify-between">
+                <span className="text-[10px] font-medium text-amber-300/90">
+                  Zona da Legenda, @Autor e Música (Evite cobrir)
+                </span>
+                <div className="space-y-1.5 opacity-60">
+                  <div className="h-2.5 w-28 rounded bg-amber-300/40" />
+                  <div className="h-2 w-44 rounded bg-amber-300/30" />
+                </div>
+              </div>
             </div>
-          </div>
+          )}
 
-          <div className="h-[20%] w-full border-t border-dashed border-amber-400/50 bg-amber-500/10 px-3 py-2 flex flex-col justify-between">
-            <span className="text-[10px] font-medium text-amber-300/90">
-              Zona da Legenda, @Autor e Música (Evite cobrir)
-            </span>
-            <div className="space-y-1.5 opacity-60">
-              <div className="h-2.5 w-28 rounded bg-amber-300/40" />
-              <div className="h-2 w-44 rounded bg-amber-300/30" />
+          {/* Selected Element Highlight Frame (#DC2626) */}
+          {selectedRect && selectedElement && (
+            <div
+              className="pointer-events-none absolute z-20 rounded-xl border-2 border-[#DC2626] shadow-[0_0_0_1px_rgba(255,255,255,0.45)]"
+              style={{
+                left: `${(selectedRect.x / CANVAS_W) * 100}%`,
+                top: `${(selectedRect.y / CANVAS_H) * 100}%`,
+                width: `${(selectedRect.width / CANVAS_W) * 100}%`,
+                height: `${(selectedRect.height / CANVAS_H) * 100}%`,
+              }}
+            >
+              <span className="absolute -top-1.5 -left-1.5 h-2.5 w-2.5 rounded-sm bg-[#DC2626] border border-white" />
+              <span className="absolute -top-1.5 -right-1.5 h-2.5 w-2.5 rounded-sm bg-[#DC2626] border border-white" />
+              <span className="absolute -bottom-1.5 -left-1.5 h-2.5 w-2.5 rounded-sm bg-[#DC2626] border border-white" />
+              <span className="absolute -bottom-1.5 -right-1.5 h-2.5 w-2.5 rounded-sm bg-[#DC2626] border border-white" />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* UNIFIED CONTEXTUAL FLOATING BAR (Single source for Position/Size/Style/Edit/Hide across Mobile & Desktop) */}
+      {!isFullscreen && !hideOverlays && !hideFloatingToolbar && selectedElement && selectedRect && (
+        <div
+          data-floating-toolbar="true"
+          className="w-full max-w-[540px] shrink-0 rounded-2xl border border-[#DC2626]/50 bg-[#111114]/95 p-2 shadow-xl backdrop-blur-md"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* Element identity + Scale controls */}
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="px-1.5 text-xs font-bold text-white truncate max-w-[120px]">
+                {selectedLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => onResizeElement(selectedElement, -0.1)}
+                title="Diminuir tamanho"
+                aria-label="Diminuir tamanho"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-900 text-zinc-100 hover:border-white/25 active:scale-95 transition"
+              >
+                <Minus className="h-4 w-4" />
+              </button>
+              <span className="w-10 text-center font-mono-tabular text-xs font-bold text-zinc-200">
+                {Math.round(selectedScale * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => onResizeElement(selectedElement, 0.1)}
+                title="Aumentar tamanho"
+                aria-label="Aumentar tamanho"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-900 text-zinc-100 hover:border-white/25 active:scale-95 transition"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Unified [Fundo Limpo | Card Escuro] + Editar Dados + Ocultar */}
+            <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+              {selectedElement.kind === 'overlay' && overlayBgStyle !== null ? (
+                <div className="grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onSetOverlayBgStyle) {
+                        onSetOverlayBgStyle(selectedElement.id, 'clean');
+                      } else if (overlayBgStyle !== 'clean') {
+                        onToggleElementStyle(selectedElement);
+                      }
+                    }}
+                    className={`h-8 rounded-lg px-2.5 text-xs font-semibold transition whitespace-nowrap ${
+                      overlayBgStyle === 'clean'
+                        ? 'bg-zinc-800 text-white'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Fundo Limpo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onSetOverlayBgStyle) {
+                        onSetOverlayBgStyle(selectedElement.id, 'card');
+                      } else if (overlayBgStyle !== 'card') {
+                        onToggleElementStyle(selectedElement);
+                      }
+                    }}
+                    className={`h-8 rounded-lg px-2.5 text-xs font-semibold transition whitespace-nowrap ${
+                      overlayBgStyle === 'card'
+                        ? 'bg-zinc-800 text-white'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Card Escuro
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onToggleElementStyle(selectedElement)}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/12 bg-zinc-900 px-3 text-xs font-semibold text-zinc-100 hover:border-white/25 transition whitespace-nowrap"
+                >
+                  <span>Estilo: {textStyleLabel}</span>
+                </button>
+              )}
+
+              {onEditElement && (
+                <button
+                  type="button"
+                  onClick={() => onEditElement(selectedElement)}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#DC2626] px-3 text-xs font-bold text-white hover:bg-[#B91C1C] transition whitespace-nowrap"
+                >
+                  <Edit3 className="h-4 w-4 shrink-0" />
+                  <span>Editar Dados</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => onHideElement(selectedElement)}
+                title="Ocultar elemento"
+                aria-label="Ocultar elemento"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-zinc-900 text-zinc-300 hover:bg-[#DC2626] hover:text-white transition"
+              >
+                <EyeOff className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onSelectElement(null)}
+                title="Fechar seleção"
+                aria-label="Fechar seleção"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-950 text-zinc-400 hover:text-white transition"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
           </div>
         </div>
       )}
-
-      {/* Selected Overlay Bounding Frame & Floating Action Bar */}
-      {selectedRect && selectedOverlay && selectedTransform && (
-        <>
-          <div
-            className="pointer-events-none absolute z-20 rounded-xl border-2 border-[#DC2626] shadow-[0_0_0_1px_rgba(255,255,255,0.4)]"
-            style={{
-              left: `${(selectedRect.x / CANVAS_W) * 100}%`,
-              top: `${(selectedRect.y / CANVAS_H) * 100}%`,
-              width: `${(selectedRect.width / CANVAS_W) * 100}%`,
-              height: `${(selectedRect.height / CANVAS_H) * 100}%`,
-            }}
-          />
-
-          <div
-            data-floating-toolbar="true"
-            className="absolute z-30 flex max-w-[calc(100%-8px)] items-center gap-0.5 sm:gap-1 rounded-xl border border-white/15 bg-zinc-950/95 p-0.5 sm:p-1 shadow-xl backdrop-blur-md"
-            style={{
-              left: '50%',
-              transform: 'translateX(-50%)',
-              top:
-                selectedRect.y / CANVAS_H > 0.22
-                  ? `max(6px, calc(${(selectedRect.y / CANVAS_H) * 100}% - 40px))`
-                  : `min(calc(100% - 40px), calc(${((selectedRect.y + selectedRect.height) / CANVAS_H) * 100}% + 6px))`,
-            }}
-          >
-            <span className="px-1 sm:px-1.5 text-[10px] sm:text-[11px] font-semibold text-zinc-300 whitespace-nowrap truncate max-w-[54px] sm:max-w-none">
-              {OVERLAY_LABELS[selectedOverlay]}
-            </span>
-
-            <button
-              type="button"
-              onClick={() => onResizeOverlay(selectedOverlay, -0.1)}
-              title="Diminuir"
-              aria-label="Diminuir"
-              className="flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-800/90 text-zinc-100 hover:bg-zinc-700 active:scale-95 transition"
-            >
-              <Minus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onResizeOverlay(selectedOverlay, 0.1)}
-              title="Aumentar"
-              aria-label="Aumentar"
-              className="flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-800/90 text-zinc-100 hover:bg-zinc-700 active:scale-95 transition"
-            >
-              <Plus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onToggleOverlayBg(selectedOverlay)}
-              title="Alternar estilo de fundo"
-              className="flex h-7 sm:h-8 shrink-0 items-center gap-1 rounded-lg bg-zinc-800/90 px-1.5 sm:px-2.5 text-[10px] sm:text-[11px] font-medium text-zinc-100 hover:bg-zinc-700 active:scale-95 transition whitespace-nowrap"
-            >
-              <Layers className="h-3 w-3 sm:h-3.5 sm:w-3.5 text-[#DC2626]" />
-              <span>{selectedTransform.bgStyle === 'card' ? 'Card' : 'Limpo'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onHideOverlay(selectedOverlay)}
-              title="Ocultar card"
-              aria-label="Ocultar card"
-              className="flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-800/90 text-zinc-300 hover:bg-[#DC2626] hover:text-white active:scale-95 transition"
-            >
-              <EyeOff className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-            </button>
-          </div>
-        </>
-      )}
-      </div>
     </div>
   );
 };

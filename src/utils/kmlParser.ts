@@ -5,7 +5,38 @@ const EARTH_RADIUS_KM = 6371;
 export interface ParsedKmlDocument {
   documentName: string | null;
   supportLocationName: string | null;
+  supportLocationCoordsDms: string | null;
   stages: RallyStage[];
+}
+
+export function formatDmsCoords(lat: number, lon: number): string {
+  const formatPart = (val: number, posHem: string, negHem: string) => {
+    const abs = Math.abs(val);
+    const deg = Math.floor(abs);
+    const minFloat = (abs - deg) * 60;
+    const min = Math.floor(minFloat);
+    const sec = ((minFloat - min) * 60).toFixed(1);
+    const hem = val >= 0 ? posHem : negHem;
+    return `${deg}°${String(min).padStart(2, '0')}'${sec.padStart(4, '0')}"${hem}`;
+  };
+  return `${formatPart(lat, 'N', 'S')} ${formatPart(lon, 'E', 'W')}`;
+}
+
+export function extractStageCodeAndName(
+  rawName: string,
+  fallbackIndex: number
+): { code: string; label: string } {
+  const trimmed = rawName.trim();
+  const m = trimmed.match(/^(SS\s*\d+|PE\s*\d+|ES\s*\d+|E\s*\d+)\s*[—–\-:|]?\s*(.*)$/i);
+  if (m) {
+    const code = m[1].replace(/\s+/g, '').toUpperCase();
+    const label = m[2].trim() || trimmed;
+    return { code, label };
+  }
+  return {
+    code: `SS${fallbackIndex + 1}`,
+    label: trimmed || `Especial ${fallbackIndex + 1}`,
+  };
 }
 
 export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -146,11 +177,16 @@ function extractDocumentName(doc: Document): string | null {
   return null;
 }
 
-function detectSupportLocationName(placemarks: Element[]): string | null {
-  let fallbackMatch: string | null = null;
+function detectSupportLocation(placemarks: Element[]): {
+  name: string | null;
+  coordsDms: string | null;
+} {
+  let fallbackMatch: { name: string; coordsDms: string | null } | null = null;
 
   for (const pm of placemarks) {
-    const nameEl = Array.from(pm.children).find((el) => el.localName === 'name') || pm.getElementsByTagName('name')[0];
+    const nameEl =
+      Array.from(pm.children).find((el) => el.localName === 'name') ||
+      pm.getElementsByTagName('name')[0];
     const name = nameEl?.textContent?.trim();
     if (!name) continue;
 
@@ -159,23 +195,36 @@ function detectSupportLocationName(placemarks: Element[]): string | null {
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase();
 
+    const pointEl = pm.getElementsByTagName('Point')[0];
+    const coordEl =
+      pointEl?.getElementsByTagName('coordinates')[0] ||
+      pm.getElementsByTagName('coordinates')[0];
+    let coordsDms: string | null = null;
+    if (coordEl?.textContent) {
+      const pts = parseCoordinateBlock(coordEl.textContent);
+      if (pts.length > 0) {
+        coordsDms = formatDmsCoords(pts[0].lat, pts[0].lon);
+      }
+    }
+
     const isServicePark =
       norm.includes('parque') ||
       norm.includes('servico') ||
       norm.includes('service') ||
       norm.includes('assistencia') ||
-      norm.includes('paddock');
+      norm.includes('paddock') ||
+      norm.includes('shakedown');
 
     if (isServicePark) {
-      return name;
+      return { name, coordsDms };
     }
 
     if (!fallbackMatch && norm.includes('apoio') && !norm.includes('deslocamento')) {
-      fallbackMatch = name;
+      fallbackMatch = { name, coordsDms };
     }
   }
 
-  return fallbackMatch;
+  return fallbackMatch || { name: null, coordsDms: null };
 }
 
 function parseCoordinateBlock(raw: string): Array<{ lat: number; lon: number; ele?: number }> {
@@ -245,7 +294,7 @@ export function parseKmlDocument(kmlText: string): ParsedKmlDocument {
 
   const documentName = extractDocumentName(doc);
   const placemarks = Array.from(doc.getElementsByTagName('Placemark'));
-  const supportLocationName = detectSupportLocationName(placemarks);
+  const supportInfo = detectSupportLocation(placemarks);
   const stages: RallyStage[] = [];
 
   placemarks.forEach((placemark, idx) => {
@@ -346,9 +395,13 @@ export function parseKmlDocument(kmlText: string): ParsedKmlDocument {
     throw new Error('Nenhum traçado (LineString) encontrado no arquivo KML.');
   }
 
+  const firstStagePt = stages.find((s) => !s.isIgnoredByDefault)?.points[0] || stages[0]?.points[0];
+  const fallbackDms = firstStagePt ? formatDmsCoords(firstStagePt.lat, firstStagePt.lon) : null;
+
   return {
     documentName,
-    supportLocationName,
+    supportLocationName: supportInfo.name,
+    supportLocationCoordsDms: supportInfo.coordsDms || fallbackDms,
     stages,
   };
 }
