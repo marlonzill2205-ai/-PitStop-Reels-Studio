@@ -20,6 +20,10 @@ export type EnterAnimationType =
   | 'none'
   | 'neon-flash'
   | 'slide'
+  | 'split-slide'
+  | 'shake-hit'
+  | 'wipe-curtain'
+  | 'glitch'
   | 'bounce'
   | 'spin'
   | 'zoom-in'
@@ -30,6 +34,10 @@ export type LoopAnimationType = 'none' | 'neon-pulse' | 'pulse';
 export type ExitAnimationType =
   | 'none'
   | 'slide-out'
+  | 'split-slide-out'
+  | 'wipe-close'
+  | 'glitch-out'
+  | 'shake-out'
   | 'flicker-off'
   | 'shrink'
   | 'fade-out';
@@ -58,7 +66,21 @@ export type BackgroundMode = 'media' | 'transparent';
 export type TransparentVideoBg = 'chroma-green' | 'blend-black';
 
 export type ClipSpeed = 0.5 | 1 | 1.5;
-export type ClipTransitionType = 'cut' | 'flash' | 'fade';
+export type ClipTransitionType =
+  | 'cut'
+  | 'whip-pan'
+  | 'zoom-through'
+  | 'racing-wipe'
+  | 'flash'
+  | 'fade';
+
+export interface SoundtrackConfig {
+  enabled: boolean;
+  src: string | null;
+  fileName: string;
+  volume: number; // 0..1
+  offsetSec: number;
+}
 
 export interface TimelineClip {
   id: string;
@@ -239,11 +261,19 @@ export interface InterviewHeadlineConfig {
 
 export type FreeTextStyle = 'clean-outline' | 'red-banner' | 'dark-box';
 export type FreeTextFont = 'condensed' | 'impact' | 'modern';
+export type FreeTextLayoutMode = 'single' | 'two-line';
+export type FreeTextAlign = 'left' | 'center' | 'right';
 
 export interface FreeTextItem {
   id: string;
+  layoutMode?: FreeTextLayoutMode;
+  align?: FreeTextAlign;
   text: string;
   color: string;
+  line1Scale?: number; // 1.0..1.5 (100%..150%)
+  subtitleText?: string;
+  subtitleColor?: string;
+  line2Scale?: number; // 0.5..0.85 (50%..85%)
   style: FreeTextStyle;
   font: FreeTextFont;
   startTime: number;
@@ -282,6 +312,7 @@ export interface StudioState {
   broadcastBar: BroadcastBarConfig;
   interviewHeadline: InterviewHeadlineConfig;
   freeTexts: FreeTextItem[];
+  soundtrack?: SoundtrackConfig;
 }
 
 export interface OverlayRect {

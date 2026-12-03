@@ -89,6 +89,36 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     resolveClipAtTime(state.clips, currentTime)?.segment.clip || state.clips[0] || null;
 
   const activePointers = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const rafMoveId = useRef<number | null>(null);
+  const pendingMoveTask = useRef<(() => void) | null>(null);
+
+  const scheduleRafMove = (task: () => void) => {
+    pendingMoveTask.current = task;
+    if (rafMoveId.current !== null) return;
+    rafMoveId.current = window.requestAnimationFrame(() => {
+      rafMoveId.current = null;
+      const fn = pendingMoveTask.current;
+      pendingMoveTask.current = null;
+      if (fn) fn();
+    });
+  };
+
+  const flushOrCancelRafMove = (flush = false) => {
+    if (rafMoveId.current !== null) {
+      window.cancelAnimationFrame(rafMoveId.current);
+      rafMoveId.current = null;
+    }
+    const fn = pendingMoveTask.current;
+    pendingMoveTask.current = null;
+    if (flush && fn) fn();
+  };
+
+  useEffect(() => {
+    return () => {
+      flushOrCancelRafMove(false);
+    };
+  }, []);
+
   const dragMode = useRef<
     | { type: 'none' }
     | {
@@ -298,23 +328,29 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       const pts = Array.from(activePointers.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       if (dragMode.current.type === 'pinch-element') {
-        const ratio = dist / dragMode.current.initialDist;
-        const maxScale = dragMode.current.target.kind === 'text' ? 2.2 : 1.8;
+        const snapshot = dragMode.current;
+        const ratio = dist / snapshot.initialDist;
+        const maxScale = snapshot.target.kind === 'text' ? 2.2 : 1.8;
         const nextScale = Number(
-          Math.max(0.6, Math.min(maxScale, dragMode.current.initialScale * ratio)).toFixed(2)
+          Math.max(0.6, Math.min(maxScale, snapshot.initialScale * ratio)).toFixed(2)
         );
-        if (onSetElementScale) {
-          onSetElementScale(dragMode.current.target, nextScale);
-        } else {
-          const delta = nextScale - getCurrentElementScale(dragMode.current.target);
-          if (Math.abs(delta) >= 0.02) onResizeElement(dragMode.current.target, delta);
-        }
+        scheduleRafMove(() => {
+          if (onSetElementScale) {
+            onSetElementScale(snapshot.target, nextScale);
+          } else {
+            const delta = nextScale - getCurrentElementScale(snapshot.target);
+            if (Math.abs(delta) >= 0.02) onResizeElement(snapshot.target, delta);
+          }
+        });
         return;
       }
       if (dragMode.current.type === 'pinch-media') {
-        const ratio = dist / dragMode.current.initialDist;
-        const nextZoom = Math.max(1, Math.min(3, dragMode.current.initialZoom * ratio));
-        onZoomClip(dragMode.current.clipId, Number(nextZoom.toFixed(2)));
+        const snapshot = dragMode.current;
+        const ratio = dist / snapshot.initialDist;
+        const nextZoom = Math.max(1, Math.min(3, snapshot.initialZoom * ratio));
+        scheduleRafMove(() => {
+          onZoomClip(snapshot.clipId, Number(nextZoom.toFixed(2)));
+        });
         return;
       }
     }
@@ -326,7 +362,10 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       const dyNorm = (cy - mode.startCanvasY) / CANVAS_H;
       const nx = Math.max(0.06, Math.min(0.94, mode.origX + dxNorm));
       const ny = Math.max(0.04, Math.min(0.96, mode.origY + dyNorm));
-      onMoveElement(mode.target, nx, ny);
+      const target = mode.target;
+      scheduleRafMove(() => {
+        onMoveElement(target, nx, ny);
+      });
     } else if (mode.type === 'media') {
       const box = containerRef.current?.getBoundingClientRect();
       if (!box) return;
@@ -334,11 +373,15 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       const dy = (e.clientY - mode.startClientY) / (box.height * 0.45);
       const nextX = Math.max(-1.25, Math.min(1.25, mode.origPanX + dx));
       const nextY = Math.max(-1.25, Math.min(1.25, mode.origPanY + dy));
-      onPanClip(mode.clipId, nextX, nextY);
+      const clipId = mode.clipId;
+      scheduleRafMove(() => {
+        onPanClip(clipId, nextX, nextY);
+      });
     }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    flushOrCancelRafMove(true);
     activePointers.current.delete(e.pointerId);
     if (
       activePointers.current.size < 2 &&
@@ -414,44 +457,48 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
               ? { width: `${fitSize.width}px`, height: `${fitSize.height}px` }
               : undefined
           }
-          className={`relative aspect-[9/16] select-none overflow-hidden rounded-2xl border border-white/10 shadow-2xl shadow-black/70 touch-none ${
-            isTransparentMode ? 'studio-checkerboard' : 'bg-[#09090B]'
-          } ${fitSize ? '' : 'h-full w-auto max-w-full'} ${
-            isFullscreen ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
-          }`}
+          className={`relative aspect-[9/16] select-none overflow-hidden shadow-2xl shadow-black/70 touch-none ${
+            isFullscreen ? 'rounded-none sm:rounded-xl border-0' : 'rounded-2xl border border-white/10'
+          } ${isTransparentMode ? 'studio-checkerboard' : 'bg-[#09090B]'} ${
+            fitSize ? '' : 'h-full w-auto max-w-full'
+          } ${isFullscreen ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'}`}
         >
           <canvas
             ref={canvasRef}
             width={CANVAS_W}
             height={CANVAS_H}
-            className="block h-full w-full pointer-events-none drop-shadow-[0_2px_6px_rgba(0,0,0,0.65)]"
+            className="block h-full w-full pointer-events-none"
           />
 
-          {/* Instagram Reels Safe-Zone Guides (never exported) */}
+          {/* Instagram Reels Safe-Zone Guides (UI overlay only — never baked into PNG/MP4 exports) */}
           {showInstagramGuides && !isFullscreen && (
             <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between">
-              <div className="h-[11%] w-full border-b border-dashed border-amber-400/50 bg-amber-500/10 px-3 pt-2 flex items-start justify-between">
-                <span className="text-[10px] font-medium text-amber-300/90">Área Superior Reels</span>
-                <span className="text-[10px] font-medium text-amber-300/90">Câmera / Áudio</span>
+              <div className="h-[11%] w-full border-b border-dashed border-amber-400/75 bg-amber-500/10 px-3 pt-2 flex items-start justify-between">
+                <span className="rounded bg-black/55 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                  Topo Reels
+                </span>
+                <span className="rounded bg-black/55 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                  Câmera / Áudio
+                </span>
               </div>
 
-              <div className="relative flex-1">
-                <div className="absolute right-2 bottom-[22%] flex flex-col items-center gap-3 rounded-lg border border-dashed border-amber-400/50 bg-amber-500/10 px-1.5 py-2.5">
-                  <div className="h-5 w-5 rounded-full border border-amber-300/70" />
-                  <div className="h-5 w-5 rounded-full border border-amber-300/70" />
-                  <div className="h-5 w-5 rounded-full border border-amber-300/70" />
-                  <div className="h-4 w-4 rounded border border-amber-300/70" />
-                  <span className="text-[9px] font-medium text-amber-300/90">Reels</span>
+              <div className="relative flex-1 mx-[4.5%] border-x border-dashed border-amber-400/35">
+                <div className="absolute right-0 bottom-[6%] flex flex-col items-center gap-2.5 rounded-lg border border-dashed border-amber-400/75 bg-amber-500/12 px-1.5 py-2.5">
+                  <div className="h-4 w-4 rounded-full border border-amber-300/80" />
+                  <div className="h-4 w-4 rounded-full border border-amber-300/80" />
+                  <div className="h-4 w-4 rounded-full border border-amber-300/80" />
+                  <div className="h-3.5 w-3.5 rounded border border-amber-300/80" />
+                  <span className="text-[9px] font-semibold text-amber-200">Ações</span>
                 </div>
               </div>
 
-              <div className="h-[20%] w-full border-t border-dashed border-amber-400/50 bg-amber-500/10 px-3 py-2 flex flex-col justify-between">
-                <span className="text-[10px] font-medium text-amber-300/90">
-                  Zona da Legenda, @Autor e Música (Evite cobrir)
+              <div className="h-[20%] w-full border-t border-dashed border-amber-400/75 bg-amber-500/12 px-3 py-2 flex flex-col justify-between">
+                <span className="inline-block w-fit rounded bg-black/55 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                  Zona Legenda & Música (Evite cobrir)
                 </span>
-                <div className="space-y-1.5 opacity-60">
-                  <div className="h-2.5 w-28 rounded bg-amber-300/40" />
-                  <div className="h-2 w-44 rounded bg-amber-300/30" />
+                <div className="space-y-1.5 opacity-65">
+                  <div className="h-2.5 w-28 rounded bg-amber-300/45" />
+                  <div className="h-2 w-44 rounded bg-amber-300/35" />
                 </div>
               </div>
             </div>
@@ -460,7 +507,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
           {/* Selected Element Highlight Frame (#DC2626) */}
           {selectedRect && selectedElement && (
             <div
-              className="pointer-events-none absolute z-20 rounded-xl border-2 border-[#DC2626] shadow-[0_0_0_1px_rgba(255,255,255,0.45)]"
+              className="pointer-events-none absolute z-20 rounded-xl border-2 border-[#DC2626] shadow-[0_0_0_1px_rgba(255,255,255,0.45)] will-change-transform"
               style={{
                 left: `${(selectedRect.x / CANVAS_W) * 100}%`,
                 top: `${(selectedRect.y / CANVAS_H) * 100}%`,

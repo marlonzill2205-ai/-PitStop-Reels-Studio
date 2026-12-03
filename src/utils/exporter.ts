@@ -1,17 +1,72 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
-import type { StudioState, TimelineClip } from '../types/studio';
+import type { SoundtrackConfig, StudioState, TimelineClip } from '../types/studio';
 import { CANVAS_H, CANVAS_W, renderStudioFrame, type RenderFrameOptions } from './canvasRenderer';
 import { getClipSegments, getTotalTimelineDuration, resolveClipAtTime } from './timeline';
+
+export interface ExportedMediaAsset {
+  kind: 'image' | 'video';
+  format: 'png' | 'mp4' | 'webm';
+  mimeType: string;
+  filename: string;
+  blob: Blob;
+  previewUrl: string;
+  sizeBytes: number;
+  isTransparent?: boolean;
+}
 
 export function triggerFileDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
+  a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  window.setTimeout(() => URL.revokeObjectURL(url), 8000);
+}
+
+export function saveExportedMediaToDevice(asset: ExportedMediaAsset): void {
+  triggerFileDownload(asset.blob, asset.filename);
+}
+
+export async function shareExportedMedia(
+  asset: ExportedMediaAsset
+): Promise<'shared' | 'downloaded' | 'cancelled'> {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File !== 'undefined') {
+      const file = new File([asset.blob], asset.filename, {
+        type: asset.mimeType,
+        lastModified: Date.now(),
+      });
+      const canShareFiles =
+        typeof navigator.canShare === 'function' ? navigator.canShare({ files: [file] }) : true;
+
+      if (canShareFiles) {
+        try {
+          await navigator.share({
+            files: [file],
+            title: 'PitStop Reels Studio',
+            text:
+              asset.kind === 'video'
+                ? 'Vídeo vertical 9:16 gerado no PitStop Reels Studio'
+                : 'Arte 1080x1920 gerada no PitStop Reels Studio',
+          });
+          return 'shared';
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            return 'cancelled';
+          }
+          // Fall through to direct download fallback when share sheet is blocked or unsupported
+        }
+      }
+    }
+  } catch {
+    // Fall through to direct download fallback
+  }
+
+  triggerFileDownload(asset.blob, asset.filename);
+  return 'downloaded';
 }
 
 export async function exportPng1080x1920(
@@ -20,7 +75,7 @@ export async function exportPng1080x1920(
   mediaMap: Map<string, HTMLImageElement | HTMLVideoElement>,
   logoEl: HTMLImageElement | null,
   watermarkEl: HTMLCanvasElement | HTMLImageElement | null = null
-): Promise<void> {
+): Promise<ExportedMediaAsset> {
   if (document.fonts && document.fonts.ready) {
     await document.fonts.ready;
   }
@@ -33,8 +88,8 @@ export async function exportPng1080x1920(
 
   const isTransparent = state.media.backgroundMode === 'transparent';
   const renderOpts: RenderFrameOptions = isTransparent
-    ? { backgroundOverride: 'transparent', watermarkCanvas: watermarkEl }
-    : { mediaMap, watermarkCanvas: watermarkEl };
+    ? { backgroundOverride: 'transparent', watermarkCanvas: watermarkEl, disableBgCache: true }
+    : { mediaMap, watermarkCanvas: watermarkEl, disableBgCache: true };
 
   renderStudioFrame(ctx, state, currentTimeSec, null, logoEl, renderOpts);
 
@@ -51,7 +106,17 @@ export async function exportPng1080x1920(
     .slice(0, 32);
 
   const suffix = isTransparent ? 'overlay-transparente-1080x1920' : '1080x1920';
-  triggerFileDownload(blob, `pitstop-${slug || 'rally'}-${suffix}.png`);
+  const filename = `pitstop-${slug || 'rally'}-${suffix}.png`;
+  return {
+    kind: 'image',
+    format: 'png',
+    mimeType: 'image/png',
+    filename,
+    blob,
+    previewUrl: URL.createObjectURL(blob),
+    sizeBytes: blob.size,
+    isTransparent,
+  };
 }
 
 function seekVideoElement(video: HTMLVideoElement, targetSec: number): Promise<void> {
@@ -78,19 +143,22 @@ function seekVideoElement(video: HTMLVideoElement, targetSec: number): Promise<v
 
 async function pickSupportedAvcCodec(): Promise<string | null> {
   if (typeof VideoEncoder === 'undefined') return null;
-  const candidates = ['avc1.4d002a', 'avc1.42002a', 'avc1.64002a', 'avc1.42E01E'];
-  for (const codec of candidates) {
-    try {
-      const support = await VideoEncoder.isConfigSupported({
-        codec,
-        width: CANVAS_W,
-        height: CANVAS_H,
-        bitrate: 8_000_000,
-        framerate: 30,
-      });
-      if (support.supported) return codec;
-    } catch {
-      // try next
+  const candidates = ['avc1.42E01E', 'avc1.42002a', 'avc1.4d002a', 'avc1.64002a'];
+  for (const hw of ['prefer-hardware', 'no-preference'] as const) {
+    for (const codec of candidates) {
+      try {
+        const support = await VideoEncoder.isConfigSupported({
+          codec,
+          width: CANVAS_W,
+          height: CANVAS_H,
+          bitrate: 8_000_000,
+          framerate: 30,
+          hardwareAcceleration: hw,
+        });
+        if (support.supported) return codec;
+      } catch {
+        // try next
+      }
     }
   }
   return null;
@@ -155,15 +223,20 @@ async function preloadClipMediaElements(
 
 async function extractMultiClipAudioBuffer(
   clips: TimelineClip[],
-  totalDurationSec: number
+  totalDurationSec: number,
+  soundtrack?: SoundtrackConfig
 ): Promise<AudioBuffer | null> {
   const segments = getClipSegments(clips);
   const videoSegs = segments.filter(
     (seg) => seg.clip.type === 'video' && seg.clip.volume > 0.005 && Boolean(seg.clip.src)
   );
-  if (videoSegs.length === 0) return null;
+  const hasSoundtrack = Boolean(
+    soundtrack?.enabled && soundtrack.src && soundtrack.volume > 0.005
+  );
+  if (videoSegs.length === 0 && !hasSoundtrack) return null;
 
   const decodedBySrc = new Map<string, AudioBuffer | null>();
+  let soundtrackBuffer: AudioBuffer | null = null;
   let tempCtx: AudioContext | null = null;
 
   try {
@@ -179,13 +252,23 @@ async function extractMultiClipAudioBuffer(
         decodedBySrc.set(seg.clip.src, null);
       }
     }
+
+    if (hasSoundtrack && soundtrack?.src) {
+      try {
+        const res = await fetch(soundtrack.src);
+        const raw = await res.arrayBuffer();
+        soundtrackBuffer = await tempCtx.decodeAudioData(raw);
+      } catch {
+        soundtrackBuffer = null;
+      }
+    }
   } finally {
     if (tempCtx) {
       await tempCtx.close().catch(() => undefined);
     }
   }
 
-  const hasAnyDecoded = Array.from(decodedBySrc.values()).some(Boolean);
+  const hasAnyDecoded = Array.from(decodedBySrc.values()).some(Boolean) || Boolean(soundtrackBuffer);
   if (!hasAnyDecoded) return null;
 
   const sampleRate = 44100;
@@ -209,6 +292,24 @@ async function extractMultiClipAudioBuffer(
     const trimOffset = Math.max(0, Math.min(seg.clip.trimStart, Math.max(0, decoded.duration - 0.05)));
     const sourceSpan = Math.max(0.05, Math.min(seg.clip.trimEnd - trimOffset, decoded.duration - trimOffset));
     srcNode.start(seg.startSec, trimOffset, sourceSpan);
+  }
+
+  if (soundtrackBuffer && soundtrack) {
+    const stNode = offline.createBufferSource();
+    stNode.buffer = soundtrackBuffer;
+    stNode.loop = true;
+
+    const stGain = offline.createGain();
+    stGain.gain.setValueAtTime(Math.max(0, Math.min(1, soundtrack.volume)), 0);
+
+    stNode.connect(stGain);
+    stGain.connect(offline.destination);
+
+    const offset = Math.max(
+      0,
+      Math.min(soundtrack.offsetSec || 0, Math.max(0, soundtrackBuffer.duration - 0.1))
+    );
+    stNode.start(0, offset, totalDurationSec);
   }
 
   return await offline.startRendering();
@@ -280,10 +381,7 @@ async function encodeAudioBufferToAac(
   }
 }
 
-export interface VideoExportResult {
-  format: 'mp4' | 'webm';
-  filename: string;
-}
+export type VideoExportResult = ExportedMediaAsset;
 
 export async function exportVerticalVideo(
   state: StudioState,
@@ -292,7 +390,7 @@ export async function exportVerticalVideo(
   onProgress: (percent: number, label: string) => void,
   abortSignal?: AbortSignal,
   watermarkEl: HTMLCanvasElement | HTMLImageElement | null = null
-): Promise<VideoExportResult> {
+): Promise<ExportedMediaAsset> {
   if (document.fonts && document.fonts.ready) {
     await document.fonts.ready;
   }
@@ -331,9 +429,13 @@ export async function exportVerticalVideo(
       let multiAudioBuffer: AudioBuffer | null = null;
       let aacSupported = false;
 
-      if (!isTransparentMode && typeof AudioEncoder !== 'undefined') {
-        onProgress(4, 'Mixando áudio original dos clipes...');
-        multiAudioBuffer = await extractMultiClipAudioBuffer(state.clips, durationSec);
+      if (typeof AudioEncoder !== 'undefined') {
+        onProgress(4, 'Mixando áudio dos clipes e trilha sonora...');
+        multiAudioBuffer = await extractMultiClipAudioBuffer(
+          isTransparentMode ? [] : state.clips,
+          durationSec,
+          state.soundtrack
+        );
 
         if (multiAudioBuffer) {
           try {
@@ -402,6 +504,7 @@ export async function exportVerticalVideo(
         backgroundOverride,
         mediaMap: exportMediaMap,
         watermarkCanvas: watermarkEl,
+        disableBgCache: true,
       };
 
       for (let frame = 0; frame < totalFrames; frame++) {
@@ -422,7 +525,8 @@ export async function exportVerticalVideo(
               await seekVideoElement(curMedia, resolved.sourceTime);
             }
             if (
-              resolved.transitionType === 'fade' &&
+              resolved.transitionType !== 'cut' &&
+              resolved.transitionType !== 'flash' &&
               resolved.prevSegment &&
               resolved.prevSourceTime !== null
             ) {
@@ -475,12 +579,19 @@ export async function exportVerticalVideo(
           : 'overlay'
         : 'reels';
       const filename = `pitstop-${slug || modeTag}-1080x1920.mp4`;
-      triggerFileDownload(mp4Blob, filename);
       onProgress(100, 'Concluído!');
-      return { format: 'mp4', filename };
+      return {
+        kind: 'video',
+        format: 'mp4',
+        mimeType: 'video/mp4',
+        filename,
+        blob: mp4Blob,
+        previewUrl: URL.createObjectURL(mp4Blob),
+        sizeBytes: mp4Blob.size,
+      };
     }
 
-    // === PATH B: MediaRecorder Fallback ===
+    // === PATH B: MediaRecorder Fallback (Prioritizing MP4 H.264/AAC) ===
     onProgress(5, 'Iniciando gravação em tempo real...');
     const offscreen = document.createElement('canvas');
     offscreen.width = CANVAS_W;
@@ -490,6 +601,7 @@ export async function exportVerticalVideo(
 
     const mimeCandidates = [
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4;codecs=h264,aac',
       'video/mp4',
       'video/webm;codecs=vp9,opus',
       'video/webm;codecs=vp8',
@@ -519,6 +631,7 @@ export async function exportVerticalVideo(
       backgroundOverride,
       mediaMap: exportMediaMap,
       watermarkCanvas: watermarkEl,
+      disableBgCache: true,
     };
 
     await new Promise<void>((resolve, reject) => {
@@ -560,12 +673,20 @@ export async function exportVerticalVideo(
 
     await stopped;
 
-    const blob = new Blob(chunks, { type: chosenMime || (isMp4 ? 'video/mp4' : 'video/webm') });
-    const ext = isMp4 ? 'mp4' : 'webm';
+    const ext: 'mp4' | 'webm' = isMp4 ? 'mp4' : 'webm';
+    const mimeType = chosenMime || (isMp4 ? 'video/mp4' : 'video/webm');
+    const blob = new Blob(chunks, { type: mimeType });
     const filename = `pitstop-${slug || 'reels'}-1080x1920.${ext}`;
-    triggerFileDownload(blob, filename);
     onProgress(100, 'Concluído!');
-    return { format: ext, filename };
+    return {
+      kind: 'video',
+      format: ext,
+      mimeType,
+      filename,
+      blob,
+      previewUrl: URL.createObjectURL(blob),
+      sizeBytes: blob.size,
+    };
   } finally {
     preloaded.dispose();
   }

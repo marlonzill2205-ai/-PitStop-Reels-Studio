@@ -40,6 +40,7 @@ interface TimelineStudioProps {
   onSelectClip: (clipId: string) => void;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>, coalesceKey?: string) => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
+  onSplitClipAtPlayhead: () => void;
   onDuplicateClip: (clipId: string) => void;
   onDeleteClip: (clipId: string) => void;
   onSelectElement: (sel: SelectedElement) => void;
@@ -47,11 +48,32 @@ interface TimelineStudioProps {
   onUpdateFreeTextTiming: (id: string, startTime: number, endTime: number | null, coalesceKey?: string) => void;
 }
 
+const TRANSITION_ORDER: ClipTransitionType[] = [
+  'cut',
+  'whip-pan',
+  'zoom-through',
+  'racing-wipe',
+  'flash',
+  'fade',
+];
+
 const TRANSITION_LABELS: Record<ClipTransitionType, string> = {
   cut: 'Corte',
+  'whip-pan': 'Chicote',
+  'zoom-through': 'Zoom',
+  'racing-wipe': 'Racing',
   flash: 'Flash',
   fade: 'Fade',
 };
+
+const TRANSITION_OPTIONS: Array<{ id: ClipTransitionType; label: string; title: string }> = [
+  { id: 'cut', label: 'Corte Seco', title: 'Corte Seco instantâneo' },
+  { id: 'whip-pan', label: 'Chicote Lateral', title: 'Chicote Lateral (Whip Pan)' },
+  { id: 'zoom-through', label: 'Zoom Impacto', title: 'Zoom Impacto (Zoom Through)' },
+  { id: 'racing-wipe', label: 'Barrido Racing', title: 'Barrido Racing (Faixa Vermelha)' },
+  { id: 'flash', label: 'Flash Branco', title: 'Flash Branco rápido' },
+  { id: 'fade', label: 'Fade Escuro', title: 'Fade Escuro suave' },
+];
 
 function formatShortSec(sec: number): string {
   return `${sec.toFixed(1)}s`;
@@ -71,6 +93,7 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
   onSelectClip,
   onUpdateClip,
   onMoveClip,
+  onSplitClipAtPlayhead,
   onDuplicateClip,
   onDeleteClip,
   onSelectElement,
@@ -313,7 +336,7 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
             type="button"
             disabled={isTransparent}
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#DC2626] px-3.5 text-xs font-bold text-white hover:bg-[#B91C1C] disabled:opacity-40 transition whitespace-nowrap"
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#DC2626] px-3.5 text-xs font-bold text-white hover:bg-[#B91C1C] disabled:opacity-40 transition whitespace-nowrap"
           >
             <Plus className="h-4 w-4 shrink-0" />
             <span>Adicionar Clipe</span>
@@ -323,7 +346,7 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
             <button
               type="button"
               onClick={() => setShowOverlayTracks((v) => !v)}
-              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition whitespace-nowrap ${
+              className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition whitespace-nowrap ${
                 showOverlayTracks
                   ? 'border-white/20 bg-zinc-900 text-zinc-100'
                   : 'border-white/10 bg-zinc-950 text-zinc-400'
@@ -412,12 +435,9 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                   {segments.map((seg, idx) => {
                     const widthPct = (seg.durationSec / Math.max(0.1, totalDuration)) * 100;
                     const isSel = seg.clip.id === selectedClip?.id;
-                    const nextTrans: ClipTransitionType =
-                      seg.clip.transitionIn === 'cut'
-                        ? 'flash'
-                        : seg.clip.transitionIn === 'flash'
-                        ? 'fade'
-                        : 'cut';
+                    const curTransIdx = TRANSITION_ORDER.indexOf(seg.clip.transitionIn);
+                    const nextTrans =
+                      TRANSITION_ORDER[(curTransIdx >= 0 ? curTransIdx + 1 : 1) % TRANSITION_ORDER.length];
 
                     return (
                       <div
@@ -442,10 +462,10 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                               e.stopPropagation();
                               onUpdateClip(seg.clip.id, { transitionIn: nextTrans });
                             }}
-                            title="Alternar transição (Corte / Flash / Fade)"
-                            className="shrink-0 rounded bg-zinc-950/90 px-1 py-0.5 text-[9px] font-bold uppercase text-amber-300 border border-white/15 hover:border-[#DC2626]"
+                            title="Alternar transição de entrada"
+                            className="shrink-0 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-300 border border-white/15 hover:border-[#DC2626]"
                           >
-                            {TRANSITION_LABELS[seg.clip.transitionIn]}
+                            {TRANSITION_LABELS[seg.clip.transitionIn] || 'Corte'}
                           </button>
                         )}
                         {seg.clip.type === 'video' ? (
@@ -585,7 +605,7 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                         onUpdateFreeTextTiming(activeSelectedTrack.sel.id, val, clampedEnd);
                       }
                     }}
-                    className="h-8 w-16 rounded-md border border-white/15 bg-zinc-900 px-1.5 text-center font-mono-tabular text-xs text-white"
+                    className="h-9 w-16 rounded-lg border border-white/15 bg-zinc-900 px-1.5 text-center font-mono-tabular text-xs text-white"
                   />
                 </label>
 
@@ -606,7 +626,7 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                         onUpdateFreeTextTiming(activeSelectedTrack.sel.id, activeSelectedTrack.startTime, endVal);
                       }
                     }}
-                    className="h-8 w-16 rounded-md border border-white/15 bg-zinc-900 px-1.5 text-center font-mono-tabular text-xs text-white"
+                    className="h-9 w-16 rounded-lg border border-white/15 bg-zinc-900 px-1.5 text-center font-mono-tabular text-xs text-white"
                   />
                 </label>
 
@@ -622,7 +642,7 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                       onUpdateFreeTextTiming(activeSelectedTrack.sel.id, start, nextEnd);
                     }
                   }}
-                  className="h-8 rounded-md border border-white/10 bg-zinc-900 px-2 text-[10px] font-semibold text-zinc-200 hover:border-[#DC2626]"
+                  className="min-h-[38px] rounded-lg border border-white/10 bg-zinc-900 px-2.5 text-[11px] font-semibold text-zinc-200 hover:border-[#DC2626] whitespace-nowrap"
                 >
                   In = Agulha
                 </button>
@@ -637,7 +657,7 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                       onUpdateFreeTextTiming(activeSelectedTrack.sel.id, activeSelectedTrack.startTime, endVal);
                     }
                   }}
-                  className="h-8 rounded-md border border-white/10 bg-zinc-900 px-2 text-[10px] font-semibold text-zinc-200 hover:border-[#DC2626]"
+                  className="min-h-[38px] rounded-lg border border-white/10 bg-zinc-900 px-2.5 text-[11px] font-semibold text-zinc-200 hover:border-[#DC2626] whitespace-nowrap"
                 >
                   Out = Agulha
                 </button>
@@ -656,7 +676,7 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                   </span>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     disabled={selectedClipIdx <= 0}
@@ -679,12 +699,23 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                   </button>
                   <button
                     type="button"
+                    onClick={onSplitClipAtPlayhead}
+                    title="Dividir clipe exatamente na posição da agulha"
+                    className="flex h-10 items-center gap-1.5 rounded-xl border border-[#DC2626]/45 bg-[#DC2626]/15 px-3 text-xs font-bold text-white hover:bg-[#DC2626]/30 transition whitespace-nowrap"
+                  >
+                    <Scissors className="h-4 w-4 text-[#DC2626]" />
+                    <span className="sm:hidden">Dividir</span>
+                    <span className="hidden sm:inline">Dividir na Agulha</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => onDuplicateClip(selectedClip.id)}
-                    title="Duplicar clipe"
+                    title="Duplicar clipe para criar replay"
                     className="flex h-10 items-center gap-1.5 rounded-xl border border-white/12 bg-zinc-950 px-3 text-xs font-semibold text-zinc-200 hover:border-white/25 transition whitespace-nowrap"
                   >
                     <Copy className="h-4 w-4" />
-                    <span className="hidden sm:inline">Duplicar</span>
+                    <span className="sm:hidden">Replay</span>
+                    <span className="hidden sm:inline">Duplicar / Replay</span>
                   </button>
                   <button
                     type="button"
@@ -855,24 +886,21 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                   </div>
                 )}
 
-                <div className="space-y-1.5">
+                <div className={`space-y-1.5 ${selectedClip.type !== 'video' ? 'sm:col-span-2' : ''}`}>
                   <span className="block text-xs font-medium text-zinc-300">
                     Transição de Entrada
                   </span>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {([
-                      { id: 'cut', label: 'Corte' },
-                      { id: 'flash', label: 'Flash' },
-                      { id: 'fade', label: 'Fade' },
-                    ] as Array<{ id: ClipTransitionType; label: string }>).map((tr) => (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                    {TRANSITION_OPTIONS.map((tr) => (
                       <button
                         key={tr.id}
                         type="button"
+                        title={tr.title}
                         onClick={() => onUpdateClip(selectedClip.id, { transitionIn: tr.id })}
                         className={`min-h-[40px] rounded-xl px-2 text-xs font-bold transition whitespace-nowrap ${
                           selectedClip.transitionIn === tr.id
                             ? 'bg-[#DC2626] text-white'
-                            : 'border border-white/10 bg-zinc-950 text-zinc-300'
+                            : 'border border-white/10 bg-zinc-950 text-zinc-300 hover:border-white/25'
                         }`}
                       >
                         {tr.label}

@@ -91,6 +91,14 @@ export async function serializeStudioStateForOffline(state: StudioState): Promis
     }
   }
 
+  let safeSoundtrack = state.soundtrack;
+  if (safeSoundtrack?.src?.startsWith('blob:')) {
+    const audioDataUrl = await urlToDataUrl(safeSoundtrack.src, 18 * 1024 * 1024);
+    safeSoundtrack = audioDataUrl
+      ? { ...safeSoundtrack, src: audioDataUrl }
+      : { ...safeSoundtrack, enabled: false, src: null };
+  }
+
   return {
     ...state,
     clips: serializedClips.length > 0 ? serializedClips : state.clips.filter((c) => !c.src.startsWith('blob:')),
@@ -102,6 +110,7 @@ export async function serializeStudioStateForOffline(state: StudioState): Promis
       ...state.eventWatermark,
       src: safeWatermark,
     },
+    soundtrack: safeSoundtrack,
   };
 }
 
@@ -162,6 +171,26 @@ export function hydrateStudioStateFromOffline(
       ...(rawState.interviewHeadline || {}),
     },
     freeTexts: Array.isArray(rawState.freeTexts) ? rawState.freeTexts : [],
+    soundtrack: (() => {
+      const merged = rawState.soundtrack
+        ? {
+            ...(baseFallback.soundtrack || {
+              enabled: false,
+              src: null,
+              fileName: '',
+              volume: 0.65,
+              offsetSec: 0,
+            }),
+            ...rawState.soundtrack,
+          }
+        : baseFallback.soundtrack;
+      if (merged?.src?.startsWith('data:audio/')) {
+        const audioUrl = dataUrlToObjectUrl(merged.src);
+        createdUrls.push(audioUrl);
+        return { ...merged, src: audioUrl };
+      }
+      return merged;
+    })(),
   };
 
   return { state, createdUrls };

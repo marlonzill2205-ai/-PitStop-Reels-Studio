@@ -209,6 +209,10 @@ export function saveStudioSessionCache(state: StudioState): void {
       broadcastBar: state.broadcastBar,
       interviewHeadline: state.interviewHeadline,
       freeTexts: state.freeTexts,
+      soundtrack:
+        state.soundtrack && !state.soundtrack.src?.startsWith('blob:')
+          ? state.soundtrack
+          : undefined,
     };
     localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(payload));
   } catch {

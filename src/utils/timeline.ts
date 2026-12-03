@@ -1,6 +1,6 @@
-import type { StudioState, TimelineClip } from '../types/studio';
+import type { ClipTransitionType, StudioState, TimelineClip } from '../types/studio';
 
-export const TRANSITION_DURATION_SEC = 0.36;
+export const TRANSITION_DURATION_SEC = 0.42;
 
 export interface ClipSegment {
   index: number;
@@ -16,7 +16,7 @@ export interface ResolvedTimelineFrame {
   localTime: number;
   sourceTime: number;
   prevSourceTime: number | null;
-  transitionType: 'cut' | 'flash' | 'fade';
+  transitionType: ClipTransitionType;
   transitionProgress: number; // 0..1 across transition window
   flashAlpha: number;
 }
@@ -80,7 +80,7 @@ export function resolveClipAtTime(
 
   let flashAlpha = 0;
   let transitionProgress = 1;
-  let transitionType: 'cut' | 'flash' | 'fade' = 'cut';
+  let transitionType: ClipTransitionType = 'cut';
   let prevSourceTime: number | null = null;
 
   const transDur = Math.min(TRANSITION_DURATION_SEC, segment.durationSec * 0.45);
@@ -91,7 +91,7 @@ export function resolveClipAtTime(
     transitionProgress = Math.max(0, Math.min(1, localTime / transDur));
 
     if (transitionType === 'flash') {
-      flashAlpha = (1 - transitionProgress) * 0.92;
+      flashAlpha = (1 - transitionProgress) * 0.94;
     }
 
     if (prevSegment) {
@@ -105,7 +105,7 @@ export function resolveClipAtTime(
           : prevSegment.durationSec;
     }
   } else if (idx < segments.length - 1) {
-    // Subtle pre-flash ramp on last 0.12s before next clip if next clip uses 'flash'
+    // Subtle pre-flash ramp on last 0.14s before next clip if next clip uses 'flash'
     const nextSeg = segments[idx + 1];
     const timeToEnd = segment.endSec - t;
     if (nextSeg.clip.transitionIn === 'flash' && timeToEnd < 0.14 && segment.durationSec > 0.4) {

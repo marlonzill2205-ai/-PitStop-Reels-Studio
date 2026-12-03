@@ -28,6 +28,7 @@ export interface RenderFrameOptions {
   mediaMap?: Map<string, HTMLImageElement | HTMLVideoElement>;
   watermarkCanvas?: HTMLCanvasElement | HTMLImageElement | null;
   hideOverlays?: boolean;
+  disableBgCache?: boolean;
 }
 
 let cachedMediaCanvas: HTMLCanvasElement | null = null;
@@ -38,6 +39,17 @@ function getMediaBufferCanvas(): HTMLCanvasElement {
     cachedMediaCanvas.height = CANVAS_H;
   }
   return cachedMediaCanvas;
+}
+
+let cachedBgCompositeCanvas: HTMLCanvasElement | null = null;
+let cachedBgCompositeKey = '';
+function getBgCompositeCanvas(): HTMLCanvasElement {
+  if (!cachedBgCompositeCanvas) {
+    cachedBgCompositeCanvas = document.createElement('canvas');
+    cachedBgCompositeCanvas.width = CANVAS_W;
+    cachedBgCompositeCanvas.height = CANVAS_H;
+  }
+  return cachedBgCompositeCanvas;
 }
 
 let cachedMeasureCtx: CanvasRenderingContext2D | null = null;
@@ -140,9 +152,13 @@ interface ElementAnimState {
   alpha: number;
   dx: number;
   dy: number;
+  line1Dx: number;
+  line2Dx: number;
   scaleMul: number;
   rotRad: number;
   wipeProgress: number; // 0..1 for typewriter card wipe
+  curtainProgress: number; // 0..1 horizontal center-out curtain
+  glitchIntensity: number; // 0..1 RGB chromatic glitch
   visibleChars: number;
   showCursor: boolean;
   extraGlow: number;
@@ -170,9 +186,13 @@ function computeTimedElementAnimation(
       alpha: 0,
       dx: 0,
       dy: 0,
+      line1Dx: 0,
+      line2Dx: 0,
       scaleMul: 1,
       rotRad: 0,
       wipeProgress: 1,
+      curtainProgress: 1,
+      glitchIntensity: 0,
       visibleChars: fullTextLen,
       showCursor: false,
       extraGlow: 0,
@@ -185,9 +205,13 @@ function computeTimedElementAnimation(
   let alpha = 1;
   let dx = 0;
   let dy = 0;
+  let line1Dx = 0;
+  let line2Dx = 0;
   let scaleMul = 1;
   let rotRad = 0;
   let wipeProgress = 1;
+  let curtainProgress = 1;
+  let glitchIntensity = 0;
   let visibleChars = fullTextLen;
   let showCursor = false;
   let extraGlow = 0;
@@ -219,6 +243,59 @@ function computeTimedElementAnimation(
       const easeOutBack = 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2);
       dx += (1 - easeOutBack) * -360;
       alpha *= clamp(p * 2.2, 0.15, 1);
+    }
+  } else if (enter === 'split-slide') {
+    const dur = 0.52;
+    if (localT < dur) {
+      const p = clamp(localT / dur, 0, 1);
+      const c1 = 1.45;
+      const c3 = c1 + 1;
+      const easeOutBack = 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2);
+      const offset = (1 - easeOutBack) * 390;
+      line1Dx -= offset;
+      line2Dx += offset;
+      alpha *= clamp(p * 2.4, 0.12, 1);
+    }
+  } else if (enter === 'shake-hit') {
+    const dur = 0.58;
+    if (localT < dur) {
+      const p = clamp(localT / dur, 0, 1);
+      if (p < 0.34) {
+        const k = p / 0.34;
+        const slam = 1 - Math.pow(1 - k, 3);
+        scaleMul *= 2.05 - 1.05 * slam;
+        alpha *= clamp(k * 2.8, 0.15, 1);
+      } else {
+        const k = (p - 0.34) / 0.66;
+        const decay = Math.pow(1 - k, 1.8);
+        dx += Math.sin(k * Math.PI * 7.5) * 20 * decay;
+        dy += Math.cos(k * Math.PI * 5.5) * 14 * decay;
+        rotRad += Math.sin(k * Math.PI * 6) * 0.045 * decay;
+        scaleMul *= 1 + 0.07 * Math.sin(k * Math.PI * 3) * decay;
+      }
+    }
+  } else if (enter === 'wipe-curtain') {
+    const dur = 0.55;
+    if (localT < dur) {
+      const p = clamp(localT / dur, 0, 1);
+      const ease = 1 - Math.pow(1 - p, 3);
+      curtainProgress = Math.max(0.03, ease);
+      alpha *= clamp(p * 3.5, 0.2, 1);
+    }
+  } else if (enter === 'glitch') {
+    const dur = 0.58;
+    if (localT < dur) {
+      const p = clamp(localT / dur, 0, 1);
+      if (p < 0.86) {
+        const step = Math.floor(localT * 30);
+        const h1 = Math.sin(step * 12.9898);
+        const h2 = Math.cos(step * 78.233);
+        const env = 1 - p * 0.85;
+        glitchIntensity = clamp(env, 0.15, 1);
+        dx += h1 * 18 * env;
+        dy += h2 * 7 * env;
+        if (Math.abs(h1) > 0.78) alpha *= 0.48;
+      }
     }
   } else if (enter === 'bounce') {
     const dur = 0.55;
@@ -277,12 +354,29 @@ function computeTimedElementAnimation(
   // === 3. EXIT ANIMATION ===
   const exit = exitAnim || 'none';
   if (exit !== 'none') {
-    const exitDur = exit === 'flicker-off' ? 0.55 : 0.44;
+    const exitDur = exit === 'flicker-off' || exit === 'glitch-out' ? 0.52 : 0.44;
     if (remainingT < exitDur && effEnd - effStart > exitDur * 0.6) {
       const pOut = clamp(1 - remainingT / exitDur, 0, 1); // 0 -> 1 as exiting
       const easeIn = pOut * pOut * pOut;
       if (exit === 'slide-out') {
         dx += easeIn * 420;
+        alpha *= 1 - pOut;
+      } else if (exit === 'split-slide-out') {
+        line1Dx -= easeIn * 400;
+        line2Dx += easeIn * 400;
+        alpha *= 1 - pOut;
+      } else if (exit === 'wipe-close') {
+        curtainProgress = Math.max(0.01, 1 - easeIn);
+        alpha *= 1 - pOut * 0.4;
+      } else if (exit === 'glitch-out') {
+        const step = Math.floor(pOut * 16);
+        const h1 = Math.sin(step * 17.13);
+        glitchIntensity = Math.max(glitchIntensity, clamp(pOut * 1.15, 0.2, 1));
+        dx += h1 * 22 * pOut;
+        alpha *= 1 - pOut * 0.92;
+      } else if (exit === 'shake-out') {
+        dx += Math.sin(pOut * Math.PI * 8) * 16;
+        scaleMul *= 1 - 0.72 * easeIn;
         alpha *= 1 - pOut;
       } else if (exit === 'flicker-off') {
         if (pOut < 0.2) alpha *= 0.2;
@@ -306,9 +400,13 @@ function computeTimedElementAnimation(
     alpha,
     dx,
     dy,
+    line1Dx,
+    line2Dx,
     scaleMul,
     rotRad,
     wipeProgress,
+    curtainProgress,
+    glitchIntensity,
     visibleChars,
     showCursor,
     extraGlow,
@@ -1252,6 +1350,11 @@ function computeInterviewHeadlineLayout(
   };
 }
 
+const projectedPointsCache = new WeakMap<
+  TrackPoint[],
+  Map<string, Array<{ x: number; y: number; distKm: number }>>
+>();
+
 function projectPointsToBox(
   points: TrackPoint[],
   bounds: { minLat: number; maxLat: number; minLon: number; maxLon: number },
@@ -1260,6 +1363,20 @@ function projectPointsToBox(
   boxW: number,
   boxH: number
 ): Array<{ x: number; y: number; distKm: number }> {
+  const key = `${bounds.minLat.toFixed(6)},${bounds.maxLat.toFixed(6)},${bounds.minLon.toFixed(
+    6
+  )},${bounds.maxLon.toFixed(6)}|${boxX.toFixed(1)},${boxY.toFixed(1)},${boxW.toFixed(
+    1
+  )},${boxH.toFixed(1)}`;
+  let innerMap = projectedPointsCache.get(points);
+  if (innerMap) {
+    const cached = innerMap.get(key);
+    if (cached) return cached;
+  } else {
+    innerMap = new Map();
+    projectedPointsCache.set(points, innerMap);
+  }
+
   const avgLatRad = (((bounds.minLat + bounds.maxLat) / 2) * Math.PI) / 180;
   const lonScale = Math.cos(avgLatRad);
 
@@ -1272,7 +1389,7 @@ function projectPointsToBox(
   const offsetX = boxX + (boxW - drawnW) / 2;
   const offsetY = boxY + (boxH - drawnH) / 2;
 
-  return points.map((p) => {
+  const projected = points.map((p) => {
     const nx = (p.lon - bounds.minLon) * lonScale;
     const ny = bounds.maxLat - p.lat;
     return {
@@ -1281,6 +1398,13 @@ function projectPointsToBox(
       distKm: p.distKm,
     };
   });
+
+  if (innerMap.size >= 8) {
+    const firstKey = innerMap.keys().next().value;
+    if (firstKey !== undefined) innerMap.delete(firstKey);
+  }
+  innerMap.set(key, projected);
+  return projected;
 }
 
 function getInterpolatedPointAtProgress(
@@ -1486,29 +1610,78 @@ function getFreeTextFontFamily(font: FreeTextFont): string {
   }
 }
 
+interface FreeTextMetrics {
+  baseW: number;
+  baseH: number;
+  fontStr1: string;
+  fontStr2: string;
+  fontSize1: number;
+  fontSize2: number;
+  lineGap: number;
+  padX: number;
+  padY: number;
+  line1Content: string;
+  line2Content: string;
+  isTwoLine: boolean;
+}
+
 function getFreeTextMetrics(
   ctx: CanvasRenderingContext2D | null,
   item: FreeTextItem
-): { baseW: number; baseH: number; fontStr: string; displayContent: string } {
-  const displayContent = item.text.trim() || 'TEXTO RALLY';
-  const family = getFreeTextFontFamily(item.font);
-  const fontSize = item.font === 'impact' ? 68 : item.font === 'condensed' ? 72 : 56;
-  const weight = item.font === 'impact' ? 400 : 900;
-  const fontStr = `${weight} ${fontSize}px ${family}`;
+): FreeTextMetrics {
+  const isTwoLine = item.layoutMode === 'two-line';
+  const line1Content = item.text.trim() || (isTwoLine ? 'PÉ EMBAIXO' : 'TEXTO RALLY');
+  const line2Content = (item.subtitleText ?? '').trim() || 'SS2 • CURVA DE ALTA';
 
-  let textW = displayContent.length * fontSize * 0.54;
+  const family = getFreeTextFontFamily(item.font);
+  const baseFontSize = item.font === 'impact' ? 68 : item.font === 'condensed' ? 72 : 56;
+  const line1Mul = isTwoLine ? clamp(item.line1Scale ?? 1.2, 1.0, 1.5) : 1;
+  const line2Mul = clamp(item.line2Scale ?? 0.65, 0.5, 0.85);
+
+  const fontSize1 = Math.round(baseFontSize * line1Mul);
+  const fontSize2 = Math.round(baseFontSize * line2Mul);
+  const weight1 = item.font === 'impact' ? 400 : 900;
+  const weight2 = item.font === 'impact' ? 400 : 800;
+
+  const fontStr1 = `${weight1} ${fontSize1}px ${family}`;
+  const fontStr2 = `${weight2} ${fontSize2}px ${family}`;
+
+  let textW1 = line1Content.length * fontSize1 * 0.54;
+  let textW2 = isTwoLine ? line2Content.length * fontSize2 * 0.54 : 0;
   if (ctx) {
     ctx.save();
-    ctx.font = fontStr;
-    textW = ctx.measureText(displayContent).width;
+    ctx.font = fontStr1;
+    textW1 = ctx.measureText(line1Content).width;
+    if (isTwoLine) {
+      ctx.font = fontStr2;
+      textW2 = ctx.measureText(line2Content).width;
+    }
     ctx.restore();
   }
 
-  const padX = item.style === 'clean-outline' ? 24 : 38;
+  const maxTextW = isTwoLine ? Math.max(textW1, textW2) : textW1;
+  const lineGap = isTwoLine ? Math.round(fontSize2 * 0.24) : 0;
+  const padX = item.style === 'clean-outline' ? 28 : 42;
   const padY = item.style === 'clean-outline' ? 16 : 22;
-  const baseW = Math.min(980, Math.max(180, textW + padX * 2));
-  const baseH = fontSize + padY * 2;
-  return { baseW, baseH, fontStr, displayContent };
+  const baseW = Math.min(1000, Math.max(200, maxTextW + padX * 2));
+  const baseH = isTwoLine
+    ? fontSize1 + lineGap + fontSize2 + padY * 2
+    : fontSize1 + padY * 2;
+
+  return {
+    baseW,
+    baseH,
+    fontStr1,
+    fontStr2,
+    fontSize1,
+    fontSize2,
+    lineGap,
+    padX,
+    padY,
+    line1Content,
+    line2Content,
+    isTwoLine,
+  };
 }
 
 function drawClipMediaToContext(
@@ -1516,7 +1689,8 @@ function drawClipMediaToContext(
   mediaObj: HTMLImageElement | HTMLVideoElement,
   clip: TimelineClip,
   clipProgress: number,
-  alpha = 1
+  alpha = 1,
+  extra?: { offsetX?: number; offsetY?: number; extraZoom?: number }
 ) {
   const srcW =
     mediaObj instanceof HTMLVideoElement ? mediaObj.videoWidth : mediaObj.naturalWidth;
@@ -1527,7 +1701,7 @@ function drawClipMediaToContext(
   const baseScale = Math.max(CANVAS_W / srcW, CANVAS_H / srcH);
   const kbMultiplier =
     clip.type === 'image' && clip.kenBurns ? 1 + 0.12 * clipProgress : 1;
-  const totalZoom = clamp(clip.zoom, 1, 3) * kbMultiplier;
+  const totalZoom = clamp(clip.zoom, 1, 3) * kbMultiplier * (extra?.extraZoom ?? 1);
 
   const drawW = srcW * baseScale * totalZoom;
   const drawH = srcH * baseScale * totalZoom;
@@ -1538,13 +1712,17 @@ function drawClipMediaToContext(
   const maxPanX = Math.max(extraW, CANVAS_W * 0.25 * (totalZoom - 1 + 0.25));
   const maxPanY = Math.max(extraH, CANVAS_H * 0.25 * (totalZoom - 1 + 0.25));
 
-  const drawX = (CANVAS_W - drawW) / 2 + clip.panX * maxPanX;
-  const drawY = (CANVAS_H - drawH) / 2 + clip.panY * maxPanY;
+  const drawX = (CANVAS_W - drawW) / 2 + clip.panX * maxPanX + (extra?.offsetX ?? 0);
+  const drawY = (CANVAS_H - drawH) / 2 + clip.panY * maxPanY + (extra?.offsetY ?? 0);
 
   targetCtx.save();
-  targetCtx.globalAlpha = alpha;
+  targetCtx.globalAlpha = clamp(alpha, 0, 1);
   targetCtx.drawImage(mediaObj, drawX, drawY, drawW, drawH);
   targetCtx.restore();
+}
+
+function easeInOutCubic(p: number): number {
+  return p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
 }
 
 export function renderStudioFrame(
@@ -1563,7 +1741,7 @@ export function renderStudioFrame(
     bgOverride === 'transparent' || (!bgOverride && state.media.backgroundMode === 'transparent');
   const isSolidVideoOverlay = bgOverride === '#00B140' || bgOverride === '#000000';
 
-  // 1. Background Clear / Base
+  // 1. Background Clear / Base + Cached Media & Filter Pass (for 60 FPS mobile dragging)
   ctx.save();
   if (isTransparentPreview) {
     ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
@@ -1571,12 +1749,6 @@ export function renderStudioFrame(
     ctx.fillStyle = bgOverride;
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
   } else {
-    ctx.fillStyle = '#09090B';
-    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-  }
-
-  // 2. Multi-Clip Background Media + Transitions (only when not in transparent overlay mode)
-  if (!isTransparentPreview && !isSolidVideoOverlay) {
     const resolved = resolveClipAtTime(state.clips, currentTimeSec);
     const filterId = state.media.visualFilter || 'original';
     const intensity = state.media.filterIntensity ?? 1;
@@ -1588,101 +1760,249 @@ export function renderStudioFrame(
     );
     const needsIsolatedGrade = filterId !== 'original' && intensity > 0.005;
 
-    if (resolved) {
-      const { segment, prevSegment, localTime, transitionType, transitionProgress, flashAlpha } =
-        resolved;
-      const curClip = segment.clip;
-      const curMedia =
-        options?.mediaMap?.get(curClip.id) ?? options?.mediaMap?.get(curClip.src) ?? mediaEl;
-
-      const bufCanvas = getMediaBufferCanvas();
-      const bctx = bufCanvas.getContext('2d');
-
-      if (bctx) {
-        bctx.save();
-        bctx.fillStyle = '#09090B';
-        bctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-        if ('filter' in bctx) {
-          bctx.filter = cssFilter;
-        }
-
-        const localProg = clamp(localTime / Math.max(0.1, segment.durationSec), 0, 1);
-
-        if (transitionType === 'fade' && prevSegment) {
-          const prevMedia =
-            options?.mediaMap?.get(prevSegment.clip.id) ??
-            options?.mediaMap?.get(prevSegment.clip.src);
-          if (prevMedia) {
-            drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, 1);
-          }
-          if (curMedia) {
-            drawClipMediaToContext(bctx, curMedia, curClip, localProg, transitionProgress);
-          }
-        } else if (transitionType === 'fade' && !prevSegment) {
-          if (curMedia) {
-            drawClipMediaToContext(bctx, curMedia, curClip, localProg, transitionProgress);
-          }
-        } else {
-          if (curMedia) {
-            drawClipMediaToContext(bctx, curMedia, curClip, localProg, 1);
-          }
-        }
-
-        bctx.filter = 'none';
-        bctx.restore();
-
-        if (needsIsolatedGrade) {
-          applyCanvasColorGrade(bctx, CANVAS_W, CANVAS_H, filterId, intensity);
-        }
-
-        ctx.drawImage(bufCanvas, 0, 0);
+    const getMediaSignature = (m: HTMLImageElement | HTMLVideoElement | null | undefined) => {
+      if (!m) return 'none';
+      if (m instanceof HTMLVideoElement) {
+        return `v:${m.currentTime.toFixed(3)}:${m.readyState}:${m.videoWidth}x${m.videoHeight}`;
       }
+      return `i:${m.complete}:${m.naturalWidth}x${m.naturalHeight}`;
+    };
 
-      if (flashAlpha > 0.01) {
-        ctx.save();
-        ctx.fillStyle = `rgba(255, 255, 255, ${flashAlpha.toFixed(3)})`;
-        ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-        ctx.restore();
+    const curMedia = resolved
+      ? options?.mediaMap?.get(resolved.segment.clip.id) ??
+        options?.mediaMap?.get(resolved.segment.clip.src) ??
+        mediaEl
+      : mediaEl;
+    const prevMedia = resolved?.prevSegment
+      ? options?.mediaMap?.get(resolved.prevSegment.clip.id) ??
+        options?.mediaMap?.get(resolved.prevSegment.clip.src)
+      : undefined;
+
+    const localProg = resolved
+      ? clamp(resolved.localTime / Math.max(0.1, resolved.segment.durationSec), 0, 1)
+      : progress;
+
+    const canUseBgCache = !options?.disableBgCache && typeof document !== 'undefined';
+    let bgKey = '';
+    if (canUseBgCache) {
+      if (resolved) {
+        const c = resolved.segment.clip;
+        const trSig =
+          resolved.transitionType !== 'cut'
+            ? `${resolved.transitionType}:${resolved.transitionProgress.toFixed(3)}:${
+                resolved.prevSegment?.clip.id || ''
+              }:${getMediaSignature(prevMedia)}`
+            : 'cut';
+        const kbSig = c.type === 'image' && c.kenBurns ? localProg.toFixed(4) : '0';
+        bgKey = [
+          c.id,
+          c.panX.toFixed(4),
+          c.panY.toFixed(4),
+          c.zoom.toFixed(4),
+          kbSig,
+          getMediaSignature(curMedia),
+          trSig,
+          resolved.flashAlpha.toFixed(3),
+          cssFilter,
+          filterId,
+          intensity.toFixed(2),
+          state.media.vignette.toFixed(3),
+        ].join('|');
+      } else {
+        bgKey = `fallback|${getMediaSignature(mediaEl)}|${cssFilter}|${filterId}|${intensity.toFixed(
+          2
+        )}|${state.media.vignette.toFixed(3)}`;
       }
-    } else if (mediaEl) {
-      // Fallback if clips array is ever empty
-      ctx.save();
-      if ('filter' in ctx) ctx.filter = cssFilter;
-      const fallbackClip: TimelineClip = {
-        id: 'fallback',
-        type: mediaEl instanceof HTMLVideoElement ? 'video' : 'image',
-        src: '',
-        fileName: '',
-        rawDuration: duration,
-        trimStart: 0,
-        trimEnd: duration,
-        speed: 1,
-        transitionIn: 'cut',
-        volume: 1,
-        panX: 0,
-        panY: 0,
-        zoom: 1,
-        kenBurns: false,
-      };
-      drawClipMediaToContext(ctx, mediaEl, fallbackClip, progress, 1);
-      ctx.restore();
     }
-  }
 
-  // 3. Vignette (only on photo/video mode)
-  if (!isTransparentPreview && !isSolidVideoOverlay && state.media.vignette > 0.01) {
-    const vigGrad = ctx.createRadialGradient(
-      CANVAS_W / 2,
-      CANVAS_H / 2,
-      CANVAS_W * 0.26,
-      CANVAS_W / 2,
-      CANVAS_H / 2,
-      CANVAS_H * 0.72
-    );
-    vigGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    vigGrad.addColorStop(1, `rgba(0, 0, 0, ${(state.media.vignette * 0.88).toFixed(3)})`);
-    ctx.fillStyle = vigGrad;
-    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+    if (canUseBgCache && cachedBgCompositeCanvas && cachedBgCompositeKey === bgKey) {
+      ctx.drawImage(cachedBgCompositeCanvas, 0, 0);
+    } else {
+      const bgTargetCanvas = canUseBgCache ? getBgCompositeCanvas() : null;
+      const bgTargetCtx = bgTargetCanvas ? bgTargetCanvas.getContext('2d') : null;
+      const targetCtx = bgTargetCtx ?? ctx;
+
+      targetCtx.save();
+      targetCtx.fillStyle = '#09090B';
+      targetCtx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+      if (resolved) {
+        const { segment, prevSegment, transitionType, transitionProgress, flashAlpha } = resolved;
+        const curClip = segment.clip;
+        const bufCanvas = getMediaBufferCanvas();
+        const bctx = bufCanvas.getContext('2d');
+
+        if (bctx) {
+          bctx.save();
+          bctx.fillStyle = '#09090B';
+          bctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+          if ('filter' in bctx) {
+            bctx.filter = cssFilter;
+          }
+
+          if (transitionType === 'whip-pan') {
+            const e = easeInOutCubic(transitionProgress);
+            const blurPeak = Math.sin(transitionProgress * Math.PI);
+            if (prevSegment && prevMedia) {
+              const outX = -e * CANVAS_W;
+              drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, 1, { offsetX: outX });
+              if (blurPeak > 0.08) {
+                drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, 0.35 * blurPeak, {
+                  offsetX: outX - 38 * blurPeak,
+                });
+              }
+            }
+            if (curMedia) {
+              const inX = (1 - e) * CANVAS_W;
+              drawClipMediaToContext(bctx, curMedia, curClip, localProg, 1, { offsetX: inX });
+              if (blurPeak > 0.08) {
+                drawClipMediaToContext(bctx, curMedia, curClip, localProg, 0.35 * blurPeak, {
+                  offsetX: inX + 38 * blurPeak,
+                });
+              }
+            }
+          } else if (transitionType === 'zoom-through') {
+            const p = transitionProgress;
+            if (prevSegment && prevMedia) {
+              const prevZoom = 1 + 0.9 * (p * p);
+              const prevAlpha = clamp(1 - p * 1.15, 0, 1);
+              drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, prevAlpha, {
+                extraZoom: prevZoom,
+              });
+            }
+            if (curMedia) {
+              const curEase = 1 - Math.pow(1 - p, 3);
+              const curZoom = 1.52 - 0.52 * curEase;
+              const curAlpha = clamp(p * 1.4, 0, 1);
+              drawClipMediaToContext(bctx, curMedia, curClip, localProg, curAlpha, {
+                extraZoom: curZoom,
+              });
+            }
+          } else if (transitionType === 'racing-wipe') {
+            const e = easeInOutCubic(transitionProgress);
+            if (prevSegment && prevMedia) {
+              drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, 1);
+            }
+            const skew = 260;
+            const xTop = -40 + e * (CANVAS_W + skew + 80);
+            const xBot = xTop - skew;
+
+            if (curMedia) {
+              bctx.save();
+              bctx.beginPath();
+              bctx.moveTo(0, 0);
+              bctx.lineTo(xTop, 0);
+              bctx.lineTo(xBot, CANVAS_H);
+              bctx.lineTo(0, CANVAS_H);
+              bctx.closePath();
+              bctx.clip();
+              drawClipMediaToContext(bctx, curMedia, curClip, localProg, 1);
+              bctx.restore();
+            }
+
+            bctx.save();
+            bctx.filter = 'none';
+            bctx.beginPath();
+            bctx.moveTo(xTop - 36, 0);
+            bctx.lineTo(xTop + 28, 0);
+            bctx.lineTo(xBot + 28, CANVAS_H);
+            bctx.lineTo(xBot - 36, CANVAS_H);
+            bctx.closePath();
+            bctx.fillStyle = '#DC2626';
+            bctx.fill();
+
+            bctx.beginPath();
+            bctx.moveTo(xTop + 28, 0);
+            bctx.lineTo(xTop + 42, 0);
+            bctx.lineTo(xBot + 42, CANVAS_H);
+            bctx.lineTo(xBot + 28, CANVAS_H);
+            bctx.closePath();
+            bctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+            bctx.fill();
+            bctx.restore();
+          } else if (transitionType === 'fade') {
+            if (prevSegment && prevMedia && transitionProgress < 0.5) {
+              drawClipMediaToContext(
+                bctx,
+                prevMedia,
+                prevSegment.clip,
+                1,
+                1 - transitionProgress * 2
+              );
+            } else if (curMedia) {
+              const inAlpha = prevSegment
+                ? clamp((transitionProgress - 0.5) * 2, 0, 1)
+                : transitionProgress;
+              drawClipMediaToContext(bctx, curMedia, curClip, localProg, inAlpha);
+            }
+          } else {
+            if (curMedia) {
+              drawClipMediaToContext(bctx, curMedia, curClip, localProg, 1);
+            }
+          }
+
+          bctx.filter = 'none';
+          bctx.restore();
+
+          if (needsIsolatedGrade) {
+            applyCanvasColorGrade(bctx, CANVAS_W, CANVAS_H, filterId, intensity);
+          }
+
+          targetCtx.drawImage(bufCanvas, 0, 0);
+        }
+
+        if (flashAlpha > 0.01) {
+          targetCtx.save();
+          targetCtx.fillStyle = `rgba(255, 255, 255, ${flashAlpha.toFixed(3)})`;
+          targetCtx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+          targetCtx.restore();
+        }
+      } else if (mediaEl) {
+        targetCtx.save();
+        if ('filter' in targetCtx) targetCtx.filter = cssFilter;
+        const fallbackClip: TimelineClip = {
+          id: 'fallback',
+          type: mediaEl instanceof HTMLVideoElement ? 'video' : 'image',
+          src: '',
+          fileName: '',
+          rawDuration: duration,
+          trimStart: 0,
+          trimEnd: duration,
+          speed: 1,
+          transitionIn: 'cut',
+          volume: 1,
+          panX: 0,
+          panY: 0,
+          zoom: 1,
+          kenBurns: false,
+        };
+        drawClipMediaToContext(targetCtx, mediaEl, fallbackClip, progress, 1);
+        targetCtx.restore();
+      }
+
+      // Vignette (baked into cached background layer)
+      if (state.media.vignette > 0.01) {
+        const vigGrad = targetCtx.createRadialGradient(
+          CANVAS_W / 2,
+          CANVAS_H / 2,
+          CANVAS_W * 0.26,
+          CANVAS_W / 2,
+          CANVAS_H / 2,
+          CANVAS_H * 0.72
+        );
+        vigGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+        vigGrad.addColorStop(1, `rgba(0, 0, 0, ${(state.media.vignette * 0.88).toFixed(3)})`);
+        targetCtx.fillStyle = vigGrad;
+        targetCtx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+      }
+
+      targetCtx.restore();
+
+      if (bgTargetCanvas && bgTargetCtx) {
+        cachedBgCompositeKey = bgKey;
+        ctx.drawImage(bgTargetCanvas, 0, 0);
+      }
+    }
   }
 
   if (options?.hideOverlays) {
@@ -1717,7 +2037,7 @@ export function renderStudioFrame(
     if (!anim.visibleNow || anim.alpha <= 0.01) return;
 
     const effScale = tr.scale * anim.scaleMul;
-    const cx = tr.x * CANVAS_W + anim.dx;
+    const cx = tr.x * CANVAS_W + anim.dx + anim.line1Dx * 0.65;
     const cy = tr.y * CANVAS_H + anim.dy;
 
     ctx.save();
@@ -1730,6 +2050,12 @@ export function renderStudioFrame(
     if (!opts?.skipWipeClip && anim.wipeProgress < 0.999) {
       ctx.beginPath();
       ctx.rect(0, 0, baseW * anim.wipeProgress, baseH);
+      ctx.clip();
+    }
+    if (anim.curtainProgress < 0.999) {
+      const cw = baseW * anim.curtainProgress;
+      ctx.beginPath();
+      ctx.rect((baseW - cw) / 2, -20, cw, baseH + 40);
       ctx.clip();
     }
 
@@ -3138,10 +3464,29 @@ export function renderStudioFrame(
     }
   }
 
-  // === FREE ANIMATED TEXTS (UP TO 5 INDEPENDENT LAYERS) ===
+  // === FREE ANIMATED TEXTS (1 OR 2 LINES + CAPCUT ANIMATIONS + ALIGNMENT) ===
   for (const item of state.freeTexts) {
     if (!item.visible) continue;
-    const { baseW, baseH, fontStr, displayContent } = getFreeTextMetrics(ctx, item);
+    const metrics = getFreeTextMetrics(ctx, item);
+    const {
+      baseW,
+      baseH,
+      fontStr1,
+      fontStr2,
+      fontSize1,
+      fontSize2,
+      lineGap,
+      padX,
+      padY,
+      line1Content,
+      line2Content,
+      isTwoLine,
+    } = metrics;
+
+    const totalLen = isTwoLine
+      ? line1Content.length + line2Content.length
+      : line1Content.length;
+
     const animState = computeTimedElementAnimation(
       item.enterAnimation,
       item.loopAnimation,
@@ -3150,7 +3495,7 @@ export function renderStudioFrame(
       item.endTime,
       currentTimeSec,
       duration,
-      displayContent.length
+      totalLen
     );
 
     if (!animState.visibleNow || animState.alpha <= 0.01) continue;
@@ -3164,13 +3509,22 @@ export function renderStudioFrame(
     if (animState.rotRad !== 0) ctx.rotate(animState.rotRad);
     ctx.scale(item.scale * animState.scaleMul, item.scale * animState.scaleMul);
 
+    if (animState.curtainProgress < 0.999) {
+      const cw = (baseW + 60) * animState.curtainProgress;
+      ctx.beginPath();
+      ctx.rect(-cw / 2, -baseH / 2 - 24, cw, baseH + 48);
+      ctx.clip();
+    }
+
+    // Background Banner / Box (shifted smoothly unless split-slide separates lines cleanly)
+    const boxShiftX = isTwoLine ? 0 : animState.line1Dx;
     if (item.style === 'red-banner') {
       ctx.save();
       ctx.shadowColor = 'rgba(0,0,0,0.55)';
       ctx.shadowBlur = 18;
       ctx.shadowOffsetY = 6;
-      chamferedRectPath(ctx, -baseW / 2, -baseH / 2, baseW, baseH, 10);
-      const g = ctx.createLinearGradient(-baseW / 2, 0, baseW / 2, 0);
+      chamferedRectPath(ctx, -baseW / 2 + boxShiftX, -baseH / 2, baseW, baseH, 10);
+      const g = ctx.createLinearGradient(-baseW / 2 + boxShiftX, 0, baseW / 2 + boxShiftX, 0);
       g.addColorStop(0, '#DC2626');
       g.addColorStop(1, '#991B1B');
       ctx.fillStyle = g;
@@ -3184,7 +3538,7 @@ export function renderStudioFrame(
       ctx.shadowColor = 'rgba(0,0,0,0.6)';
       ctx.shadowBlur = 20;
       ctx.shadowOffsetY = 6;
-      roundRectPath(ctx, -baseW / 2, -baseH / 2, baseW, baseH, 14);
+      roundRectPath(ctx, -baseW / 2 + boxShiftX, -baseH / 2, baseW, baseH, 14);
       ctx.fillStyle = 'rgba(9, 9, 11, 0.84)';
       ctx.fill();
       ctx.lineWidth = 2;
@@ -3193,31 +3547,111 @@ export function renderStudioFrame(
       ctx.restore();
     }
 
-    const shownText =
-      animState.visibleChars < displayContent.length
-        ? `${displayContent.slice(0, animState.visibleChars)}${animState.showCursor ? '|' : ''}`
-        : displayContent;
-
-    ctx.font = fontStr;
-    ctx.textAlign = 'center';
+    const align = item.align || 'center';
+    const baseTextX =
+      align === 'left' ? -baseW / 2 + padX : align === 'right' ? baseW / 2 - padX : 0;
+    ctx.textAlign = align;
     ctx.textBaseline = 'middle';
 
-    if (item.style === 'clean-outline' || animState.extraGlow > 0) {
-      ctx.shadowColor = animState.extraGlow > 0 ? item.color : 'rgba(0, 0, 0, 0.95)';
-      ctx.shadowBlur = animState.extraGlow > 0 ? animState.extraGlow : 16;
-      ctx.shadowOffsetY = animState.extraGlow > 0 ? 0 : 4;
-    }
+    const drawStyledLine = (
+      text: string,
+      fontStr: string,
+      color: string,
+      xPos: number,
+      yPos: number,
+      strokeW: number
+    ) => {
+      if (!text) return;
+      ctx.save();
+      ctx.font = fontStr;
 
-    if (item.style === 'clean-outline') {
-      ctx.lineJoin = 'round';
-      ctx.miterLimit = 2;
-      ctx.lineWidth = 6;
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
-      ctx.strokeText(shownText, 0, 2);
-    }
+      if (animState.glitchIntensity > 0.02) {
+        const gShift = 10 * animState.glitchIntensity;
+        ctx.save();
+        ctx.globalAlpha *= 0.65 * animState.glitchIntensity;
+        ctx.fillStyle = '#22D3EE';
+        ctx.fillText(text, xPos - gShift, yPos + 2);
+        ctx.fillStyle = '#EF4444';
+        ctx.fillText(text, xPos + gShift, yPos - 2);
+        ctx.restore();
+      }
 
-    ctx.fillStyle = item.color || '#FFFFFF';
-    ctx.fillText(shownText, 0, 2);
+      if (item.style === 'clean-outline' || animState.extraGlow > 0) {
+        ctx.shadowColor = animState.extraGlow > 0 ? color : 'rgba(0, 0, 0, 0.96)';
+        ctx.shadowBlur = animState.extraGlow > 0 ? animState.extraGlow : 16;
+        ctx.shadowOffsetY = animState.extraGlow > 0 ? 0 : 4;
+      }
+
+      if (item.style === 'clean-outline') {
+        ctx.lineJoin = 'round';
+        ctx.miterLimit = 2;
+        ctx.lineWidth = strokeW;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.94)';
+        ctx.strokeText(text, xPos, yPos);
+      } else {
+        // Subtle crisp outline inside banners/boxes too for maximum readability
+        ctx.lineJoin = 'round';
+        ctx.miterLimit = 2;
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
+        ctx.strokeText(text, xPos, yPos);
+      }
+
+      ctx.fillStyle = color;
+      ctx.fillText(text, xPos, yPos);
+      ctx.restore();
+    };
+
+    const isTypewriter = item.enterAnimation === 'typewriter';
+    const shown1 =
+      isTypewriter && animState.visibleChars < line1Content.length
+        ? `${line1Content.slice(0, animState.visibleChars)}${animState.showCursor ? '|' : ''}`
+        : line1Content;
+
+    if (!isTwoLine) {
+      drawStyledLine(
+        shown1,
+        fontStr1,
+        item.color || '#FFFFFF',
+        baseTextX + animState.line1Dx,
+        2,
+        6
+      );
+    } else {
+      const y1 = -baseH / 2 + padY + fontSize1 / 2 + 1;
+      const y2 = -baseH / 2 + padY + fontSize1 + lineGap + fontSize2 / 2 + 1;
+
+      drawStyledLine(
+        shown1,
+        fontStr1,
+        item.color || '#FFFFFF',
+        baseTextX + animState.line1Dx,
+        y1,
+        7
+      );
+
+      const remChars = animState.visibleChars - line1Content.length;
+      let shown2 = line2Content;
+      let shouldDrawLine2 = true;
+      if (isTypewriter) {
+        if (remChars <= 0) {
+          shouldDrawLine2 = false;
+        } else if (remChars < line2Content.length) {
+          shown2 = `${line2Content.slice(0, remChars)}${animState.showCursor ? '|' : ''}`;
+        }
+      }
+
+      if (shouldDrawLine2) {
+        drawStyledLine(
+          shown2,
+          fontStr2,
+          item.subtitleColor || '#FACC15',
+          baseTextX + animState.line2Dx,
+          y2,
+          5
+        );
+      }
+    }
 
     ctx.restore();
 

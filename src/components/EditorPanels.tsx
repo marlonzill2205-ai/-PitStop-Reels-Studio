@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
   Award,
   CalendarClock,
   Check,
@@ -12,18 +15,21 @@ import {
   Film,
   Grid,
   Image as ImageIcon,
+  ImagePlus,
   Layers,
   LayoutTemplate,
   Map as MapIcon,
   MapPin,
   Mic,
   Mountain,
+  Music,
   Plus,
   Radio,
   RefreshCw,
   RotateCcw,
   Route,
   Sparkles,
+  Stamp,
   Sun,
   Trash2,
   Trophy,
@@ -38,9 +44,12 @@ import type {
   CrewDisplayMode,
   EnterAnimationType,
   EventHeaderConfig,
+  EventWatermarkConfig,
   ExitAnimationType,
+  FreeTextAlign,
   FreeTextFont,
   FreeTextItem,
+  FreeTextLayoutMode,
   FreeTextStyle,
   GpsLocationConfig,
   InterviewHeadlineConfig,
@@ -50,11 +59,13 @@ import type {
   OverlayId,
   RallyStage,
   SelectedElement,
+  SoundtrackConfig,
   StageIntroConfig,
   StageScheduleConfig,
   StageStatsConfig,
   StudioState,
   TimelineClip,
+  WatermarkMode,
 } from '../types/studio';
 import { VISUAL_FILTERS } from '../utils/canvasFilters';
 import { calculateAvgSpeedKmh } from '../utils/kmlParser';
@@ -63,7 +74,7 @@ import { getClipOutputDuration, getTotalTimelineDuration } from '../utils/timeli
 import { ELEMENT_LABELS } from './CanvasPreview';
 import { CarBrandSvg, FlagSvg, SteeringWheelSvg, StopwatchSvg } from './RallyGraphics';
 
-export type StudioTab = 'pista' | 'midia' | 'cards' | 'minimapa' | 'camadas';
+export type StudioTab = 'pista' | 'midia' | 'cards' | 'camadas' | 'marca';
 
 export interface FocusedAccordionRequest {
   tab: StudioTab;
@@ -75,6 +86,7 @@ interface EditorPanelsProps {
   activeTab: StudioTab;
   videoMenuMode?: boolean;
   state: StudioState;
+  watermarkPreviewEl?: HTMLCanvasElement | null;
   activeLayoutPreset: LayoutPresetId | null;
   focusedSection?: FocusedAccordionRequest | null;
   onNavigateHome?: () => void;
@@ -116,6 +128,14 @@ interface EditorPanelsProps {
   onUpdateFreeText: (id: string, patch: Partial<FreeTextItem>, coalesceKey?: string) => void;
   onDeleteFreeText: (id: string) => void;
   onDuplicateLayer: (sel: NonNullable<SelectedElement>) => void;
+  onUploadSoundtrack?: (file: File) => void;
+  onUpdateSoundtrack?: (patch: Partial<SoundtrackConfig>, coalesceKey?: string) => void;
+  onRemoveSoundtrack?: () => void;
+  onUploadEventWatermark?: (file: File) => void;
+  onUpdateEventWatermark?: (
+    patch: Partial<EventWatermarkConfig>,
+    coalesceKey?: string
+  ) => void;
 }
 
 const MINIMAP_COLORS = [
@@ -132,12 +152,16 @@ const DURATION_PRESETS = [5, 10, 15, 30, 60];
 
 const ENTER_ANIMATION_OPTIONS: Array<{ id: EnterAnimationType; label: string }> = [
   { id: 'none', label: 'Nenhuma' },
+  { id: 'split-slide', label: 'Deslize Cruzado (Split Slide)' },
+  { id: 'shake-hit', label: 'Impacto com Tremor (Shake Hit)' },
+  { id: 'wipe-curtain', label: 'Revelação em Cortina (Wipe)' },
+  { id: 'glitch', label: 'Glitch Rápido (Falha Digital)' },
   { id: 'neon-flash', label: 'Flash Neon' },
   { id: 'slide', label: 'Deslize' },
-  { id: 'bounce', label: 'Impacto' },
-  { id: 'spin', label: 'Girar' },
+  { id: 'bounce', label: 'Pulo (Bounce)' },
+  { id: 'spin', label: 'Giro (Spin)' },
   { id: 'zoom-in', label: 'Zoom In' },
-  { id: 'typewriter', label: 'Digitação' },
+  { id: 'typewriter', label: 'Máquina de Escrever' },
 ];
 
 const LOOP_ANIMATION_OPTIONS: Array<{ id: LoopAnimationType; label: string }> = [
@@ -148,6 +172,10 @@ const LOOP_ANIMATION_OPTIONS: Array<{ id: LoopAnimationType; label: string }> = 
 
 const EXIT_ANIMATION_OPTIONS: Array<{ id: ExitAnimationType; label: string }> = [
   { id: 'none', label: 'Nenhuma' },
+  { id: 'split-slide-out', label: 'Saída Cruzada (Split)' },
+  { id: 'wipe-close', label: 'Fechar Cortina (Wipe)' },
+  { id: 'glitch-out', label: 'Glitch de Saída' },
+  { id: 'shake-out', label: 'Saída com Tremor' },
   { id: 'slide-out', label: 'Deslizar Fora' },
   { id: 'flicker-off', label: 'Apagar Neon' },
   { id: 'shrink', label: 'Encolher' },
@@ -376,14 +404,73 @@ const DEFAULT_OPEN_BY_TAB: Record<StudioTab, string> = {
   pista: 'kml',
   midia: 'clipes',
   cards: 'eventHeader',
-  minimapa: 'visual',
   camadas: 'freeTexts',
+  marca: 'watermark',
 };
+
+const WATERMARK_MODE_OPTIONS: Array<{ id: WatermarkMode; label: string }> = [
+  { id: 'cutout', label: 'Vazada' },
+  { id: 'badge', label: 'Selo Suave' },
+  { id: 'original', label: 'Original' },
+];
+
+function WatermarkThumbnail({
+  previewEl,
+  src,
+  opacity,
+  mode,
+}: {
+  previewEl?: HTMLCanvasElement | null;
+  src: string | null;
+  opacity: number;
+  mode: WatermarkMode;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const target = canvasRef.current;
+    if (!target || !previewEl) return;
+    const ctx = target.getContext('2d');
+    if (!ctx) return;
+    target.width = 160;
+    target.height = 160;
+    ctx.clearRect(0, 0, 160, 160);
+    const ratio = Math.min(136 / previewEl.width, 136 / previewEl.height);
+    const drawW = previewEl.width * ratio;
+    const drawH = previewEl.height * ratio;
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.drawImage(previewEl, (160 - drawW) / 2, (160 - drawH) / 2, drawW, drawH);
+    ctx.restore();
+  }, [previewEl, src, opacity, mode]);
+
+  if (previewEl) {
+    return (
+      <canvas
+        ref={canvasRef}
+        className="h-full w-full object-contain"
+        aria-label="Prévia da marca d'água do evento"
+      />
+    );
+  }
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt="Marca d'água do evento"
+        className="max-h-full max-w-full object-contain p-1"
+        style={{ opacity }}
+      />
+    );
+  }
+  return <Stamp className="h-7 w-7 text-zinc-600" />;
+}
 
 export const EditorPanels: React.FC<EditorPanelsProps> = ({
   activeTab,
   videoMenuMode = false,
   state,
+  watermarkPreviewEl = null,
   activeLayoutPreset,
   focusedSection = null,
   onNavigateHome,
@@ -418,11 +505,18 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
   onUpdateFreeText,
   onDeleteFreeText,
   onDuplicateLayer,
+  onUploadSoundtrack,
+  onUpdateSoundtrack,
+  onRemoveSoundtrack,
+  onUploadEventWatermark,
+  onUpdateEventWatermark,
 }) => {
   const kmlInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const addClipInputRef = useRef<HTMLInputElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const soundtrackInputRef = useRef<HTMLInputElement | null>(null);
+  const watermarkInputRef = useRef<HTMLInputElement | null>(null);
 
   const [openByTab, setOpenByTab] = useState<Record<StudioTab, string | null>>({
     ...DEFAULT_OPEN_BY_TAB,
@@ -740,6 +834,119 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
               </div>
             </div>
           )}
+        </AccordionSection>
+
+        <AccordionSection
+          id="minimapa"
+          title="Minimapa (Cor, Traçado & Neon)"
+          subtitle={`${state.minimap.thickness}px · Brilho ${state.minimap.neonGlow}`}
+          icon={<MapIcon className="h-5 w-5" />}
+          isOpen={curOpen === 'minimapa'}
+          onToggle={(id) => toggleAccordion('pista', id, 'minimap')}
+          visibility={{
+            visible: state.overlays.minimap.visible,
+            onToggleVisible: () =>
+              onUpdateOverlay('minimap', { visible: !state.overlays.minimap.visible }),
+          }}
+        >
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-zinc-300">Cor do Traçado &amp; Ponto Neon</span>
+              <span className="font-mono-tabular text-zinc-400 uppercase">
+                {state.minimap.color}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {MINIMAP_COLORS.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => onUpdateMinimap({ color: hex })}
+                  aria-label={`Cor ${hex}`}
+                  className={`h-9 w-9 rounded-full border-2 transition ${
+                    state.minimap.color.toUpperCase() === hex.toUpperCase()
+                      ? 'border-white scale-110'
+                      : 'border-white/20 hover:scale-105'
+                  }`}
+                  style={{ backgroundColor: hex }}
+                />
+              ))}
+              <label className="ml-auto flex h-9 items-center gap-1.5 rounded-xl border border-white/12 bg-zinc-950 px-2.5 text-xs text-zinc-300 cursor-pointer">
+                <span>Outra</span>
+                <input
+                  type="color"
+                  value={state.minimap.color}
+                  onChange={(e) => onUpdateMinimap({ color: e.target.value })}
+                  className="h-5 w-5 cursor-pointer bg-transparent border-0 p-0"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div>
+            <div className="flex justify-between text-xs mb-1">
+              <span className="text-zinc-300 font-medium">Espessura da linha</span>
+              <span className="font-mono-tabular text-zinc-100">{state.minimap.thickness} px</span>
+            </div>
+            <input
+              type="range"
+              min={3}
+              max={18}
+              step={1}
+              value={state.minimap.thickness}
+              onChange={(e) => onUpdateMinimap({ thickness: Number.parseInt(e.target.value, 10) })}
+              className="studio-slider w-full"
+            />
+          </div>
+
+          <div>
+            <div className="flex justify-between text-xs mb-1">
+              <span className="text-zinc-300 font-medium">Brilho Neon</span>
+              <span className="font-mono-tabular text-zinc-100">{state.minimap.neonGlow}</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={36}
+              step={1}
+              value={state.minimap.neonGlow}
+              onChange={(e) => onUpdateMinimap({ neonGlow: Number.parseInt(e.target.value, 10) })}
+              className="studio-slider w-full"
+            />
+          </div>
+
+          <label className="flex min-h-[44px] items-center justify-between gap-3 rounded-xl border border-white/8 bg-zinc-950 px-3.5 py-2.5 cursor-pointer">
+            <span className="text-xs text-zinc-200">
+              Mostrar demais especiais ao fundo (20%)
+            </span>
+            <input
+              type="checkbox"
+              checked={state.minimap.showOtherStages}
+              onChange={(e) => onUpdateMinimap({ showOtherStages: e.target.checked })}
+              className="h-4 w-4 shrink-0 accent-[#DC2626] rounded"
+            />
+          </label>
+        </AccordionSection>
+
+        <AccordionSection
+          id="minimapaTiming"
+          title="Animação & Tempo do Minimapa"
+          subtitle={`${(state.overlays.minimap.startTime ?? 0).toFixed(1)}s – ${(
+            state.overlays.minimap.endTime ?? totalDuration
+          ).toFixed(1)}s`}
+          icon={<Clock className="h-5 w-5" />}
+          isOpen={curOpen === 'minimapaTiming'}
+          onToggle={(id) => toggleAccordion('pista', id, 'minimap')}
+        >
+          <AnimationAndTimingControls
+            enterAnimation={state.overlays.minimap.enterAnimation}
+            loopAnimation={state.overlays.minimap.loopAnimation}
+            exitAnimation={state.overlays.minimap.exitAnimation}
+            startTime={state.overlays.minimap.startTime}
+            endTime={state.overlays.minimap.endTime}
+            totalDuration={totalDuration}
+            onChange={(patch) => onUpdateOverlay('minimap', patch)}
+          />
         </AccordionSection>
       </div>
     );
@@ -1068,6 +1275,135 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
               className="studio-slider w-full"
             />
           </div>
+        </AccordionSection>
+
+        <AccordionSection
+          id="trilha"
+          title="Trilha Sonora (MP3 / Áudio)"
+          subtitle={
+            state.soundtrack?.src
+              ? `${state.soundtrack.fileName || 'Áudio anexado'} · ${
+                  state.soundtrack.enabled ? `${Math.round(state.soundtrack.volume * 100)}%` : 'Mudo'
+                }`
+              : 'Opcional · misturada com áudio do vídeo'
+          }
+          icon={<Music className="h-5 w-5" />}
+          isOpen={curOpen === 'trilha'}
+          onToggle={(id) => toggleAccordion('midia', id)}
+        >
+          <input
+            ref={soundtrackInputRef}
+            type="file"
+            accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f && onUploadSoundtrack) onUploadSoundtrack(f);
+              e.target.value = '';
+            }}
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => soundtrackInputRef.current?.click()}
+              className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-700 bg-zinc-950 px-3 text-xs font-semibold text-zinc-100 hover:border-[#DC2626] transition whitespace-nowrap"
+            >
+              <Upload className="h-4 w-4 shrink-0 text-[#DC2626]" />
+              <span>{state.soundtrack?.src ? 'Trocar Música' : 'Enviar Música (MP3 / WAV / M4A)'}</span>
+            </button>
+
+            {state.soundtrack?.src && onRemoveSoundtrack && (
+              <button
+                type="button"
+                onClick={onRemoveSoundtrack}
+                title="Remover trilha sonora"
+                aria-label="Remover trilha sonora"
+                className="flex h-[44px] w-[44px] items-center justify-center rounded-xl border border-white/12 bg-zinc-950 text-zinc-300 hover:border-[#DC2626] hover:text-[#DC2626] transition"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+
+          {state.soundtrack?.src ? (
+            <div className="space-y-3 rounded-xl border border-white/10 bg-zinc-950/80 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-xs font-bold text-white">
+                  {state.soundtrack.fileName || 'Trilha Sonora'}
+                </span>
+                {onUpdateSoundtrack && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSoundtrack({ enabled: !state.soundtrack?.enabled })
+                    }
+                    className={`min-h-[36px] rounded-lg px-2.5 text-xs font-bold transition whitespace-nowrap ${
+                      state.soundtrack.enabled
+                        ? 'bg-[#DC2626] text-white'
+                        : 'border border-white/12 bg-zinc-900 text-zinc-400'
+                    }`}
+                  >
+                    {state.soundtrack.enabled ? 'Ativa' : 'Mutada'}
+                  </button>
+                )}
+              </div>
+
+              {onUpdateSoundtrack && (
+                <>
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span className="text-zinc-300 font-medium">Volume da Trilha</span>
+                      <span className="font-mono-tabular text-zinc-200">
+                        {Math.round(state.soundtrack.volume * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={state.soundtrack.volume}
+                      onChange={(e) =>
+                        onUpdateSoundtrack(
+                          { volume: Number.parseFloat(e.target.value) },
+                          'soundtrack-vol'
+                        )
+                      }
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span className="text-zinc-300 font-medium">Início da Música (Corte)</span>
+                      <span className="font-mono-tabular text-zinc-200">
+                        {state.soundtrack.offsetSec.toFixed(1)}s
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={60}
+                      step={0.5}
+                      value={state.soundtrack.offsetSec}
+                      onChange={(e) =>
+                        onUpdateSoundtrack(
+                          { offsetSec: Number.parseFloat(e.target.value) },
+                          'soundtrack-offset'
+                        )
+                      }
+                      className="studio-slider w-full"
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              Envie um arquivo de áudio do seu celular ou computador para tocar em sincronia no preview e entrar na exportação MP4.
+            </p>
+          )}
         </AccordionSection>
       </div>
     );
@@ -1808,121 +2144,179 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
     );
   }
 
-  // === TAB 4: MINIMAPA (SINGLE-OPEN ACCORDIONS; NO DUPLICATE SCALE OR BG STYLE) ===
-  if (activeTab === 'minimapa') {
-    const curOpen = openByTab.minimapa;
+  // === TAB 4: MARCA D'ÁGUA DO EVENTO (SYNCED WITH HOME SCREEN + TIMING CONTROLS) ===
+  if (activeTab === 'marca') {
+    const curOpen = openByTab.marca;
+    const wm = state.eventWatermark;
     return (
       <div className="space-y-4">
+        <input
+          ref={watermarkInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/svg+xml"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f && onUploadEventWatermark) {
+              onUploadEventWatermark(f);
+            }
+            e.target.value = '';
+          }}
+        />
+
         <AccordionSection
-          id="visual"
-          title="Cor, Traçado & Brilho Neon"
-          subtitle={`${state.minimap.thickness}px · Brilho ${state.minimap.neonGlow}`}
-          icon={<MapIcon className="h-5 w-5" />}
-          isOpen={curOpen === 'visual'}
-          onToggle={(id) => toggleAccordion('minimapa', id, 'minimap')}
+          id="watermark"
+          title="Logotipo & Marca d'Água do Evento"
+          subtitle={wm.enabled ? `Ativa · ${Math.round((wm.opacity ?? 0.45) * 100)}%` : 'Desativada'}
+          icon={<Stamp className="h-5 w-5" />}
+          isOpen={curOpen === 'watermark'}
+          onToggle={(id) => toggleAccordion('marca', id, 'eventWatermark')}
           visibility={{
-            visible: state.overlays.minimap.visible,
-            onToggleVisible: () =>
-              onUpdateOverlay('minimap', { visible: !state.overlays.minimap.visible }),
+            visible: wm.enabled && state.overlays.eventWatermark.visible,
+            onToggleVisible: () => {
+              const nextEnabled = !(wm.enabled && state.overlays.eventWatermark.visible);
+              onUpdateEventWatermark?.({ enabled: nextEnabled });
+              onUpdateOverlay('eventWatermark', { visible: nextEnabled });
+            },
           }}
         >
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-zinc-300">Cor do Traçado &amp; Ponto Neon</span>
-              <span className="font-mono-tabular text-zinc-400 uppercase">
-                {state.minimap.color}
+          <div className="flex items-center gap-3.5">
+            <div className="studio-checkerboard flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-white/15">
+              <WatermarkThumbnail
+                previewEl={watermarkPreviewEl}
+                src={wm.src}
+                opacity={wm.opacity ?? 0.45}
+                mode={wm.mode}
+              />
+            </div>
+
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => watermarkInputRef.current?.click()}
+                  className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-700 bg-zinc-950 px-3 text-xs font-semibold text-zinc-100 hover:border-[#DC2626] transition whitespace-nowrap"
+                >
+                  <ImagePlus className="h-4 w-4 shrink-0 text-[#DC2626]" />
+                  <span>{wm.src ? 'Trocar Logo' : 'Subir Logo'}</span>
+                </button>
+                {wm.src && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateEventWatermark?.({ src: null, enabled: false })}
+                    aria-label="Remover marca d'água"
+                    className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl border border-white/12 bg-zinc-950 text-zinc-400 hover:text-[#DC2626] transition"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+              <p className="text-xs text-zinc-400 leading-snug">
+                Visualize posição, recorte e opacidade em tempo real no Preview 9:16.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex min-h-[48px] items-center justify-between gap-3 rounded-xl border border-white/8 bg-zinc-950 px-3.5 py-2">
+            <div className="min-w-0">
+              <span className="block text-xs font-semibold text-zinc-100">
+                Ativar Marca d&apos;Água
+              </span>
+              <span className="block text-[11px] text-zinc-400">
+                {wm.enabled ? 'Visível no vídeo, foto e overlay' : 'Desativada na exportação'}
               </span>
             </div>
-            <div className="flex items-center gap-2">
-              {MINIMAP_COLORS.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  onClick={() => onUpdateMinimap({ color: hex })}
-                  aria-label={`Cor ${hex}`}
-                  className={`h-9 w-9 rounded-full border-2 transition ${
-                    state.minimap.color.toUpperCase() === hex.toUpperCase()
-                      ? 'border-white scale-110'
-                      : 'border-white/20 hover:scale-105'
-                  }`}
-                  style={{ backgroundColor: hex }}
-                />
-              ))}
-              <label className="ml-auto flex h-9 items-center gap-1.5 rounded-xl border border-white/12 bg-zinc-950 px-2.5 text-xs text-zinc-300 cursor-pointer">
-                <span>Outra</span>
-                <input
-                  type="color"
-                  value={state.minimap.color}
-                  onChange={(e) => onUpdateMinimap({ color: e.target.value })}
-                  className="h-5 w-5 cursor-pointer bg-transparent border-0 p-0"
-                />
-              </label>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={wm.enabled}
+              aria-label="Ativar Marca d'Água"
+              onClick={() => {
+                const nextEnabled = !wm.enabled;
+                onUpdateEventWatermark?.({ enabled: nextEnabled });
+                if (nextEnabled && !state.overlays.eventWatermark.visible) {
+                  onUpdateOverlay('eventWatermark', { visible: true });
+                }
+              }}
+              className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#ef4444]/70 ${
+                wm.enabled
+                  ? 'border-[#ef4444] bg-[#ef4444]'
+                  : 'border-white/15 bg-zinc-800'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                  wm.enabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-zinc-300">Tratamento do Fundo</span>
+            <div className="grid grid-cols-3 gap-2">
+              {WATERMARK_MODE_OPTIONS.map((m) => {
+                const active = wm.mode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => onUpdateEventWatermark?.({ mode: m.id })}
+                    className={`min-h-[42px] rounded-xl border px-2 text-xs font-semibold transition whitespace-nowrap ${
+                      active
+                        ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                        : 'border-white/10 bg-zinc-950 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           <div>
-            <div className="flex justify-between text-xs mb-1">
-              <span className="text-zinc-300 font-medium">Espessura da linha</span>
-              <span className="font-mono-tabular text-zinc-100">{state.minimap.thickness} px</span>
+            <div className="flex items-center justify-between text-xs mb-1">
+              <span className="text-zinc-300 font-medium">Opacidade</span>
+              <span className="font-mono-tabular font-semibold text-zinc-100">
+                {Math.round((wm.opacity ?? 0.45) * 100)}%
+              </span>
             </div>
             <input
               type="range"
-              min={3}
-              max={18}
-              step={1}
-              value={state.minimap.thickness}
-              onChange={(e) => onUpdateMinimap({ thickness: Number.parseInt(e.target.value, 10) })}
+              min={0.15}
+              max={1}
+              step={0.05}
+              value={wm.opacity ?? 0.45}
+              onChange={(e) =>
+                onUpdateEventWatermark?.(
+                  { opacity: Number.parseFloat(e.target.value) },
+                  'wm-opacity'
+                )
+              }
               className="studio-slider w-full"
             />
           </div>
-
-          <div>
-            <div className="flex justify-between text-xs mb-1">
-              <span className="text-zinc-300 font-medium">Brilho Neon</span>
-              <span className="font-mono-tabular text-zinc-100">{state.minimap.neonGlow}</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={36}
-              step={1}
-              value={state.minimap.neonGlow}
-              onChange={(e) => onUpdateMinimap({ neonGlow: Number.parseInt(e.target.value, 10) })}
-              className="studio-slider w-full"
-            />
-          </div>
-
-          <label className="flex min-h-[44px] items-center justify-between gap-3 rounded-xl border border-white/8 bg-zinc-950 px-3.5 py-2.5 cursor-pointer">
-            <span className="text-xs text-zinc-200">
-              Mostrar demais especiais ao fundo (20%)
-            </span>
-            <input
-              type="checkbox"
-              checked={state.minimap.showOtherStages}
-              onChange={(e) => onUpdateMinimap({ showOtherStages: e.target.checked })}
-              className="h-4 w-4 shrink-0 accent-[#DC2626] rounded"
-            />
-          </label>
         </AccordionSection>
 
         <AccordionSection
-          id="timing"
-          title="Animação & Tempo do Minimapa"
-          subtitle={`${(state.overlays.minimap.startTime ?? 0).toFixed(1)}s – ${(
-            state.overlays.minimap.endTime ?? totalDuration
+          id="watermarkTiming"
+          title="Animação & Tempo da Marca d'Água"
+          subtitle={`${(state.overlays.eventWatermark.startTime ?? 0).toFixed(1)}s – ${(
+            state.overlays.eventWatermark.endTime ?? totalDuration
           ).toFixed(1)}s`}
           icon={<Clock className="h-5 w-5" />}
-          isOpen={curOpen === 'timing'}
-          onToggle={(id) => toggleAccordion('minimapa', id, 'minimap')}
+          isOpen={curOpen === 'watermarkTiming'}
+          onToggle={(id) => toggleAccordion('marca', id, 'eventWatermark')}
         >
           <AnimationAndTimingControls
-            enterAnimation={state.overlays.minimap.enterAnimation}
-            loopAnimation={state.overlays.minimap.loopAnimation}
-            exitAnimation={state.overlays.minimap.exitAnimation}
-            startTime={state.overlays.minimap.startTime}
-            endTime={state.overlays.minimap.endTime}
+            enterAnimation={state.overlays.eventWatermark.enterAnimation}
+            loopAnimation={state.overlays.eventWatermark.loopAnimation}
+            exitAnimation={state.overlays.eventWatermark.exitAnimation}
+            startTime={state.overlays.eventWatermark.startTime}
+            endTime={state.overlays.eventWatermark.endTime}
             totalDuration={totalDuration}
-            onChange={(patch) => onUpdateOverlay('minimap', patch)}
+            onChange={(patch) => onUpdateOverlay('eventWatermark', patch)}
           />
         </AccordionSection>
       </div>
@@ -2018,42 +2412,220 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                   </div>
                 </div>
 
-                <input
-                  type="text"
-                  value={txt.text}
-                  onChange={(e) =>
-                    onUpdateFreeText(txt.id, { text: e.target.value }, `txt-val-${txt.id}`)
-                  }
-                  placeholder="Digite o texto animado..."
-                  className={INPUT_CLS}
-                />
-
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-medium text-zinc-400 shrink-0">Cor:</span>
-                  <div className="flex items-center gap-1.5 flex-1">
-                    {TEXT_COLORS.map((hex) => (
+                <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/10 bg-zinc-900/70 p-1">
+                  {(
+                    [
+                      { id: 'single', label: '1 Linha' },
+                      { id: 'two-line', label: '2 Linhas (Título + Subtítulo)' },
+                    ] as Array<{ id: FreeTextLayoutMode; label: string }>
+                  ).map((mode) => {
+                    const isMode = (txt.layoutMode || 'single') === mode.id;
+                    return (
                       <button
-                        key={hex}
+                        key={mode.id}
                         type="button"
-                        onClick={() => onUpdateFreeText(txt.id, { color: hex })}
-                        aria-label={`Cor ${hex}`}
-                        className={`h-8 w-8 rounded-full border-2 transition ${
-                          txt.color.toUpperCase() === hex
-                            ? 'border-white scale-110'
-                            : 'border-white/25'
+                        onClick={() => {
+                          if (mode.id === 'two-line') {
+                            onUpdateFreeText(txt.id, {
+                              layoutMode: 'two-line',
+                              align: txt.align || 'center',
+                              line1Scale: txt.line1Scale ?? 1.2,
+                              subtitleText: txt.subtitleText ?? 'SS2 • CURVA DE ALTA',
+                              subtitleColor: txt.subtitleColor || '#FACC15',
+                              line2Scale: txt.line2Scale ?? 0.65,
+                            });
+                          } else {
+                            onUpdateFreeText(txt.id, { layoutMode: 'single' });
+                          }
+                        }}
+                        className={`min-h-[40px] rounded-lg px-2 text-xs font-bold transition whitespace-nowrap truncate ${
+                          isMode
+                            ? 'bg-[#DC2626] text-white shadow-sm'
+                            : 'text-zinc-400 hover:text-zinc-100'
                         }`}
-                        style={{ backgroundColor: hex }}
-                      />
-                    ))}
-                    <input
-                      type="color"
-                      aria-label="Cor personalizada do texto"
-                      value={txt.color}
-                      onChange={(e) => onUpdateFreeText(txt.id, { color: e.target.value })}
-                      className="ml-auto h-8 w-8 cursor-pointer rounded border-0 bg-transparent p-0"
-                    />
+                      >
+                        {mode.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Alinhamento */}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-zinc-400 shrink-0">Alinhamento:</span>
+                  <div className="grid grid-cols-3 gap-1.5 flex-1">
+                    {(
+                      [
+                        { id: 'left', label: 'Esquerda', icon: <AlignLeft className="h-3.5 w-3.5" /> },
+                        { id: 'center', label: 'Centro', icon: <AlignCenter className="h-3.5 w-3.5" /> },
+                        { id: 'right', label: 'Direita', icon: <AlignRight className="h-3.5 w-3.5" /> },
+                      ] as Array<{ id: FreeTextAlign; label: string; icon: React.ReactNode }>
+                    ).map((al) => {
+                      const isAl = (txt.align || 'center') === al.id;
+                      return (
+                        <button
+                          key={al.id}
+                          type="button"
+                          onClick={() => onUpdateFreeText(txt.id, { align: al.id })}
+                          className={`flex min-h-[38px] items-center justify-center gap-1 rounded-lg px-2 text-xs font-semibold transition whitespace-nowrap ${
+                            isAl
+                              ? 'bg-zinc-800 text-white border border-white/25'
+                              : 'border border-white/10 bg-zinc-900/50 text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {al.icon}
+                          <span className="hidden sm:inline">{al.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
+
+                {/* Linha 1 (Principal) */}
+                <div className="space-y-2 rounded-xl border border-white/8 bg-zinc-900/40 p-2.5">
+                  <span className="block text-[11px] font-bold uppercase tracking-wider text-zinc-300">
+                    {(txt.layoutMode || 'single') === 'two-line'
+                      ? 'Linha 1 (Título Principal)'
+                      : 'Texto Principal'}
+                  </span>
+                  <input
+                    type="text"
+                    value={txt.text}
+                    onChange={(e) =>
+                      onUpdateFreeText(txt.id, { text: e.target.value }, `txt-val-${txt.id}`)
+                    }
+                    placeholder="Ex: PÉ EMBAIXO"
+                    className={INPUT_CLS}
+                  />
+
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium text-zinc-400 shrink-0">Cor L1:</span>
+                    <div className="flex items-center gap-1.5 flex-1">
+                      {TEXT_COLORS.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => onUpdateFreeText(txt.id, { color: hex })}
+                          aria-label={`Cor Linha 1 ${hex}`}
+                          className={`h-8 w-8 rounded-full border-2 transition ${
+                            txt.color.toUpperCase() === hex
+                              ? 'border-white scale-110'
+                              : 'border-white/25'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        aria-label="Cor personalizada Linha 1"
+                        value={txt.color}
+                        onChange={(e) => onUpdateFreeText(txt.id, { color: e.target.value })}
+                        className="ml-auto h-8 w-8 cursor-pointer rounded border-0 bg-transparent p-0"
+                      />
+                    </div>
+                  </div>
+
+                  {(txt.layoutMode || 'single') === 'two-line' && (
+                    <div>
+                      <div className="flex justify-between text-xs mb-1">
+                        <span className="text-zinc-300 font-medium">Tamanho Linha 1 (Maior)</span>
+                        <span className="font-mono-tabular text-zinc-200">
+                          {Math.round((txt.line1Scale ?? 1.2) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1.0}
+                        max={1.5}
+                        step={0.05}
+                        value={txt.line1Scale ?? 1.2}
+                        onChange={(e) =>
+                          onUpdateFreeText(
+                            txt.id,
+                            { line1Scale: Number.parseFloat(e.target.value) },
+                            `txt-l1s-${txt.id}`
+                          )
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Linha 2 (Secundária - Apenas no modo 2 Linhas) */}
+                {(txt.layoutMode || 'single') === 'two-line' && (
+                  <div className="space-y-2 rounded-xl border border-amber-400/20 bg-zinc-900/40 p-2.5">
+                    <span className="block text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                      Linha 2 (Subtítulo Menor)
+                    </span>
+                    <input
+                      type="text"
+                      value={txt.subtitleText ?? ''}
+                      onChange={(e) =>
+                        onUpdateFreeText(
+                          txt.id,
+                          { subtitleText: e.target.value },
+                          `txt-sub-${txt.id}`
+                        )
+                      }
+                      placeholder="Ex: SS2 • CURVA DE ALTA"
+                      className={INPUT_CLS}
+                    />
+
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-medium text-zinc-400 shrink-0">Cor L2:</span>
+                      <div className="flex items-center gap-1.5 flex-1">
+                        {TEXT_COLORS.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => onUpdateFreeText(txt.id, { subtitleColor: hex })}
+                            aria-label={`Cor Linha 2 ${hex}`}
+                            className={`h-8 w-8 rounded-full border-2 transition ${
+                              (txt.subtitleColor || '#FACC15').toUpperCase() === hex
+                                ? 'border-white scale-110'
+                                : 'border-white/25'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                        <input
+                          type="color"
+                          aria-label="Cor personalizada Linha 2"
+                          value={txt.subtitleColor || '#FACC15'}
+                          onChange={(e) =>
+                            onUpdateFreeText(txt.id, { subtitleColor: e.target.value })
+                          }
+                          className="ml-auto h-8 w-8 cursor-pointer rounded border-0 bg-transparent p-0"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between text-xs mb-1">
+                        <span className="text-zinc-300 font-medium">Tamanho Linha 2 (Menor)</span>
+                        <span className="font-mono-tabular text-zinc-200">
+                          {Math.round((txt.line2Scale ?? 0.65) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={0.85}
+                        step={0.05}
+                        value={txt.line2Scale ?? 0.65}
+                        onChange={(e) =>
+                          onUpdateFreeText(
+                            txt.id,
+                            { line2Scale: Number.parseFloat(e.target.value) },
+                            `txt-l2s-${txt.id}`
+                          )
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-2">
                   <div className="relative">

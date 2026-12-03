@@ -13,7 +13,7 @@ jobs:
       - name: Checkout do código
         uses: actions/checkout@v4
 
-      - name: Configurar Node.js
+      - name: Configurar Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -32,31 +32,40 @@ jobs:
       - name: Gerar Build Web (Vite)
         run: npm run build
 
-      - name: Configurar Android e Gerar Ícones
+      - name: Configurar Capacitor e Gerar Ícones Nativos
         run: |
           rm -f capacitor.config.ts
           cat << 'EOF' > capacitor.config.json
           {
             "appId": "com.pitstop.reels",
             "appName": "PitStop Reels Studio",
-            "webDir": "dist"
+            "webDir": "dist",
+            "android": {
+              "allowMixedContent": true
+            }
           }
           EOF
           rm -rf android
           npx cap add android
           npx cap sync android
           if [ -f "public/app-icon.png" ]; then
-            npx --yes @capacitor/assets generate --android || true
+            mkdir -p assets
+            cp public/app-icon.png assets/icon-only.png
+            cp public/app-icon.png assets/icon.png
+            cp public/app-icon.png assets/splash.png
+            npx --yes @capacitor/assets generate --android --assetPath assets --iconBackgroundColor '#09090B' --iconBackgroundColorDark '#09090B' --splashBackgroundColor '#09090B' --splashBackgroundColorDark '#09090B'
+            rm -rf assets
           fi
 
-      - name: Compilar APK Android
+      - name: Compilar APK Android (Debug)
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
 
       - name: Disponibilizar APK para Download
         uses: actions/upload-artifact@v4
         with:
           name: PitStop-Reels-Studio-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

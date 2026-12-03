@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Camera,
   CheckCircle2,
+  Download,
   Eye,
   Film,
   Grid,
@@ -15,7 +16,9 @@ import {
   RotateCcw,
   Route,
   Scissors,
+  Share2,
   SlidersHorizontal,
+  Stamp,
   Type,
   Undo2,
   Volume2,
@@ -49,6 +52,7 @@ import type {
   RallyStage,
   SavedCrewProfile,
   SelectedElement,
+  SoundtrackConfig,
   StageIntroConfig,
   StageScheduleConfig,
   StageStatsConfig,
@@ -66,7 +70,13 @@ import {
   type OfflineDraftItem,
 } from './utils/draftsStorage';
 import { enrichStageElevation } from './utils/elevation';
-import { exportPng1080x1920, exportVerticalVideo } from './utils/exporter';
+import {
+  exportPng1080x1920,
+  exportVerticalVideo,
+  saveExportedMediaToDevice,
+  shareExportedMedia,
+  type ExportedMediaAsset,
+} from './utils/exporter';
 import { parseKmlDocument, SAMPLE_RALLY_KML } from './utils/kmlParser';
 import { applyLayoutPreset } from './utils/layoutPresets';
 import {
@@ -137,6 +147,12 @@ function createDefaultFreeText(index: number): FreeTextItem {
     color: '#FFFFFF',
     style: 'red-banner',
     font: 'condensed',
+    layoutMode: 'single',
+    align: 'center',
+    line1Scale: 1.2,
+    subtitleText: 'SS2 • CURVA DE ALTA',
+    subtitleColor: '#FACC15',
+    line2Scale: 0.65,
     startTime: 0,
     endTime: null,
     enterAnimation: 'slide',
@@ -269,6 +285,13 @@ function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
       headline: 'PILOTO ANDERSON GRAEFF PROJETA PRÓXIMA ESPECIAL',
     },
     freeTexts: [],
+    soundtrack: {
+      enabled: false,
+      src: null,
+      fileName: '',
+      volume: 0.65,
+      offsetSec: 0,
+    },
   };
 }
 
@@ -392,6 +415,9 @@ function buildInitialState(): StudioState {
         ...(cachedSession.interviewHeadline || {}),
       },
       freeTexts: mergedTexts,
+      soundtrack: cachedSession.soundtrack
+        ? { ...baseState.soundtrack!, ...cachedSession.soundtrack }
+        : baseState.soundtrack,
     };
   }
 
@@ -519,6 +545,7 @@ export default function App() {
   const [logoEl, setLogoEl] = useState<HTMLImageElement | null>(null);
   const [watermarkEl, setWatermarkEl] = useState<HTMLCanvasElement | null>(null);
   const objectUrlsRef = useRef<string[]>([]);
+  const soundtrackAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // Export & notifications
   const [exportProgress, setExportProgress] = useState<{
@@ -527,6 +554,9 @@ export default function App() {
     label: string;
   }>({ active: false, percent: 0, label: '' });
   const exportAbortRef = useRef<AbortController | null>(null);
+  const [readyMediaAsset, setReadyMediaAsset] = useState<ExportedMediaAsset | null>(null);
+  const readyMediaUrlRef = useRef<string | null>(null);
+  const [isSharingMedia, setIsSharingMedia] = useState(false);
   const [toast, setToast] = useState<{ type: 'info' | 'error'; message: string } | null>(null);
 
   const showToast = useCallback((message: string, type: 'info' | 'error' = 'info') => {
@@ -555,15 +585,47 @@ export default function App() {
         }
       });
       mediaMapRef.current.clear();
+      if (soundtrackAudioRef.current) {
+        soundtrackAudioRef.current.pause();
+        soundtrackAudioRef.current.removeAttribute('src');
+        soundtrackAudioRef.current.load();
+        soundtrackAudioRef.current = null;
+      }
+      if (readyMediaUrlRef.current) {
+        URL.revokeObjectURL(readyMediaUrlRef.current);
+        readyMediaUrlRef.current = null;
+      }
     };
   }, []);
 
-  // Keyboard shortcuts: Escape exits fullscreen, Ctrl+Z / Ctrl+Y for Undo/Redo
+  const openReadyMediaModal = useCallback((asset: ExportedMediaAsset) => {
+    if (readyMediaUrlRef.current) {
+      URL.revokeObjectURL(readyMediaUrlRef.current);
+    }
+    readyMediaUrlRef.current = asset.previewUrl;
+    setReadyMediaAsset(asset);
+  }, []);
+
+  const closeReadyMediaModal = useCallback(() => {
+    if (readyMediaUrlRef.current) {
+      URL.revokeObjectURL(readyMediaUrlRef.current);
+      readyMediaUrlRef.current = null;
+    }
+    setReadyMediaAsset(null);
+  }, []);
+
+  // Keyboard shortcuts: Escape exits fullscreen / modals, Ctrl+Z / Ctrl+Y for Undo/Redo
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isFullscreenPreview) {
-        setIsFullscreenPreview(false);
-        return;
+      if (e.key === 'Escape') {
+        if (readyMediaAsset) {
+          closeReadyMediaModal();
+          return;
+        }
+        if (isFullscreenPreview) {
+          setIsFullscreenPreview(false);
+          return;
+        }
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -579,7 +641,7 @@ export default function App() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isFullscreenPreview, handleUndo, handleRedo]);
+  }, [isFullscreenPreview, readyMediaAsset, closeReadyMediaModal, handleUndo, handleRedo]);
 
   // Load offline drafts from IndexedDB on mount
   useEffect(() => {
@@ -809,7 +871,8 @@ export default function App() {
           }
         }
         if (
-          resolved.transitionType === 'fade' &&
+          resolved.transitionType !== 'cut' &&
+          resolved.transitionType !== 'flash' &&
           resolved.prevSegment &&
           resolved.prevSourceTime !== null
         ) {
@@ -880,6 +943,80 @@ export default function App() {
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, totalDuration]);
+
+  // Sync optional external soundtrack audio with playback & playhead
+  useEffect(() => {
+    const src = state.soundtrack?.src;
+    if (!src) {
+      if (soundtrackAudioRef.current) {
+        soundtrackAudioRef.current.pause();
+        soundtrackAudioRef.current.removeAttribute('src');
+        soundtrackAudioRef.current.load();
+        soundtrackAudioRef.current = null;
+      }
+      return;
+    }
+
+    const audio = new Audio(src);
+    audio.preload = 'auto';
+    audio.loop = true;
+    soundtrackAudioRef.current = audio;
+
+    return () => {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      if (soundtrackAudioRef.current === audio) {
+        soundtrackAudioRef.current = null;
+      }
+    };
+  }, [state.soundtrack?.src]);
+
+  useEffect(() => {
+    const audio = soundtrackAudioRef.current;
+    const cfg = state.soundtrack;
+    if (!audio || !cfg?.src || !cfg.enabled) {
+      if (audio && !audio.paused) audio.pause();
+      return;
+    }
+
+    audio.volume = Math.max(0, Math.min(1, cfg.volume));
+    audio.muted = isMuted || cfg.volume <= 0.005;
+
+    const audioDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null;
+    const rawTarget = (cfg.offsetSec || 0) + currentTime;
+    const targetTime = audioDuration ? rawTarget % audioDuration : rawTarget;
+
+    if (isPlaying) {
+      if (Math.abs(audio.currentTime - targetTime) > 0.35) {
+        try {
+          audio.currentTime = targetTime;
+        } catch {
+          // wait for metadata
+        }
+      }
+      if (audio.paused) {
+        audio.play().catch(() => undefined);
+      }
+    } else {
+      if (!audio.paused) audio.pause();
+      if (audio.readyState >= 1 && Math.abs(audio.currentTime - targetTime) > 0.15) {
+        try {
+          audio.currentTime = targetTime;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [
+    isPlaying,
+    currentTime,
+    isMuted,
+    state.soundtrack?.src,
+    state.soundtrack?.enabled,
+    state.soundtrack?.volume,
+    state.soundtrack?.offsetSec,
+  ]);
 
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((p) => {
@@ -1148,10 +1285,75 @@ export default function App() {
         arr.splice(idx + 1, 0, clone);
         return { ...prev, clips: arr, activeClipId: clone.id };
       });
-      showToast('Clipe duplicado na timeline.');
+      showToast('Clipe duplicado (Replay pronto na timeline)!');
     },
     [commitState, showToast]
   );
+
+  const handleSplitClipAtPlayhead = useCallback(() => {
+    setIsPlaying(false);
+    const resolved = resolveClipAtTime(state.clips, currentTime);
+    if (!resolved) return;
+
+    const seg = resolved.segment;
+    const clip = seg.clip;
+    const localTime = resolved.localTime;
+    const minSlice = 0.35;
+
+    if (localTime < minSlice || seg.durationSec - localTime < minSlice) {
+      showToast('Posicione a agulha mais ao centro do clipe para dividir.', 'error');
+      return;
+    }
+
+    const newId = `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    commitState((prev) => {
+      const idx = prev.clips.findIndex((c) => c.id === clip.id);
+      if (idx < 0) return prev;
+      const target = prev.clips[idx];
+
+      let clipA: TimelineClip;
+      let clipB: TimelineClip;
+
+      if (target.type === 'video') {
+        const speed = target.speed || 1;
+        const splitSource = Number(
+          Math.max(
+            target.trimStart + 0.3,
+            Math.min(target.trimEnd - 0.3, target.trimStart + localTime * speed)
+          ).toFixed(2)
+        );
+        clipA = { ...target, trimEnd: splitSource };
+        clipB = {
+          ...target,
+          id: newId,
+          trimStart: splitSource,
+          transitionIn: 'cut',
+        };
+      } else {
+        const firstDur = Number(Math.max(0.3, localTime).toFixed(2));
+        const remDur = Number(Math.max(0.3, seg.durationSec - firstDur).toFixed(2));
+        clipA = { ...target, trimStart: 0, trimEnd: firstDur };
+        clipB = {
+          ...target,
+          id: newId,
+          trimStart: 0,
+          trimEnd: remDur,
+          transitionIn: 'cut',
+        };
+      }
+
+      const nextClips = [...prev.clips];
+      nextClips.splice(idx, 1, clipA, clipB);
+      return {
+        ...prev,
+        clips: nextClips,
+        activeClipId: clipB.id,
+      };
+    });
+
+    showToast('Clipe dividido exatamente na agulha!');
+  }, [state.clips, currentTime, commitState, showToast]);
 
   const handleDeleteClip = useCallback(
     (clipId: string) => {
@@ -1172,6 +1374,61 @@ export default function App() {
     },
     [handleUpdateClip]
   );
+
+  const handleUploadSoundtrack = useCallback(
+    (file: File) => {
+      const url = URL.createObjectURL(file);
+      objectUrlsRef.current.push(url);
+      commitState((prev) => ({
+        ...prev,
+        soundtrack: {
+          enabled: true,
+          src: url,
+          fileName: file.name,
+          volume: prev.soundtrack?.volume ?? 0.65,
+          offsetSec: 0,
+        },
+      }));
+      showToast(`Trilha "${file.name}" carregada e sincronizada!`);
+    },
+    [commitState, showToast]
+  );
+
+  const handleUpdateSoundtrack = useCallback(
+    (patch: Partial<SoundtrackConfig>, coalesceKey?: string) => {
+      commitState(
+        (prev) => ({
+          ...prev,
+          soundtrack: {
+            ...(prev.soundtrack || {
+              enabled: true,
+              src: null,
+              fileName: '',
+              volume: 0.65,
+              offsetSec: 0,
+            }),
+            ...patch,
+          },
+        }),
+        coalesceKey
+      );
+    },
+    [commitState]
+  );
+
+  const handleRemoveSoundtrack = useCallback(() => {
+    commitState((prev) => ({
+      ...prev,
+      soundtrack: {
+        enabled: false,
+        src: null,
+        fileName: '',
+        volume: 0.65,
+        offsetSec: 0,
+      },
+    }));
+    showToast('Trilha sonora removida.');
+  }, [commitState, showToast]);
 
   const handleUploadLogo = async (file: File) => {
     try {
@@ -1525,15 +1782,13 @@ export default function App() {
       return;
     }
     if (sel.id === 'eventWatermark') {
-      setIsPlaying(false);
-      setSelectedElement(null);
-      setMainStep('home');
-      return;
-    }
-    if (sel.id === 'minimap') {
-      setActiveTab('minimapa');
-      setMobileSubTab('minimapa');
-      setFocusedSection({ tab: 'minimapa', sectionId: 'visual', nonce: Date.now() });
+      setActiveTab('marca');
+      setMobileSubTab('marca');
+      setFocusedSection({ tab: 'marca', sectionId: 'watermark', nonce: Date.now() });
+    } else if (sel.id === 'minimap') {
+      setActiveTab('pista');
+      setMobileSubTab('pista');
+      setFocusedSection({ tab: 'pista', sectionId: 'minimapa', nonce: Date.now() });
     } else {
       setActiveTab('cards');
       setMobileSubTab('cards');
@@ -1716,12 +1971,14 @@ export default function App() {
   const handleExportPng = async () => {
     try {
       setSelectedElement(null);
-      await exportPng1080x1920(state, currentTime, mediaMapRef.current, logoEl, watermarkEl);
-      showToast(
-        state.media.backgroundMode === 'transparent'
-          ? 'Adesivo PNG Transparente 1080×1920 exportado com sucesso!'
-          : 'Foto 1080×1920 PNG exportada com sucesso!'
+      const asset = await exportPng1080x1920(
+        state,
+        currentTime,
+        mediaMapRef.current,
+        logoEl,
+        watermarkEl
       );
+      openReadyMediaModal(asset);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao exportar PNG.', 'error');
     }
@@ -1735,7 +1992,7 @@ export default function App() {
     setExportProgress({ active: true, percent: 1, label: 'Iniciando renderização...' });
 
     try {
-      const res = await exportVerticalVideo(
+      const asset = await exportVerticalVideo(
         state,
         mediaMapRef.current,
         logoEl,
@@ -1744,11 +2001,7 @@ export default function App() {
         watermarkEl
       );
       setExportProgress({ active: false, percent: 100, label: '' });
-      showToast(
-        res.format === 'mp4'
-          ? 'Vídeo MP4 (9:16 Reels) exportado e pronto para iPhone/Instagram!'
-          : 'Vídeo vertical exportado com sucesso!'
-      );
+      openReadyMediaModal(asset);
     } catch (err) {
       setExportProgress({ active: false, percent: 0, label: '' });
       if (!abort.signal.aborted) {
@@ -1760,16 +2013,17 @@ export default function App() {
   };
 
   const dadosTabs: Array<{ id: StudioTab; label: string; icon: React.ReactNode }> = [
-    { id: 'pista', label: 'Pista', icon: <Route className="h-4 w-4 shrink-0" /> },
+    { id: 'pista', label: 'Pista KML', icon: <Route className="h-3.5 w-3.5 shrink-0" /> },
     { id: 'cards', label: 'Cards', icon: <LayoutTemplateIcon /> },
-    { id: 'minimapa', label: 'Mapa', icon: <MapIcon className="h-4 w-4 shrink-0" /> },
-    { id: 'camadas', label: 'Textos', icon: <Type className="h-4 w-4 shrink-0" /> },
+    { id: 'camadas', label: 'Textos', icon: <Type className="h-3.5 w-3.5 shrink-0" /> },
+    { id: 'marca', label: "Marca d'Água", icon: <Stamp className="h-3.5 w-3.5 shrink-0" /> },
   ];
 
   const activeSegAtTime = resolveClipAtTime(state.clips, currentTime)?.segment;
   const hasVideoAudio =
-    state.media.backgroundMode !== 'transparent' &&
-    Boolean(activeSegAtTime?.clip.type === 'video' || state.clips.some((c) => c.type === 'video'));
+    (state.media.backgroundMode !== 'transparent' &&
+      Boolean(activeSegAtTime?.clip.type === 'video' || state.clips.some((c) => c.type === 'video'))) ||
+    Boolean(state.soundtrack?.enabled && state.soundtrack?.src);
 
   const renderPanels = (tab: StudioTab, videoMenuMode = false) => (
     <EditorPanels
@@ -1777,6 +2031,7 @@ export default function App() {
       videoMenuMode={videoMenuMode}
       focusedSection={focusedSection}
       state={state}
+      watermarkPreviewEl={watermarkEl}
       activeLayoutPreset={activeLayoutPreset}
       onSelectElement={handleSelectElementFromPanel}
       onNavigateHome={() => handleNavigateMenuStep('home')}
@@ -1889,6 +2144,11 @@ export default function App() {
       onUpdateFreeText={handleUpdateFreeText}
       onDeleteFreeText={handleDeleteFreeText}
       onDuplicateLayer={handleDuplicateLayer}
+      onUploadSoundtrack={handleUploadSoundtrack}
+      onUpdateSoundtrack={handleUpdateSoundtrack}
+      onRemoveSoundtrack={handleRemoveSoundtrack}
+      onUploadEventWatermark={(file) => void handleUploadEventWatermark(file)}
+      onUpdateEventWatermark={handleUpdateEventWatermark}
     />
   );
 
@@ -1909,6 +2169,7 @@ export default function App() {
       setState((prev) => ({ ...prev, activeClipId: clipId })),
     onUpdateClip: handleUpdateClip,
     onMoveClip: handleMoveClip,
+    onSplitClipAtPlayhead: handleSplitClipAtPlayhead,
     onDuplicateClip: handleDuplicateClip,
     onDeleteClip: handleDeleteClip,
     onSelectElement: setSelectedElement,
@@ -1957,55 +2218,12 @@ export default function App() {
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-[#09090B] text-zinc-100">
       {/* CLEAN FIXED TOP NAVIGATION BAR (hidden only in clean fullscreen preview) */}
-      {!isFullscreenPreview && (
-        <>
-          <header className="flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-white/10 bg-[#111114] px-3 sm:px-4">
-            {/* Zone 1: Brand + Undo / Redo */}
-            <div className="flex items-center gap-2 min-w-0">
-              <button
-                type="button"
-                onClick={() => handleNavigateMenuStep('home')}
-                className="flex h-10 items-center gap-2 text-left shrink-0 rounded-lg focus:outline-none"
-                title="Ir para Início"
-              >
-                <img
-                  src="/app-icon.png"
-                  alt="PitStop Reels Studio"
-                  className="h-8 w-8 shrink-0 rounded-lg object-cover border border-white/10"
-                />
-                <span className="hidden xl:inline font-display text-lg font-extrabold tracking-wide text-white whitespace-nowrap">
-                  PitStop Reels Studio
-                </span>
-              </button>
-
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  disabled={historyPast.length === 0}
-                  onClick={handleUndo}
-                  title="Desfazer (Ctrl+Z)"
-                  aria-label="Desfazer"
-                  className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-zinc-900 text-zinc-200 hover:border-white/25 disabled:opacity-30 transition"
-                >
-                  <Undo2 className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  disabled={historyFuture.length === 0}
-                  onClick={handleRedo}
-                  title="Refazer (Ctrl+Y)"
-                  aria-label="Refazer"
-                  className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-zinc-900 text-zinc-200 hover:border-white/25 disabled:opacity-30 transition"
-                >
-                  <Redo2 className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            {/* Zone 2: Desktop 3-Step Navigation */}
+      {!isFullscreenPreview &&
+        (mainStep === 'home' ? (
+          <header className="shrink-0 border-b border-white/10 bg-[#111114] px-3 py-2 md:flex md:h-14 md:items-center md:justify-center md:px-4 md:py-0">
             <nav
               aria-label="Navegação principal"
-              className="hidden md:flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1 shrink-0"
+              className="mx-auto grid w-full max-w-md grid-cols-3 gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1 md:flex md:w-auto md:max-w-none md:items-center"
             >
               {topMenuItems.map((item) => {
                 const active = mainStep === item.id;
@@ -2014,7 +2232,7 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => handleNavigateMenuStep(item.id)}
-                    className={`inline-flex h-10 items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition whitespace-nowrap shrink-0 ${
+                    className={`flex h-10 items-center justify-center gap-1.5 rounded-lg px-2 md:px-4 text-[11px] sm:text-xs font-bold transition whitespace-nowrap shrink-0 ${
                       active
                         ? 'bg-[#DC2626] text-white shadow-sm'
                         : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
@@ -2026,67 +2244,137 @@ export default function App() {
                 );
               })}
             </nav>
-
-            {/* Zone 3: Delivery Actions (Baixar PNG & Exportar MP4) */}
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleExportPng}
-                disabled={exportProgress.active}
-                title={
-                  state.media.backgroundMode === 'transparent'
-                    ? 'Baixar PNG Transparente 1080×1920'
-                    : 'Baixar PNG 1080×1920'
-                }
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 px-2.5 sm:px-3.5 text-xs font-bold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 disabled:opacity-50 transition whitespace-nowrap shrink-0"
-              >
-                <Camera className="h-4 w-4 text-zinc-300 shrink-0" />
-                <span className="hidden sm:inline">Baixar PNG</span>
-                <span className="sm:hidden">PNG</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleExportVideo}
-                disabled={exportProgress.active}
-                title="Exportar Vídeo Reels MP4 9:16"
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#DC2626] px-2.5 sm:px-4 text-xs font-bold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
-              >
-                <Film className="h-4 w-4 shrink-0" />
-                <span className="hidden sm:inline">Exportar MP4</span>
-                <span className="sm:hidden">MP4</span>
-              </button>
-            </div>
           </header>
+        ) : (
+          <>
+            <header className="flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-white/10 bg-[#111114] px-3 sm:px-4">
+              {/* Zone 1: Brand + Undo / Redo */}
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => handleNavigateMenuStep('home')}
+                  className="flex h-10 items-center gap-2 text-left shrink-0 rounded-lg focus:outline-none"
+                  title="Ir para Início"
+                >
+                  <img
+                    src="/app-icon.png"
+                    alt="PitStop Reels Studio"
+                    className="h-8 w-8 shrink-0 rounded-lg object-cover border border-white/10"
+                  />
+                  <span className="hidden xl:inline font-display text-lg font-extrabold tracking-wide text-white whitespace-nowrap">
+                    PitStop Reels Studio
+                  </span>
+                </button>
 
-          {/* Mobile 3-Menu Segmented Bar (< md) */}
-          <nav
-            aria-label="Navegação principal mobile"
-            className="md:hidden shrink-0 border-b border-white/10 bg-[#111114] px-3 py-2"
-          >
-            <div className="grid grid-cols-3 gap-1 rounded-xl bg-zinc-950 p-1 border border-white/10">
-              {topMenuItems.map((item) => {
-                const active = mainStep === item.id;
-                return (
+                <div className="flex items-center gap-1">
                   <button
-                    key={item.id}
                     type="button"
-                    onClick={() => handleNavigateMenuStep(item.id)}
-                    className={`flex h-10 items-center justify-center gap-1 rounded-lg px-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
-                      active
-                        ? 'bg-[#DC2626] text-white shadow-sm'
-                        : 'text-zinc-400 hover:text-zinc-100'
-                    }`}
+                    disabled={historyPast.length === 0}
+                    onClick={handleUndo}
+                    title="Desfazer (Ctrl+Z)"
+                    aria-label="Desfazer"
+                    className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-zinc-900 text-zinc-200 hover:border-white/25 disabled:opacity-30 transition"
                   >
-                    {item.icon}
-                    <span>{item.label}</span>
+                    <Undo2 className="h-4 w-4" />
                   </button>
-                );
-              })}
-            </div>
-          </nav>
-        </>
-      )}
+                  <button
+                    type="button"
+                    disabled={historyFuture.length === 0}
+                    onClick={handleRedo}
+                    title="Refazer (Ctrl+Y)"
+                    aria-label="Refazer"
+                    className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-zinc-900 text-zinc-200 hover:border-white/25 disabled:opacity-30 transition"
+                  >
+                    <Redo2 className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Zone 2: Desktop 3-Step Navigation */}
+              <nav
+                aria-label="Navegação principal"
+                className="hidden md:flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1 shrink-0"
+              >
+                {topMenuItems.map((item) => {
+                  const active = mainStep === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleNavigateMenuStep(item.id)}
+                      className={`inline-flex h-10 items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-[#DC2626] text-white shadow-sm'
+                          : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
+                      }`}
+                    >
+                      {item.icon}
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </nav>
+
+              {/* Zone 3: Delivery Actions (Baixar PNG & Exportar MP4) */}
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleExportPng}
+                  disabled={exportProgress.active}
+                  title={
+                    state.media.backgroundMode === 'transparent'
+                      ? 'Baixar PNG Transparente 1080×1920'
+                      : 'Baixar PNG 1080×1920'
+                  }
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 px-2.5 sm:px-3.5 text-xs font-bold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 disabled:opacity-50 transition whitespace-nowrap shrink-0"
+                >
+                  <Camera className="h-4 w-4 text-zinc-300 shrink-0" />
+                  <span className="hidden sm:inline">Baixar PNG</span>
+                  <span className="sm:hidden">PNG</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExportVideo}
+                  disabled={exportProgress.active}
+                  title="Exportar Vídeo Reels MP4 9:16"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#DC2626] px-2.5 sm:px-4 text-xs font-bold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
+                >
+                  <Film className="h-4 w-4 shrink-0" />
+                  <span className="hidden sm:inline">Exportar MP4</span>
+                  <span className="sm:hidden">MP4</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Mobile 3-Menu Segmented Bar (< md) */}
+            <nav
+              aria-label="Navegação principal mobile"
+              className="md:hidden shrink-0 border-b border-white/10 bg-[#111114] px-3 py-2"
+            >
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-zinc-950 p-1 border border-white/10">
+                {topMenuItems.map((item) => {
+                  const active = mainStep === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleNavigateMenuStep(item.id)}
+                      className={`flex h-10 items-center justify-center gap-1 rounded-lg px-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
+                        active
+                          ? 'bg-[#DC2626] text-white shadow-sm'
+                          : 'text-zinc-400 hover:text-zinc-100'
+                      }`}
+                    >
+                      {item.icon}
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
+          </>
+        ))}
 
       {/* === MENU 1: INÍCIO (CENTRAL DE PROJETOS E PERFIL) === */}
       {mainStep === 'home' ? (
@@ -2095,8 +2383,6 @@ export default function App() {
             crewBadge={state.crewBadge}
             crewProfiles={crewProfiles}
             activeCrewProfileId={activeCrewProfileId}
-            eventWatermark={state.eventWatermark}
-            watermarkPreviewEl={watermarkEl}
             hasSavedSession={savedSessionExists}
             activeStageName={activeStage?.customName || ''}
             drafts={drafts}
@@ -2130,8 +2416,6 @@ export default function App() {
             onSelectCrewProfile={handleSelectCrewProfile}
             onSaveCrewProfileChanges={handleSaveCrewProfileChanges}
             onDeleteCrewProfile={handleDeleteCrewProfile}
-            onUploadEventWatermark={(file) => void handleUploadEventWatermark(file)}
-            onUpdateEventWatermark={handleUpdateEventWatermark}
             onSaveCurrentDraft={() => void handleSaveCurrentDraft()}
             onOpenDraft={handleOpenDraft}
             onDownloadDraftBackup={(draft) => void handleDownloadDraftBackup(draft)}
@@ -2216,14 +2500,14 @@ export default function App() {
                               key={tab.id}
                               type="button"
                               onClick={() => setActiveTab(tab.id)}
-                              className={`flex h-10 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition whitespace-nowrap ${
+                              className={`flex min-h-[42px] items-center justify-center gap-1 rounded-lg px-1.5 text-[11px] font-bold transition whitespace-nowrap ${
                                 active
                                   ? 'bg-[#DC2626] text-white shadow-sm'
                                   : 'text-zinc-400 hover:text-zinc-100'
                               }`}
                             >
                               {tab.icon}
-                              <span>{tab.label}</span>
+                              <span className="truncate">{tab.label}</span>
                             </button>
                           );
                         })}
@@ -2246,7 +2530,7 @@ export default function App() {
               {!isFullscreenPreview && mobileStep === 'edit' && (
                 <section className="lg:hidden flex flex-1 min-h-0 flex-col bg-[#09090B]">
                   {isDadosStep && (
-                    <div className="shrink-0 border-b border-white/10 bg-[#111114]/95 px-3 py-2">
+                    <div className="shrink-0 border-b border-white/10 bg-[#111114]/95 px-2.5 py-2">
                       <div className="grid grid-cols-4 gap-1 rounded-xl bg-zinc-950 p-1 border border-white/10">
                         {dadosTabs.map((tab) => {
                           const active = mobileSubTab === tab.id;
@@ -2255,14 +2539,14 @@ export default function App() {
                               key={tab.id}
                               type="button"
                               onClick={() => setMobileSubTab(tab.id)}
-                              className={`flex h-10 items-center justify-center gap-1 rounded-lg px-1.5 text-xs font-bold transition whitespace-nowrap ${
+                              className={`flex min-h-[44px] items-center justify-center gap-1 rounded-lg px-1 text-[11px] font-bold transition whitespace-nowrap ${
                                 active
                                   ? 'bg-[#DC2626] text-white shadow-sm'
                                   : 'text-zinc-400 hover:text-zinc-100'
                               }`}
                             >
                               {tab.icon}
-                              <span>{tab.label}</span>
+                              <span className="truncate">{tab.label}</span>
                             </button>
                           );
                         })}
@@ -2495,6 +2779,111 @@ export default function App() {
             >
               Cancelar Exportação
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* MÍDIA PRONTA! MODAL (PREVIEW + SALVAR + COMPARTILHAR DIRETO NO CELULAR) */}
+      {readyMediaAsset && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-5 backdrop-blur-sm">
+          <div className="flex max-h-[94dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#111114] shadow-2xl">
+            <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3.5">
+              <div className="min-w-0">
+                <h3 className="font-display text-xl font-extrabold tracking-wide text-white leading-tight">
+                  Mídia Pronta!
+                </h3>
+                <p className="mt-0.5 font-mono-tabular text-[11px] font-semibold text-zinc-400 truncate">
+                  {readyMediaAsset.kind === 'image'
+                    ? readyMediaAsset.isTransparent
+                      ? 'PNG Transparente (Alfa) · 1080×1920'
+                      : 'PNG Alta Resolução · 1080×1920'
+                    : readyMediaAsset.format === 'mp4'
+                    ? 'Vídeo MP4 (H.264/AAC) · 1080×1920'
+                    : 'Vídeo Vertical (WebM) · 1080×1920'}{' '}
+                  ·{' '}
+                  {readyMediaAsset.sizeBytes >= 1024 * 1024
+                    ? `${(readyMediaAsset.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                    : `${Math.max(1, Math.round(readyMediaAsset.sizeBytes / 1024))} KB`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeReadyMediaModal}
+                aria-label="Fechar Mídia Pronta"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-zinc-900 text-zinc-300 hover:text-white transition"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex flex-1 min-h-0 items-center justify-center bg-[#09090B] p-4">
+              <div
+                className={`relative aspect-[9/16] h-[44dvh] max-h-[420px] w-auto overflow-hidden rounded-xl border border-white/12 shadow-xl ${
+                  readyMediaAsset.isTransparent ? 'studio-checkerboard' : 'bg-black'
+                }`}
+              >
+                {readyMediaAsset.kind === 'image' ? (
+                  <img
+                    src={readyMediaAsset.previewUrl}
+                    alt="Preview exportado 1080x1920"
+                    className="h-full w-full object-contain"
+                  />
+                ) : (
+                  <video
+                    src={readyMediaAsset.previewUrl}
+                    controls
+                    playsInline
+                    autoPlay
+                    loop
+                    muted
+                    className="h-full w-full object-contain"
+                  />
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-2.5 border-t border-white/10 p-4 bg-[#111114]">
+              <button
+                type="button"
+                disabled={isSharingMedia}
+                onClick={async () => {
+                  setIsSharingMedia(true);
+                  try {
+                    const res = await shareExportedMedia(readyMediaAsset);
+                    if (res === 'shared') {
+                      showToast('Compartilhado com sucesso!');
+                    } else if (res === 'downloaded') {
+                      showToast('Arquivo salvo no aparelho (compartilhamento nativo indisponível neste navegador).');
+                    }
+                  } catch (err) {
+                    showToast(
+                      err instanceof Error ? err.message : 'Não foi possível compartilhar.',
+                      'error'
+                    );
+                  } finally {
+                    setIsSharingMedia(false);
+                  }
+                }}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-bold text-white shadow-lg shadow-[#DC2626]/25 hover:bg-[#B91C1C] disabled:opacity-60 transition"
+              >
+                <Share2 className="h-4 w-4 shrink-0" />
+                <span>
+                  {isSharingMedia ? 'Abrindo compartilhamento...' : 'Compartilhar Direto (Instagram / WhatsApp)'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  saveExportedMediaToDevice(readyMediaAsset);
+                  showToast(`"${readyMediaAsset.filename}" salvo no aparelho!`);
+                }}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 text-sm font-bold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 transition"
+              >
+                <Download className="h-4 w-4 shrink-0 text-[#DC2626]" />
+                <span>Salvar no Aparelho</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
