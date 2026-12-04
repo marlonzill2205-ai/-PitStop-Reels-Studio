@@ -98,7 +98,7 @@ import {
 import { getTotalTimelineDuration, resolveClipAtTime } from './utils/timeline';
 import { fileToCompactDataUrl, generateProcessedWatermarkCanvas } from './utils/watermarkProcessor';
 
-const DEFAULT_RALLY_IMAGE = '/src/assets/images/rally_stage_default_1796150577751.jpg';
+const DEFAULT_RALLY_IMAGE = './src/assets/images/rally_stage_default_1796150577751.jpg';
 const DEFAULT_HEADER_TITLE = 'RALLY DA SERRA GAÚCHA';
 const DEFAULT_HEADER_SUBTITLE = 'Bento Gonçalves · RS · Etapa Oficial';
 
@@ -2257,7 +2257,7 @@ export default function App() {
                   title="Ir para Início"
                 >
                   <img
-                    src="/app-icon.png"
+                    src="./app-icon.png"
                     alt="PitStop Reels Studio"
                     className="h-8 w-8 shrink-0 rounded-lg object-cover border border-white/10"
                   />

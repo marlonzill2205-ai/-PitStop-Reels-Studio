@@ -7,7 +7,7 @@ createRoot(document.getElementById('root')!).render(<App />);
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   if (import.meta.env.PROD && (window.location.protocol === 'https:' || window.location.hostname === 'localhost')) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+      navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => undefined);
     });
   } else if (!import.meta.env.PROD) {
     // Ensure stale dev service workers from earlier previews are removed immediately

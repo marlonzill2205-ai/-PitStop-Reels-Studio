@@ -34,7 +34,7 @@ import {
 } from './RallyGraphics';
 
 const HORIZONTAL_LOGO_SRC =
-  '/assets/aistudio/seedream-5.0-flash_Using_this_exact_PITSTOP_SPORTS_logo_as_reference_para_criar_um_novo_produto_Pit-0__1__d0965a94.jpg';
+  './assets/aistudio/seedream-5.0-flash_Using_this_exact_PITSTOP_SPORTS_logo_as_reference_para_criar_um_novo_produto_Pit-0__1__d0965a94.jpg';
 
 interface HomeScreenProps {
   crewBadge: CrewBadgeConfig;
@@ -434,7 +434,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       <footer className="mx-auto mt-5 flex w-full max-w-6xl flex-col sm:flex-row items-center justify-between gap-2 sm:gap-4 border-t border-white/8 pt-3.5 text-xs text-zinc-500 text-center sm:text-left">
         <div className="flex items-center gap-2">
           <img
-            src="/app-icon.png"
+            src="./app-icon.png"
             alt="Ícone PitStop Reels"
             className="h-6 w-6 rounded-md object-cover"
           />

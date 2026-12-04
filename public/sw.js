@@ -1,10 +1,12 @@
-const CACHE_NAME = 'pitstop-reels-v2';
+const CACHE_NAME = 'pitstop-reels-v3';
 const PRECACHE_URLS = [
-  '/manifest.json',
-  '/app-icon.png',
-  '/icon-512.png',
-  '/pwa-192x192.png',
-  '/apple-touch-icon.png',
+  './',
+  './index.html',
+  './manifest.json',
+  './app-icon.png',
+  './icon-512.png',
+  './pwa-192x192.png',
+  './apple-touch-icon.png',
 ];
 
 self.addEventListener('install', (event) => {
@@ -29,18 +31,22 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never intercept Vite dev modules or source files
+  // Never intercept Vite dev modules or TypeScript source files
   if (
     url.pathname.startsWith('/@vite') ||
     url.pathname.startsWith('/@react-refresh') ||
-    url.pathname.startsWith('/src/') ||
-    url.pathname.startsWith('/node_modules/')
+    url.pathname.startsWith('/node_modules/') ||
+    /\.(ts|tsx)$/.test(url.pathname)
   ) {
     return;
   }
 
-  // Network-first for HTML/navigation so app updates arrive immediately
-  if (event.request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
+  // Network-first for HTML/navigation (works at root or GitHub Pages subpaths)
+  if (
+    event.request.mode === 'navigate' ||
+    url.pathname.endsWith('/') ||
+    url.pathname.endsWith('/index.html')
+  ) {
     event.respondWith(
       fetch(event.request)
         .then((response) => {
@@ -50,12 +56,12 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match(event.request))
+        .catch(() => caches.match(event.request).then((res) => res || caches.match('./index.html') || caches.match('./')))
     );
     return;
   }
 
-  // Cache-first only for static icons/assets/bundles
+  // Cache-first for static icons, images, and hashed production bundles
   event.respondWith(
     caches.match(event.request).then((cached) => {
       if (cached) return cached;
