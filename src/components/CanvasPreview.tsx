@@ -4,6 +4,9 @@ import type { OverlayId, OverlayRect, SelectedElement, StudioState } from '../ty
 import {
   CANVAS_H,
   CANVAS_W,
+  PREVIEW_H,
+  PREVIEW_SCALE,
+  PREVIEW_W,
   getFreeTextRect,
   getOverlayRect,
   renderStudioFrame,
@@ -14,6 +17,8 @@ interface CanvasPreviewProps {
   state: StudioState;
   currentTime: number;
   isPlaying: boolean;
+  playheadRef?: React.MutableRefObject<number>;
+  subscribePlaybackFrame?: (cb: (timeSec: number) => void) => () => void;
   selectedElement: SelectedElement;
   showInstagramGuides: boolean;
   isFullscreen?: boolean;
@@ -55,6 +60,8 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   state,
   currentTime,
   isPlaying,
+  playheadRef,
+  subscribePlaybackFrame,
   selectedElement,
   showInstagramGuides,
   isFullscreen = false,
@@ -146,41 +153,59 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       }
   >({ type: 'none' });
 
-  useEffect(() => {
+  const drawPreviewAt = (tSec: number, disableBgCache: boolean) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-
-    const rects = renderStudioFrame(ctx, state, currentTime, null, logoEl, {
-      mediaMap,
-      watermarkCanvas: watermarkEl,
-      hideOverlays,
+    const cur = latestRenderRef.current;
+    ctx.setTransform(PREVIEW_SCALE, 0, 0, PREVIEW_SCALE, 0, 0);
+    const rects = renderStudioFrame(ctx, cur.state, tSec, null, cur.logoEl, {
+      mediaMap: cur.mediaMap,
+      watermarkCanvas: cur.watermarkEl,
+      hideOverlays: cur.hideOverlays,
+      previewMode: true,
+      disableBgCache,
     });
     rectsRef.current = rects;
-  }, [state, currentTime, mediaMap, mediaVersion, logoEl, watermarkEl, isPlaying, hideOverlays]);
+  };
+
+  // Subscribe directly to 60 FPS playback frames without waiting for throttled React state
+  useEffect(() => {
+    if (!isPlaying || !subscribePlaybackFrame) return;
+    drawPreviewAt(playheadRef?.current ?? latestRenderRef.current.currentTime, true);
+    return subscribePlaybackFrame((tSec) => {
+      drawPreviewAt(tSec, true);
+    });
+  }, [isPlaying, subscribePlaybackFrame, playheadRef]);
+
+  // Redraw when scene/overlays/media props change
+  useEffect(() => {
+    const tSec = isPlaying
+      ? playheadRef?.current ?? latestRenderRef.current.currentTime
+      : latestRenderRef.current.currentTime;
+    drawPreviewAt(tSec, isPlaying);
+  }, [state, mediaMap, mediaVersion, logoEl, watermarkEl, hideOverlays, isPlaying, playheadRef]);
+
+  // Redraw on manual scrubbing / paused seeks (skipped during playback to avoid duplicate work)
+  useEffect(() => {
+    if (isPlaying) return;
+    drawPreviewAt(currentTime, false);
+  }, [currentTime, isPlaying]);
 
   useEffect(() => {
     let mounted = true;
     if (document.fonts && document.fonts.ready) {
       document.fonts.ready.then(() => {
         if (!mounted) return;
-        const canvas = canvasRef.current;
-        const ctx = canvas?.getContext('2d');
-        if (!ctx) return;
-        const cur = latestRenderRef.current;
-        const rects = renderStudioFrame(ctx, cur.state, cur.currentTime, null, cur.logoEl, {
-          mediaMap: cur.mediaMap,
-          watermarkCanvas: cur.watermarkEl,
-          hideOverlays: cur.hideOverlays,
-        });
-        rectsRef.current = rects;
+        const tSec = playheadRef?.current ?? latestRenderRef.current.currentTime;
+        drawPreviewAt(tSec, false);
       });
     }
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [playheadRef]);
 
   useEffect(() => {
     const el = stageWrapRef.current;
@@ -465,8 +490,8 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
         >
           <canvas
             ref={canvasRef}
-            width={CANVAS_W}
-            height={CANVAS_H}
+            width={PREVIEW_W}
+            height={PREVIEW_H}
             className="block h-full w-full pointer-events-none"
           />
 

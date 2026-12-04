@@ -22,6 +22,9 @@ import { getTotalTimelineDuration, resolveClipAtTime } from './timeline';
 
 export const CANVAS_W = 1080;
 export const CANVAS_H = 1920;
+export const PREVIEW_SCALE = 0.5;
+export const PREVIEW_W = CANVAS_W * PREVIEW_SCALE;
+export const PREVIEW_H = CANVAS_H * PREVIEW_SCALE;
 
 export interface RenderFrameOptions {
   backgroundOverride?: 'transparent' | '#00B140' | '#000000';
@@ -29,6 +32,7 @@ export interface RenderFrameOptions {
   watermarkCanvas?: HTMLCanvasElement | HTMLImageElement | null;
   hideOverlays?: boolean;
   disableBgCache?: boolean;
+  previewMode?: boolean;
 }
 
 let cachedMediaCanvas: HTMLCanvasElement | null = null;
@@ -50,6 +54,17 @@ function getBgCompositeCanvas(): HTMLCanvasElement {
     cachedBgCompositeCanvas.height = CANVAS_H;
   }
   return cachedBgCompositeCanvas;
+}
+
+let cachedPreviewBgCanvas: HTMLCanvasElement | null = null;
+let cachedPreviewBgKey = '';
+function getPreviewBgCompositeCanvas(): HTMLCanvasElement {
+  if (!cachedPreviewBgCanvas) {
+    cachedPreviewBgCanvas = document.createElement('canvas');
+    cachedPreviewBgCanvas.width = PREVIEW_W;
+    cachedPreviewBgCanvas.height = PREVIEW_H;
+  }
+  return cachedPreviewBgCanvas;
 }
 
 let cachedMeasureCtx: CanvasRenderingContext2D | null = null;
@@ -1758,7 +1773,8 @@ export function renderStudioFrame(
       state.media.brightness,
       state.media.contrast
     );
-    const needsIsolatedGrade = filterId !== 'original' && intensity > 0.005;
+    const isPreviewMode = Boolean(options?.previewMode);
+    const needsIsolatedGrade = !isPreviewMode && filterId !== 'original' && intensity > 0.005;
 
     const getMediaSignature = (m: HTMLImageElement | HTMLVideoElement | null | undefined) => {
       if (!m) return 'none';
@@ -1795,6 +1811,7 @@ export function renderStudioFrame(
             : 'cut';
         const kbSig = c.type === 'image' && c.kenBurns ? localProg.toFixed(4) : '0';
         bgKey = [
+          isPreviewMode ? 'p' : 'f',
           c.id,
           c.panX.toFixed(4),
           c.panY.toFixed(4),
@@ -1809,17 +1826,27 @@ export function renderStudioFrame(
           state.media.vignette.toFixed(3),
         ].join('|');
       } else {
-        bgKey = `fallback|${getMediaSignature(mediaEl)}|${cssFilter}|${filterId}|${intensity.toFixed(
-          2
-        )}|${state.media.vignette.toFixed(3)}`;
+        bgKey = `${isPreviewMode ? 'p' : 'f'}|fallback|${getMediaSignature(
+          mediaEl
+        )}|${cssFilter}|${filterId}|${intensity.toFixed(2)}|${state.media.vignette.toFixed(3)}`;
       }
     }
 
-    if (canUseBgCache && cachedBgCompositeCanvas && cachedBgCompositeKey === bgKey) {
-      ctx.drawImage(cachedBgCompositeCanvas, 0, 0);
+    const activeBgCanvas = isPreviewMode ? cachedPreviewBgCanvas : cachedBgCompositeCanvas;
+    const activeBgKey = isPreviewMode ? cachedPreviewBgKey : cachedBgCompositeKey;
+
+    if (canUseBgCache && activeBgCanvas && activeBgKey === bgKey) {
+      ctx.drawImage(activeBgCanvas, 0, 0, CANVAS_W, CANVAS_H);
     } else {
-      const bgTargetCanvas = canUseBgCache ? getBgCompositeCanvas() : null;
+      const bgTargetCanvas = canUseBgCache
+        ? isPreviewMode
+          ? getPreviewBgCompositeCanvas()
+          : getBgCompositeCanvas()
+        : null;
       const bgTargetCtx = bgTargetCanvas ? bgTargetCanvas.getContext('2d') : null;
+      if (bgTargetCtx && isPreviewMode) {
+        bgTargetCtx.setTransform(PREVIEW_SCALE, 0, 0, PREVIEW_SCALE, 0, 0);
+      }
       const targetCtx = bgTargetCtx ?? ctx;
 
       targetCtx.save();
@@ -1829,13 +1856,16 @@ export function renderStudioFrame(
       if (resolved) {
         const { segment, prevSegment, transitionType, transitionProgress, flashAlpha } = resolved;
         const curClip = segment.clip;
-        const bufCanvas = getMediaBufferCanvas();
-        const bctx = bufCanvas.getContext('2d');
+        // In preview mode or when no multi-pass color grade is needed, draw directly with GPU ctx.filter (0 offscreen blits)
+        const bufCanvas = needsIsolatedGrade ? getMediaBufferCanvas() : null;
+        const bctx = bufCanvas ? bufCanvas.getContext('2d') : targetCtx;
 
         if (bctx) {
           bctx.save();
-          bctx.fillStyle = '#09090B';
-          bctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+          if (bufCanvas) {
+            bctx.fillStyle = '#09090B';
+            bctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+          }
           if ('filter' in bctx) {
             bctx.filter = cssFilter;
           }
@@ -1941,14 +1971,17 @@ export function renderStudioFrame(
             }
           }
 
-          bctx.filter = 'none';
+          if ('filter' in bctx) {
+            bctx.filter = 'none';
+          }
           bctx.restore();
 
-          if (needsIsolatedGrade) {
-            applyCanvasColorGrade(bctx, CANVAS_W, CANVAS_H, filterId, intensity);
+          if (bufCanvas) {
+            if (needsIsolatedGrade) {
+              applyCanvasColorGrade(bctx, CANVAS_W, CANVAS_H, filterId, intensity);
+            }
+            targetCtx.drawImage(bufCanvas, 0, 0, CANVAS_W, CANVAS_H);
           }
-
-          targetCtx.drawImage(bufCanvas, 0, 0);
         }
 
         if (flashAlpha > 0.01) {
@@ -1980,7 +2013,7 @@ export function renderStudioFrame(
         targetCtx.restore();
       }
 
-      // Vignette (baked into cached background layer)
+      // Vignette (GPU radial gradient)
       if (state.media.vignette > 0.01) {
         const vigGrad = targetCtx.createRadialGradient(
           CANVAS_W / 2,
@@ -1999,8 +2032,12 @@ export function renderStudioFrame(
       targetCtx.restore();
 
       if (bgTargetCanvas && bgTargetCtx) {
-        cachedBgCompositeKey = bgKey;
-        ctx.drawImage(bgTargetCanvas, 0, 0);
+        if (isPreviewMode) {
+          cachedPreviewBgKey = bgKey;
+        } else {
+          cachedBgCompositeKey = bgKey;
+        }
+        ctx.drawImage(bgTargetCanvas, 0, 0, CANVAS_W, CANVAS_H);
       }
     }
   }

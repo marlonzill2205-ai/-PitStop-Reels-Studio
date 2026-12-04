@@ -89,23 +89,26 @@ export function buildMediaCssFilter(
   let sat = 1;
   let gray = 0;
   let sep = 0;
+  let hue = 0;
 
   if (i > 0.001) {
     switch (filterId) {
       case 'wrc-dust':
         c += 0.18 * i;
         sat += 0.28 * i;
-        sep += 0.22 * i;
+        sep += 0.24 * i;
+        hue -= 6 * i;
         break;
       case 'asfalto-noturno':
         b -= 0.08 * i;
         c += 0.22 * i;
         sat -= 0.14 * i;
+        hue += 195 * i;
         break;
       case 'grupo-b-80s':
         c -= 0.06 * i;
         b += 0.04 * i;
-        sep += 0.36 * i;
+        sep += 0.38 * i;
         sat -= 0.1 * i;
         break;
       case 'color-splash':
@@ -118,13 +121,14 @@ export function buildMediaCssFilter(
         b += 0.03 * i;
         break;
       case 'golden-hour':
-        sat += 0.22 * i;
+        sat += 0.25 * i;
         c += 0.08 * i;
-        sep += 0.20 * i;
+        sep += 0.24 * i;
+        hue -= 8 * i;
         break;
       case 'teal-orange':
-        c += 0.20 * i;
-        sat += 0.22 * i;
+        c += 0.22 * i;
+        sat += 0.25 * i;
         break;
       case 'noir':
         gray = 1 * i;
@@ -135,6 +139,7 @@ export function buildMediaCssFilter(
         sat -= 0.26 * i;
         c -= 0.10 * i;
         b += 0.06 * i;
+        hue += 12 * i;
         break;
       case 'original':
       default:
@@ -149,6 +154,7 @@ export function buildMediaCssFilter(
   if (Math.abs(sat - 1) > 0.01) parts.push(`saturate(${Math.max(0, sat).toFixed(3)})`);
   if (gray > 0.01) parts.push(`grayscale(${gray.toFixed(3)})`);
   if (sep > 0.01) parts.push(`sepia(${sep.toFixed(3)})`);
+  if (Math.abs(hue) > 0.5) parts.push(`hue-rotate(${hue.toFixed(1)}deg)`);
   return parts.join(' ');
 }
 

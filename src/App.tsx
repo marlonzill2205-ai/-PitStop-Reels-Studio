@@ -10,6 +10,7 @@ import {
   Home,
   Map as MapIcon,
   Maximize2,
+  Minimize2,
   Pause,
   Play,
   Redo2,
@@ -530,13 +531,44 @@ export default function App() {
   const [activeLayoutPreset, setActiveLayoutPreset] = useState<LayoutPresetId | null>(null);
   const [showInstagramGuides, setShowInstagramGuides] = useState(false);
 
-  // Playback
+  // Playback (imperative playheadRef drives 60 FPS canvas/needle; React state throttled to 250ms)
   const [currentTime, setCurrentTime] = useState<number>(3.5);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const playheadRef = useRef<number>(3.5);
+  const isPlayingRef = useRef<boolean>(false);
+  isPlayingRef.current = isPlaying;
+  const scrubberRef = useRef<HTMLInputElement | null>(null);
+  const frameSubscribersRef = useRef<Set<(timeSec: number) => void>>(new Set());
+
+  const subscribePlaybackFrame = useCallback((cb: (timeSec: number) => void) => {
+    frameSubscribersRef.current.add(cb);
+    return () => {
+      frameSubscribersRef.current.delete(cb);
+    };
+  }, []);
+
+  const seekPlayhead = useCallback((tSec: number) => {
+    playheadRef.current = tSec;
+    if (scrubberRef.current) {
+      scrubberRef.current.value = String(tSec);
+    }
+    setCurrentTime(tSec);
+  }, []);
 
   // Fullscreen preview ("Ver Limpo (Tela Cheia)")
   const [isFullscreenPreview, setIsFullscreenPreview] = useState(false);
+
+  useEffect(() => {
+    if (!isFullscreenPreview) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFullscreenPreview(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullscreenPreview]);
 
   // Multi-clip loaded HTML media elements pool
   const mediaMapRef = useRef<Map<string, HTMLImageElement | HTMLVideoElement>>(new Map());
@@ -570,7 +602,11 @@ export default function App() {
 
   // Clamp currentTime if clips are deleted/trimmed shorter
   useEffect(() => {
-    setCurrentTime((t) => Math.min(t, Math.max(0, totalDuration - 0.01)));
+    const maxAllowed = Math.max(0, totalDuration - 0.01);
+    if (playheadRef.current > maxAllowed) {
+      playheadRef.current = maxAllowed;
+    }
+    setCurrentTime((t) => Math.min(t, maxAllowed));
   }, [totalDuration]);
 
   // Cleanup created Object URLs and media elements on unmount
@@ -762,7 +798,7 @@ export default function App() {
         };
 
         vid.onseeked = () => {
-          if (loadedSrcRef.current.get(clip.id) === clip.src) {
+          if (loadedSrcRef.current.get(clip.id) === clip.src && !isPlayingRef.current) {
             setMediaVersion((v) => v + 1);
           }
         };
@@ -891,57 +927,111 @@ export default function App() {
     }
   }, [isPlaying, currentTime, state.clips, state.media.backgroundMode, mediaVersion]);
 
-  // Effect B: Active requestAnimationFrame playback loop (never depends on currentTime)
+  // Effect B: Active 60 FPS playback loop — native video.play() with ZERO forced seeking and 250ms React state throttling
   useEffect(() => {
     if (!isPlaying) return;
 
     let rafId = 0;
     let lastTs = performance.now();
+    let lastUiSyncTs = lastTs;
+    let activeClipId: string | null = null;
 
     const step = (now: number) => {
       const dt = Math.min(0.1, (now - lastTs) / 1000);
       lastTs = now;
 
-      setCurrentTime((prev) => {
-        const dur = Math.max(1, totalDuration);
-        const next = prev + dt >= dur ? 0 : prev + dt;
+      const dur = Math.max(0.1, totalDuration);
+      let next = playheadRef.current;
 
-        // Sync active video clip playback seamlessly
-        if (bgModeRef.current !== 'transparent') {
-          const resolved = resolveClipAtTime(clipsRef.current, next);
-          const activeId = resolved?.segment.clip.id;
+      if (bgModeRef.current !== 'transparent') {
+        const resolved = resolveClipAtTime(clipsRef.current, playheadRef.current);
+        const curClip = resolved?.segment.clip;
+        const activeId = curClip?.id ?? null;
 
-          for (const [id, el] of mediaMapRef.current.entries()) {
-            if (!(el instanceof HTMLVideoElement)) continue;
-            if (id === activeId && resolved) {
-              const clip = resolved.segment.clip;
-              el.playbackRate = clip.speed || 1;
-              el.volume = clip.volume;
-              el.muted = isMutedRef.current || clip.volume <= 0.005;
-
-              if (Math.abs(el.currentTime - resolved.sourceTime) > 0.28) {
-                el.currentTime = Math.max(
-                  0,
-                  Math.min(resolved.sourceTime, (el.duration || 999) - 0.02)
-                );
-              }
-              if (el.paused) {
-                el.play().catch(() => undefined);
-              }
-            } else if (!el.paused) {
-              el.pause();
-            }
+        for (const [id, el] of mediaMapRef.current.entries()) {
+          if (el instanceof HTMLVideoElement && id !== activeId && !el.paused) {
+            el.pause();
           }
         }
 
-        return next;
-      });
+        const curEl = activeId ? mediaMapRef.current.get(activeId) : undefined;
+        if (curClip && curClip.type === 'video' && curEl instanceof HTMLVideoElement && resolved) {
+          const targetRate = curClip.speed || 1;
+          if (Math.abs(curEl.playbackRate - targetRate) > 0.01) {
+            curEl.playbackRate = targetRate;
+          }
+          if (Math.abs(curEl.volume - curClip.volume) > 0.01) {
+            curEl.volume = curClip.volume;
+          }
+          const shouldMute = isMutedRef.current || curClip.volume <= 0.005;
+          if (curEl.muted !== shouldMute) {
+            curEl.muted = shouldMute;
+          }
+
+          // Seek ONCE only when entering a clip or starting playback from a different position
+          if (activeClipId !== curClip.id) {
+            activeClipId = curClip.id;
+            if (Math.abs(curEl.currentTime - resolved.sourceTime) > 0.14) {
+              curEl.currentTime = Math.max(
+                0,
+                Math.min(resolved.sourceTime, (curEl.duration || 999) - 0.02)
+              );
+            }
+          }
+
+          if (curEl.paused && curEl.readyState >= 2) {
+            curEl.play().catch(() => undefined);
+          }
+
+          // Read native video.currentTime to drive playhead — never overwrite video.currentTime during playback
+          if (!curEl.paused && !curEl.seeking && curEl.readyState >= 2) {
+            const rawPos = curEl.currentTime;
+            if (rawPos >= curClip.trimEnd - 0.03 || curEl.ended) {
+              const segEnd = resolved.segment.endSec;
+              next = segEnd >= dur - 0.03 ? 0 : Math.min(dur, segEnd + 0.01);
+              activeClipId = null;
+              if (!curEl.paused) {
+                curEl.pause();
+              }
+            } else {
+              const elapsed = Math.max(0, (rawPos - curClip.trimStart) / targetRate);
+              next = Math.min(dur, resolved.segment.startSec + elapsed);
+            }
+          }
+        } else {
+          activeClipId = activeId;
+          next = playheadRef.current + dt >= dur ? 0 : playheadRef.current + dt;
+        }
+      } else {
+        for (const el of mediaMapRef.current.values()) {
+          if (el instanceof HTMLVideoElement && !el.paused) {
+            el.pause();
+          }
+        }
+        activeClipId = null;
+        next = playheadRef.current + dt >= dur ? 0 : playheadRef.current + dt;
+      }
+
+      playheadRef.current = next;
+      if (scrubberRef.current) {
+        scrubberRef.current.value = String(next);
+      }
+      frameSubscribersRef.current.forEach((cb) => cb(next));
+
+      // Throttle React numeric clock updates to 4x/sec (250ms)
+      if (now - lastUiSyncTs >= 250) {
+        lastUiSyncTs = now;
+        setCurrentTime(next);
+      }
 
       rafId = requestAnimationFrame(step);
     };
 
     rafId = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      setCurrentTime(playheadRef.current);
+    };
   }, [isPlaying, totalDuration]);
 
   // Sync optional external soundtrack audio with playback & playhead
@@ -988,7 +1078,7 @@ export default function App() {
     const targetTime = audioDuration ? rawTarget % audioDuration : rawTarget;
 
     if (isPlaying) {
-      if (Math.abs(audio.currentTime - targetTime) > 0.35) {
+      if (Math.abs(audio.currentTime - targetTime) > 0.65) {
         try {
           audio.currentTime = targetTime;
         } catch {
@@ -1020,12 +1110,12 @@ export default function App() {
 
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((p) => {
-      if (!p && currentTime >= totalDuration - 0.05) {
-        setCurrentTime(0);
+      if (!p && playheadRef.current >= totalDuration - 0.05) {
+        seekPlayhead(0);
       }
       return !p;
     });
-  }, [currentTime, totalDuration]);
+  }, [totalDuration, seekPlayhead]);
 
   // === KML HANDLERS ===
   const handleUploadKml = async (file: File, enterEditor = false) => {
@@ -1240,7 +1330,7 @@ export default function App() {
       activeClipId: defaultClip.id,
       media: { ...prev.media, backgroundMode: 'media' },
     }));
-    setCurrentTime(0);
+    seekPlayhead(0);
   };
 
   const handleUpdateClip = useCallback(
@@ -1292,7 +1382,7 @@ export default function App() {
 
   const handleSplitClipAtPlayhead = useCallback(() => {
     setIsPlaying(false);
-    const resolved = resolveClipAtTime(state.clips, currentTime);
+    const resolved = resolveClipAtTime(state.clips, playheadRef.current);
     if (!resolved) return;
 
     const seg = resolved.segment;
@@ -1353,7 +1443,7 @@ export default function App() {
     });
 
     showToast('Clipe dividido exatamente na agulha!');
-  }, [state.clips, currentTime, commitState, showToast]);
+  }, [state.clips, commitState, showToast]);
 
   const handleDeleteClip = useCallback(
     (clipId: string) => {
@@ -1646,11 +1736,11 @@ export default function App() {
   const ensurePlayheadInWindow = useCallback(
     (startTime: number, endTime: number | null) => {
       const effEnd = endTime ?? totalDuration;
-      if (currentTime < startTime || currentTime > effEnd) {
-        setCurrentTime(Number(Math.min(effEnd, startTime + 0.1).toFixed(2)));
+      if (playheadRef.current < startTime || playheadRef.current > effEnd) {
+        seekPlayhead(Number(Math.min(effEnd, startTime + 0.1).toFixed(2)));
       }
     },
-    [currentTime, totalDuration]
+    [totalDuration, seekPlayhead]
   );
 
   const handleSelectElementFromPanel = useCallback(
@@ -1973,7 +2063,7 @@ export default function App() {
       setSelectedElement(null);
       const asset = await exportPng1080x1920(
         state,
-        currentTime,
+        playheadRef.current,
         mediaMapRef.current,
         logoEl,
         watermarkEl
@@ -2074,7 +2164,7 @@ export default function App() {
       }
       onUpdateDuration={(durationSec) => {
         commitState((prev) => ({ ...prev, durationSec }));
-        setCurrentTime((t) => Math.min(t, durationSec));
+        seekPlayhead(Math.min(playheadRef.current, durationSec));
       }}
       onUpdateOverlay={(id, patch, coalesceKey) =>
         commitState(
@@ -2160,9 +2250,10 @@ export default function App() {
     currentTime,
     selectedClipId: state.activeClipId,
     selectedElement,
+    subscribePlaybackFrame,
     onSeek: (t: number) => {
       setIsPlaying(false);
-      setCurrentTime(t);
+      seekPlayhead(t);
     },
     onAddClips: handleAddClips,
     onSelectClip: (clipId: string) =>
@@ -2588,19 +2679,27 @@ export default function App() {
 
               {/* 9:16 INTERACTIVE STAGE (Clean video-only in Menu 2; Full telemetry/cards/drag in Menu 3) */}
               <main
-                className={`relative flex-1 min-h-0 flex-col items-center justify-between overflow-hidden ${
+                className={`${
                   isFullscreenPreview
-                    ? 'flex bg-[#050507] p-2 sm:p-4'
+                    ? 'fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#050507] p-2 sm:p-4'
                     : mobileStep === 'preview'
-                    ? 'flex bg-[#09090B] px-3 pt-2 pb-2 lg:p-3'
-                    : 'hidden lg:flex bg-[#09090B] lg:p-3'
+                    ? 'relative flex flex-1 min-h-0 flex-col items-center justify-between overflow-hidden bg-[#09090B] px-3 pt-2 pb-2 lg:p-3'
+                    : 'relative hidden lg:flex flex-1 min-h-0 flex-col items-center justify-between overflow-hidden bg-[#09090B] lg:p-3'
                 }`}
               >
-                <div className="flex flex-1 min-h-0 w-full items-center justify-center">
+                <div
+                  className={
+                    isFullscreenPreview
+                      ? 'flex h-[90dvh] w-full max-w-[96vw] items-center justify-center'
+                      : 'flex flex-1 min-h-0 w-full items-center justify-center'
+                  }
+                >
                   <CanvasPreview
                     state={state}
                     currentTime={currentTime}
                     isPlaying={isPlaying}
+                    playheadRef={playheadRef}
+                    subscribePlaybackFrame={subscribePlaybackFrame}
                     selectedElement={isFullscreenPreview || isVideoStep ? null : selectedElement}
                     showInstagramGuides={showInstagramGuides}
                     isFullscreen={isFullscreenPreview}
@@ -2627,17 +2726,34 @@ export default function App() {
                   />
                 </div>
 
-                {/* CLEAN FULLSCREEN MODE: ONLY A DISCREET "X" BUTTON IN TOP-RIGHT */}
+                {/* CLEAN FULLSCREEN MODE: 90dvh VIDEO + DISCREET FLOATING PLAY/PAUSE & EXIT */}
                 {isFullscreenPreview ? (
-                  <button
-                    type="button"
-                    onClick={() => setIsFullscreenPreview(false)}
-                    title="Fechar Visualização Limpa"
-                    aria-label="Fechar Visualização Limpa"
-                    className="fixed top-3 right-3 z-50 flex h-11 w-11 items-center justify-center rounded-full border border-white/25 bg-zinc-950/80 text-white shadow-xl backdrop-blur-md hover:border-[#DC2626] hover:bg-zinc-900 transition"
-                  >
-                    <X className="h-5 w-5" />
-                  </button>
+                  <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-2xl border border-white/15 bg-zinc-950/75 px-2.5 py-1.5 shadow-2xl backdrop-blur-md">
+                    <button
+                      type="button"
+                      onClick={handleTogglePlay}
+                      title={isPlaying ? 'Pausar' : 'Reproduzir'}
+                      aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+                      className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                    >
+                      {isPlaying ? (
+                        <Pause className="h-4 w-4" />
+                      ) : (
+                        <Play className="h-4 w-4 ml-0.5" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsFullscreenPreview(false)}
+                      title="Sair da Tela Cheia"
+                      aria-label="Sair da Tela Cheia"
+                      className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/15 bg-zinc-900/90 px-3 text-xs font-semibold text-zinc-100 hover:border-[#DC2626] hover:text-white transition whitespace-nowrap"
+                    >
+                      <Minimize2 className="h-4 w-4 text-zinc-300" />
+                      <span>Sair</span>
+                    </button>
+                  </div>
                 ) : (
                   <div className="w-full max-w-[540px] shrink-0 pt-2">
                     {/* PLAYBACK, GUIDES & VER LIMPO BAR */}
@@ -2656,6 +2772,7 @@ export default function App() {
                       </button>
 
                       <input
+                        ref={scrubberRef}
                         type="range"
                         min={0}
                         max={totalDuration}
@@ -2663,7 +2780,7 @@ export default function App() {
                         value={currentTime}
                         onChange={(e) => {
                           setIsPlaying(false);
-                          setCurrentTime(Number.parseFloat(e.target.value));
+                          seekPlayhead(Number.parseFloat(e.target.value));
                         }}
                         aria-label="Linha do tempo"
                         className="studio-slider flex-1 min-w-[48px]"
