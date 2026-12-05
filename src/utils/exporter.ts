@@ -35,8 +35,14 @@ export async function shareExportedMedia(
 ): Promise<'shared' | 'downloaded' | 'cancelled'> {
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File !== 'undefined') {
+      const cleanMimeType =
+        asset.kind === 'video'
+          ? asset.format === 'mp4'
+            ? 'video/mp4'
+            : asset.mimeType.split(';')[0] || 'video/mp4'
+          : 'image/png';
       const file = new File([asset.blob], asset.filename, {
-        type: asset.mimeType,
+        type: cleanMimeType,
         lastModified: Date.now(),
       });
       const canShareFiles =
@@ -46,11 +52,7 @@ export async function shareExportedMedia(
         try {
           await navigator.share({
             files: [file],
-            title: 'PitStop Reels Studio',
-            text:
-              asset.kind === 'video'
-                ? 'Vídeo vertical 9:16 gerado no PitStop Reels Studio'
-                : 'Arte 1080x1920 gerada no PitStop Reels Studio',
+            title: asset.filename,
           });
           return 'shared';
         } catch (err) {
@@ -143,7 +145,13 @@ function seekVideoElement(video: HTMLVideoElement, targetSec: number): Promise<v
 
 async function pickSupportedAvcCodec(): Promise<string | null> {
   if (typeof VideoEncoder === 'undefined') return null;
-  const candidates = ['avc1.42E01E', 'avc1.42002a', 'avc1.4d002a', 'avc1.64002a'];
+  const candidates = [
+    'avc1.42E028',
+    'avc1.4d002a',
+    'avc1.64002a',
+    'avc1.42002a',
+    'avc1.42E01E',
+  ];
   for (const hw of ['prefer-hardware', 'no-preference'] as const) {
     for (const codec of candidates) {
       try {
@@ -426,6 +434,7 @@ export async function exportVerticalVideo(
 
     // === PATH A: WebCodecs MP4 (H.264 + Multi-Clip Original Audio) ===
     if (avcCodec && typeof VideoFrame !== 'undefined') {
+      try {
       let multiAudioBuffer: AudioBuffer | null = null;
       let aacSupported = false;
 
@@ -589,10 +598,16 @@ export async function exportVerticalVideo(
         previewUrl: URL.createObjectURL(mp4Blob),
         sizeBytes: mp4Blob.size,
       };
+      } catch (webCodecsErr) {
+        if (abortSignal?.aborted) {
+          throw webCodecsErr;
+        }
+        // Fallback smoothly to MediaRecorder (MP4 prioritized for iOS/Android)
+      }
     }
 
-    // === PATH B: MediaRecorder Fallback (Prioritizing MP4 H.264/AAC) ===
-    onProgress(5, 'Iniciando gravação em tempo real...');
+    // === PATH B: MediaRecorder Fallback (Prioritizing MP4 H.264/AAC for iOS & Android) ===
+    onProgress(5, 'Iniciando gravação em MP4...');
     const offscreen = document.createElement('canvas');
     offscreen.width = CANVAS_W;
     offscreen.height = CANVAS_H;
@@ -602,13 +617,18 @@ export async function exportVerticalVideo(
     const mimeCandidates = [
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
       'video/mp4;codecs=h264,aac',
+      'video/mp4;codecs=avc1.42E01E',
+      'video/mp4;codecs=h264',
       'video/mp4',
       'video/webm;codecs=vp9,opus',
       'video/webm;codecs=vp8',
       'video/webm',
     ];
-    const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
-    const isMp4 = chosenMime.includes('mp4');
+    const chosenMime =
+      typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function'
+        ? mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || ''
+        : '';
+    const isMp4 = chosenMime.includes('mp4') || chosenMime === '';
 
     const stream = offscreen.captureStream(fps);
     const chunks: BlobPart[] = [];
@@ -674,7 +694,7 @@ export async function exportVerticalVideo(
     await stopped;
 
     const ext: 'mp4' | 'webm' = isMp4 ? 'mp4' : 'webm';
-    const mimeType = chosenMime || (isMp4 ? 'video/mp4' : 'video/webm');
+    const mimeType = isMp4 ? 'video/mp4' : chosenMime.split(';')[0] || 'video/webm';
     const blob = new Blob(chunks, { type: mimeType });
     const filename = `pitstop-${slug || 'reels'}-1080x1920.${ext}`;
     onProgress(100, 'Concluído!');

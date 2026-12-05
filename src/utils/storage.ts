@@ -208,6 +208,7 @@ export function saveStudioSessionCache(state: StudioState): void {
       stageIntro: state.stageIntro,
       broadcastBar: state.broadcastBar,
       interviewHeadline: state.interviewHeadline,
+      eventSummary: state.eventSummary,
       freeTexts: state.freeTexts,
       soundtrack:
         state.soundtrack && !state.soundtrack.src?.startsWith('blob:')

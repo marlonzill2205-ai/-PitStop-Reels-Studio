@@ -431,14 +431,15 @@ function computeTimedElementAnimation(
 interface StageStatsLayout {
   baseW: number;
   baseH: number;
-  lengthLines: string[];
-  lengthY: number;
-  scheduleLines: string[];
-  scheduleY: number;
+  stageCode: string;
+  showTag: boolean;
+  tagW: number;
+  titleLines: string[];
+  firstLineWidth: number;
   barHeight: number;
-  statsY: number;
   dividerY: number;
-  bottomY: number;
+  colsY: number;
+  altY: number;
 }
 
 function computeStageStatsLayout(
@@ -446,57 +447,81 @@ function computeStageStatsLayout(
   state: StudioState,
   activeStage: RallyStage | undefined
 ): StageStatsLayout {
-  const baseW = 580;
-  const textMaxW = baseW - 72;
-  const lengthText = (activeStage?.officialLengthLine || '').trim();
-  const scheduleText = (activeStage?.scheduleLine || '').trim();
+  const nonTransit = state.stages.filter((s) => !s.isIgnoredByDefault);
+  const nonTransitIdx = activeStage
+    ? nonTransit.findIndex((s) => s.id === activeStage.id)
+    : -1;
+  const fallbackIdx =
+    nonTransitIdx >= 0
+      ? nonTransitIdx
+      : Math.max(
+          0,
+          activeStage ? state.stages.findIndex((s) => s.id === activeStage.id) : 0
+        );
+  const rawName = activeStage?.customName || `Especial ${fallbackIdx + 1}`;
+  const { code: extractedCode, label: extractedLabel } = extractStageCodeAndName(
+    rawName,
+    fallbackIdx
+  );
+  const stageCode = extractedCode || `SS${fallbackIdx + 1}`;
+  const stageTitle = (extractedLabel || rawName).trim();
+  const showTag = stageTitle.toUpperCase() !== stageCode.toUpperCase();
 
-  let lengthLines: string[] = lengthText ? [lengthText] : [];
-  let scheduleLines: string[] = scheduleText ? [scheduleText] : [];
+  const showTime = Boolean(state.stageStats.showTime);
+  const showAvg = Boolean(state.stageStats.showAvgSpeed);
+  const colCount = 1 + (showTime ? 1 : 0) + (showAvg ? 1 : 0);
+  const minColsW = colCount === 3 ? 660 : colCount === 2 ? 480 : 340;
+
+  let tagW = 58;
+  let baseW = minColsW;
+  let titleLines: string[] = [stageTitle];
+  let firstLineWidth = Math.min(400, stageTitle.length * 16);
 
   if (ctx) {
     ctx.save();
-    if (lengthText) {
-      ctx.font = `800 22px ${FONT_MONO}`;
-      lengthLines = wrapTextLines(ctx, lengthText, textMaxW);
-    }
-    if (scheduleText) {
-      ctx.font = `800 23px ${FONT_SANS}`;
-      scheduleLines = wrapTextLines(ctx, scheduleText, textMaxW);
+    ctx.font = `900 19px ${FONT_DISPLAY}`;
+    tagW = Math.max(52, Math.ceil(ctx.measureText(stageCode).width + 20));
+
+    ctx.font = `900 32px ${FONT_DISPLAY}`;
+    const fullTitleW = ctx.measureText(stageTitle).width;
+    const tagSpace = showTag ? tagW + 14 : 0;
+    const headerPad = 40 + 22;
+    const neededW = Math.ceil(headerPad + fullTitleW + tagSpace);
+
+    baseW = Math.min(860, Math.max(minColsW, neededW));
+    const maxTitleW = baseW - headerPad - tagSpace;
+
+    if (fullTitleW <= maxTitleW + 1) {
+      titleLines = [stageTitle];
+      firstLineWidth = fullTitleW;
+    } else {
+      titleLines = wrapTextLines(ctx, stageTitle, maxTitleW);
+      firstLineWidth = ctx.measureText(titleLines[0] || '').width;
     }
     ctx.restore();
   }
 
-  let curY = 66;
-  const lengthY = curY;
-  if (lengthLines.length > 0) {
-    curY += lengthLines.length * 26 + 5;
-  }
-
-  const scheduleY = curY;
-  if (scheduleLines.length > 0) {
-    curY += scheduleLines.length * 28 + 4;
-  }
-
-  const hasDetails = lengthLines.length > 0 || scheduleLines.length > 0;
-  const barHeight = hasDetails ? Math.max(46, curY - 24) : 40;
-  const statsY = hasDetails ? curY + 14 : 78;
-  const dividerY = statsY + 68;
-  const bottomY = dividerY + 18;
-  const showBottomRow = state.stageStats.showTime || state.stageStats.showAvgSpeed;
-  const baseH = showBottomRow ? dividerY + 104 : statsY + 84;
+  const lineHeight = 35;
+  const headerH = Math.max(34, titleLines.length * lineHeight);
+  const barHeight = headerH;
+  const dividerY = 18 + headerH + 11;
+  const colsY = dividerY + 13;
+  const altY = colsY + 64;
+  const showAltitude = Boolean(state.stageStats.showAltitude);
+  const baseH = showAltitude ? altY + 34 : colsY + 68;
 
   return {
     baseW,
     baseH,
-    lengthLines,
-    lengthY,
-    scheduleLines,
-    scheduleY,
+    stageCode,
+    showTag,
+    tagW,
+    titleLines,
+    firstLineWidth,
     barHeight,
-    statsY,
     dividerY,
-    bottomY,
+    colsY,
+    altY,
   };
 }
 
@@ -506,6 +531,93 @@ function computeStageScheduleHeight(state: StudioState): number {
     : state.stages;
   const count = Math.max(1, Math.min(state.stageSchedule.maxItems || 6, list.length));
   return 58 + count * 48 + 16;
+}
+
+function computeEventSummaryLayout(state: StudioState): { baseW: number; baseH: number } {
+  const stages = state.eventSummary?.stages || [];
+  const rowCount = Math.max(1, Math.min(8, stages.length));
+  const headerH = 58;
+  const topPad = 14;
+  const rowH = 74;
+  const rowGap = 10;
+  const bottomPad = 12;
+  const footerH = 48;
+  return {
+    baseW: 760,
+    baseH: headerH + topPad + rowCount * rowH + (rowCount - 1) * rowGap + bottomPad + footerH,
+  };
+}
+
+function drawMiniVectorTrackThumbnail(
+  ctx: CanvasRenderingContext2D,
+  stage: RallyStage,
+  x: number,
+  y: number,
+  size: number,
+  style: OverlayStyle
+) {
+  if (stage.points.length < 2) return;
+  ctx.save();
+  resetShadow(ctx);
+
+  if (style === 'card') {
+    roundRectPath(ctx, x, y, size, size, 10);
+    ctx.fillStyle = 'rgba(9, 9, 11, 0.58)';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+    ctx.stroke();
+  }
+
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  for (const pt of stage.points) {
+    if (pt.lat < minLat) minLat = pt.lat;
+    if (pt.lat > maxLat) maxLat = pt.lat;
+    if (pt.lon < minLon) minLon = pt.lon;
+    if (pt.lon > maxLon) maxLon = pt.lon;
+  }
+
+  const avgLatRad = (((minLat + maxLat) / 2) * Math.PI) / 180;
+  const cosLat = Math.max(0.25, Math.cos(avgLatRad));
+  const spanX = Math.max(1e-6, (maxLon - minLon) * cosLat);
+  const spanY = Math.max(1e-6, maxLat - minLat);
+
+  const innerPad = 8;
+  const drawW = size - innerPad * 2;
+  const drawH = size - innerPad * 2;
+  const scale = Math.min(drawW / spanX, drawH / spanY);
+  const offsetX = x + innerPad + (drawW - spanX * scale) / 2;
+  const offsetY = y + innerPad + (drawH - spanY * scale) / 2;
+
+  const toX = (lon: number) => offsetX + (lon - minLon) * cosLat * scale;
+  const toY = (lat: number) => offsetY + (maxLat - lat) * scale;
+
+  ctx.beginPath();
+  stage.points.forEach((pt, idx) => {
+    const px = toX(pt.lon);
+    const py = toY(pt.lat);
+    if (idx === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.strokeStyle = '#ef4444';
+  ctx.lineWidth = 2.6;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.shadowColor = 'rgba(239, 68, 68, 0.55)';
+  ctx.shadowBlur = 6;
+  ctx.stroke();
+
+  resetShadow(ctx);
+  const startPt = stage.points[0];
+  ctx.beginPath();
+  ctx.arc(toX(startPt.lon), toY(startPt.lat), 3, 0, Math.PI * 2);
+  ctx.fillStyle = '#FACC15';
+  ctx.fill();
+
+  ctx.restore();
 }
 
 function applyCleanTextShadow(ctx: CanvasRenderingContext2D, style: OverlayStyle) {
@@ -2210,95 +2322,157 @@ export function renderStudioFrame(
     });
   }
 
-  // === OVERLAY 3: STAGE STATS ===
+  // === OVERLAY 3: STAGE STATS (CLEAN WRC 3-COL BROADCAST LAYOUT) ===
   if (activeStage) {
     const sc = state.stageStats;
-    const showBottomRow = sc.showTime || sc.showAvgSpeed;
     const layout = computeStageStatsLayout(ctx, state, activeStage);
 
     placeOverlay('stageStats', layout.baseW, layout.baseH, (w) => {
       const style = state.overlays.stageStats.bgStyle;
-      drawOverlaySurface(ctx, 0, 0, w, layout.baseH, style, 22);
+      drawOverlaySurface(ctx, 0, 0, w, layout.baseH, style, 20);
 
       ctx.save();
       applyCleanTextShadow(ctx, style);
 
+      // Left red accent bar + clean stage name (no truncation)
       ctx.fillStyle = '#DC2626';
-      ctx.fillRect(26, 24, 7, layout.barHeight);
+      ctx.fillRect(22, 18, 6, layout.barHeight);
 
-      ctx.font = `900 38px ${FONT_DISPLAY}`;
+      ctx.font = `900 32px ${FONT_DISPLAY}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.textBaseline = 'top';
-      drawCrispText(ctx, truncateText(ctx, activeStage.customName, w - 70), 46, 20, style, 4);
+      layout.titleLines.forEach((line, idx) => {
+        drawCrispText(ctx, line, 40, 18 + idx * 35, style, 4);
+      });
 
-      if (layout.lengthLines.length > 0) {
-        ctx.font = `800 22px ${FONT_MONO}`;
-        ctx.fillStyle = '#FACC15';
-        layout.lengthLines.forEach((line, idx) => {
-          drawCrispText(ctx, line, 46, layout.lengthY + idx * 26, style, 3.5);
-        });
-      }
-
-      if (layout.scheduleLines.length > 0) {
-        ctx.font = `800 23px ${FONT_SANS}`;
+      // Short stage code tag (e.g. SS1) right next to the stage name
+      if (layout.showTag) {
+        const tagX =
+          layout.titleLines.length === 1
+            ? 40 + layout.firstLineWidth + 12
+            : w - 22 - layout.tagW;
+        const tagY = 19;
+        const tagH = 29;
+        ctx.save();
+        resetShadow(ctx);
+        roundRectPath(ctx, tagX, tagY, layout.tagW, tagH, 7);
+        ctx.fillStyle = '#DC2626';
+        ctx.fill();
+        ctx.font = `900 19px ${FONT_DISPLAY}`;
         ctx.fillStyle = '#FFFFFF';
-        layout.scheduleLines.forEach((line, idx) => {
-          drawCrispText(ctx, line, 46, layout.scheduleY + idx * 28, style, 3.5);
-        });
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(layout.stageCode, tagX + layout.tagW / 2, tagY + tagH / 2 + 1);
+        ctx.restore();
       }
 
-      const animatedKm = activeStage.distanceKm * progress;
-      ctx.font = `900 50px ${FONT_MONO}`;
-      ctx.fillStyle = '#FFFFFF';
-      const kmText = `${animatedKm.toFixed(1)}`;
-      drawCrispText(ctx, kmText, 26, layout.statsY, style, 4);
-      const kmWidth = ctx.measureText(kmText).width;
+      // Thin horizontal divider
+      ctx.fillStyle =
+        style === 'card' ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.40)';
+      ctx.fillRect(22, layout.dividerY, w - 44, 1.5);
 
-      ctx.font = `800 27px ${FONT_MONO}`;
-      ctx.fillStyle = '#E4E4E7';
-      drawCrispText(ctx, ` / ${activeStage.distanceKm.toFixed(1)} km`, 26 + kmWidth + 2, layout.statsY + 18, style, 3.5);
+      // Horizontal 3-column metrics row: DISTÂNCIA | TEMPO | MÉDIA
+      const innerW = w - 44;
+      const showTime = Boolean(sc.showTime);
+      const showAvg = Boolean(sc.showAvgSpeed);
+      const cols: Array<'dist' | 'time' | 'avg'> = ['dist'];
+      if (showTime) cols.push('time');
+      if (showAvg) cols.push('avg');
 
-      const eleMax = activeStage.maxElevation ?? 0;
-      const eleGain = activeStage.elevationGain ?? 0;
-      ctx.font = `800 24px ${FONT_MONO}`;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.textAlign = 'right';
-      drawCrispText(ctx, `ALT ${eleMax}m · +${eleGain}m`, w - 26, layout.statsY + 18, style, 3.5);
-      ctx.textAlign = 'left';
+      const ratios: Record<string, number> =
+        cols.length === 3
+          ? { dist: 0.4, time: 0.29, avg: 0.31 }
+          : cols.length === 2
+          ? { dist: 0.54, time: 0.46, avg: 0.46 }
+          : { dist: 1.0 };
 
-      if (showBottomRow) {
-        ctx.fillStyle = style === 'card' ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.45)';
-        ctx.fillRect(26, layout.dividerY, w - 52, 2);
+      const labelColor = style === 'card' ? '#A1A1AA' : '#E4E4E7';
+      const sepColor =
+        style === 'card' ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.32)';
+      const valueBaselineY = layout.colsY + 50;
 
-        let colX = 26;
-        if (sc.showTime) {
-          ctx.font = `800 20px ${FONT_SANS}`;
-          ctx.fillStyle = '#E4E4E7';
-          drawCrispText(ctx, 'TEMPO OFICIAL', colX, layout.bottomY, style, 3.5);
+      let cursorX = 22;
+      cols.forEach((colKey, idx) => {
+        const colW = Math.round(innerW * (ratios[colKey] ?? 0.33));
+        const contentX = idx === 0 ? cursorX : cursorX + 18;
 
-          ctx.font = `900 38px ${FONT_MONO}`;
-          ctx.fillStyle = '#FFFFFF';
-          drawCrispText(ctx, sc.officialTime.trim() || '--:--', colX, layout.bottomY + 26, style, 4);
-          colX += 270;
+        if (idx > 0) {
+          ctx.fillStyle = sepColor;
+          ctx.fillRect(cursorX, layout.colsY + 2, 1.5, 48);
         }
 
-        if (sc.showAvgSpeed) {
-          const avgSpeed = calculateAvgSpeedKmh(activeStage.distanceKm, sc.officialTime);
-          ctx.font = `800 20px ${FONT_SANS}`;
-          ctx.fillStyle = '#E4E4E7';
-          drawCrispText(ctx, 'VELOCIDADE MÉDIA', colX, layout.bottomY, style, 3.5);
+        if (colKey === 'dist') {
+          ctx.font = `800 14px ${FONT_SANS}`;
+          ctx.fillStyle = labelColor;
+          ctx.textBaseline = 'top';
+          drawCrispText(ctx, 'DISTÂNCIA', contentX, layout.colsY, style, 3);
 
-          ctx.font = `900 38px ${FONT_MONO}`;
-          ctx.fillStyle = '#FACC15';
+          const animatedKm = activeStage.distanceKm * progress;
+          const kmMain = animatedKm.toFixed(1);
+          const kmTotal = ` / ${activeStage.distanceKm.toFixed(1)} km`;
+
+          ctx.textBaseline = 'alphabetic';
+          ctx.font = `900 32px ${FONT_MONO}`;
+          ctx.fillStyle = '#FFFFFF';
+          drawCrispText(ctx, kmMain, contentX, valueBaselineY, style, 4);
+          const kmMainW = ctx.measureText(kmMain).width;
+
+          ctx.font = `700 20px ${FONT_MONO}`;
+          ctx.fillStyle = '#D4D4D8';
+          drawCrispText(ctx, kmTotal, contentX + kmMainW, valueBaselineY, style, 3.2);
+        } else if (colKey === 'time') {
+          ctx.font = `800 14px ${FONT_SANS}`;
+          ctx.fillStyle = labelColor;
+          ctx.textBaseline = 'top';
+          drawCrispText(ctx, 'TEMPO', contentX, layout.colsY, style, 3);
+
+          ctx.textBaseline = 'alphabetic';
+          ctx.font = `900 32px ${FONT_MONO}`;
+          ctx.fillStyle = '#FFFFFF';
           drawCrispText(
             ctx,
-            avgSpeed ? `${avgSpeed.toFixed(1)} km/h` : '-- km/h',
-            colX,
-            layout.bottomY + 26,
+            sc.officialTime.trim() || '--:--',
+            contentX,
+            valueBaselineY,
             style,
             4
           );
+        } else if (colKey === 'avg') {
+          ctx.font = `800 14px ${FONT_SANS}`;
+          ctx.fillStyle = labelColor;
+          ctx.textBaseline = 'top';
+          drawCrispText(ctx, 'MÉDIA', contentX, layout.colsY, style, 3);
+
+          const avgSpeed = calculateAvgSpeedKmh(activeStage.distanceKm, sc.officialTime);
+          ctx.textBaseline = 'alphabetic';
+          if (avgSpeed) {
+            const avgNum = avgSpeed.toFixed(1);
+            ctx.font = `900 32px ${FONT_MONO}`;
+            ctx.fillStyle = '#FACC15';
+            drawCrispText(ctx, avgNum, contentX, valueBaselineY, style, 4);
+            const avgNumW = ctx.measureText(avgNum).width;
+
+            ctx.font = `800 20px ${FONT_MONO}`;
+            ctx.fillStyle = '#FACC15';
+            drawCrispText(ctx, ' km/h', contentX + avgNumW, valueBaselineY, style, 3.5);
+          } else {
+            ctx.font = `900 28px ${FONT_MONO}`;
+            ctx.fillStyle = '#FACC15';
+            drawCrispText(ctx, '-- km/h', contentX, valueBaselineY, style, 3.5);
+          }
         }
+
+        cursorX += colW;
+      });
+
+      // Optional altitude line (disabled by default)
+      if (sc.showAltitude) {
+        const eleMax = activeStage.maxElevation ?? 0;
+        const eleGain = activeStage.elevationGain ?? 0;
+        ctx.font = `800 18px ${FONT_MONO}`;
+        ctx.fillStyle = style === 'card' ? '#CBD5E1' : '#FFFFFF';
+        ctx.textBaseline = 'top';
+        drawCrispText(ctx, `ALT ${eleMax}m • +${eleGain}m`, 22, layout.altY, style, 3.2);
       }
 
       ctx.restore();
@@ -3183,6 +3357,246 @@ export function renderStudioFrame(
     ctx.restore();
   });
 
+  // === OVERLAY 7B: RESUMO DA PROVA (ETAPA) — METADADOS AUTOMÁTICOS DO KML ===
+  {
+    const summarySize = computeEventSummaryLayout(state);
+    placeOverlay('eventSummary', summarySize.baseW, summarySize.baseH, (w, h) => {
+      const cfg = state.eventSummary;
+      const style = state.overlays.eventSummary.bgStyle;
+      drawOverlaySurface(ctx, 0, 0, w, h, style, 20);
+
+      ctx.save();
+      if (style === 'card') {
+        roundRectPath(ctx, 0, 0, w, h, 20);
+        ctx.clip();
+      }
+
+      // 1. Top Red Header Band (#ef4444)
+      const headerH = 58;
+      ctx.save();
+      const hdrGrad = ctx.createLinearGradient(0, 0, w, 0);
+      hdrGrad.addColorStop(0, '#ef4444');
+      hdrGrad.addColorStop(1, '#DC2626');
+      ctx.fillStyle = hdrGrad;
+      if (style === 'clean') {
+        roundRectPath(ctx, 0, 0, w, headerH, 14);
+        ctx.fill();
+      } else {
+        ctx.fillRect(0, 0, w, headerH);
+      }
+      ctx.restore();
+
+      // Right badge: CRONOGRAMA & ESPECIAIS
+      const badgeText = (cfg.badgeLabel || 'CRONOGRAMA & ESPECIAIS').toUpperCase();
+      ctx.font = `800 13px ${FONT_SANS}`;
+      const badgeTextW = ctx.measureText(badgeText).width;
+      const badgeW = Math.min(240, Math.ceil(badgeTextW + 22));
+      const badgeX = w - 18 - badgeW;
+      const badgeY = 15;
+      const badgeH = 28;
+      ctx.save();
+      roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 7);
+      ctx.fillStyle = 'rgba(9, 9, 11, 0.34)';
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+      ctx.stroke();
+      ctx.fillStyle = '#FEF2F2';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(truncateText(ctx, badgeText, badgeW - 12), badgeX + badgeW / 2, badgeY + badgeH / 2 + 0.5);
+      ctx.restore();
+
+      // Left Event Name
+      ctx.font = `900 30px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textBaseline = 'middle';
+      const titleAvailW = badgeX - 34;
+      ctx.fillText(
+        truncateText(ctx, (cfg.eventName || 'EVENTO DE RALLY').toUpperCase(), titleAvailW),
+        20,
+        headerH / 2 + 1
+      );
+
+      applyCleanTextShadow(ctx, style);
+
+      // 2. Stages List
+      const list = (cfg.stages || []).slice(0, 8);
+      const nonTransitStages = state.stages.filter((s) => !s.isIgnoredByDefault);
+      const rowX = 16;
+      const rowW = w - 32;
+      const rowH = 74;
+      const rowGap = 10;
+      let curY = headerH + 14;
+
+      if (list.length === 0) {
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.fillStyle = '#CBD5E1';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        drawCrispText(ctx, 'Importe um arquivo KML para listar as especiais', w / 2, curY + rowH / 2, style, 3.5);
+        ctx.textAlign = 'left';
+      } else {
+        list.forEach((item, idx) => {
+          if (style === 'card') {
+            ctx.save();
+            resetShadow(ctx);
+            roundRectPath(ctx, rowX, curY, rowW, rowH, 12);
+            ctx.fillStyle = idx % 2 === 0 ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.032)';
+            ctx.fill();
+            ctx.lineWidth = 1;
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          const matchedStage =
+            (item.stageId ? state.stages.find((s) => s.id === item.stageId) : undefined) ||
+            nonTransitStages[idx];
+          const showThumb =
+            cfg.showMiniTracks !== false && matchedStage && matchedStage.points.length >= 2;
+
+          let textX = rowX + 16;
+          if (showThumb && matchedStage) {
+            drawMiniVectorTrackThumbnail(ctx, matchedStage, rowX + 10, curY + 10, 54, style);
+            textX = rowX + 76;
+          }
+
+          // Right side: Distance (e.g. 9,6 km) + passes hint
+          const kmNum = (Number(item.distanceKm) || 0).toFixed(1).replace('.', ',');
+          ctx.font = `900 28px ${FONT_MONO}`;
+          const kmNumW = ctx.measureText(kmNum).width;
+          ctx.font = `700 18px ${FONT_MONO}`;
+          const kmUnitW = ctx.measureText(' km').width;
+          const distTotalW = kmNumW + kmUnitW;
+          const distRightX = rowX + rowW - 16;
+          const distStartX = distRightX - distTotalW;
+
+          ctx.textBaseline = 'alphabetic';
+          ctx.font = `900 28px ${FONT_MONO}`;
+          ctx.fillStyle = '#FFFFFF';
+          drawCrispText(ctx, kmNum, distStartX, curY + 38, style, 3.8);
+
+          ctx.font = `700 18px ${FONT_MONO}`;
+          ctx.fillStyle = '#CBD5E1';
+          drawCrispText(ctx, ' km', distStartX + kmNumW, curY + 38, style, 3.2);
+
+          if ((item.passCount || 1) > 1) {
+            ctx.font = `700 13px ${FONT_SANS}`;
+            ctx.fillStyle = '#A1A1AA';
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'top';
+            drawCrispText(ctx, `${item.passCount} passagens`, distRightX, curY + 46, style, 2.8);
+            ctx.textAlign = 'left';
+          }
+
+          // Left side Line 1: SS1/3/5 • Nome da Especial
+          const maxTextW = Math.max(120, distStartX - textX - 14);
+          const codeStr = (item.codeLabel || '').trim();
+          let titleCursorX = textX;
+          ctx.textBaseline = 'top';
+
+          if (codeStr) {
+            ctx.font = `900 24px ${FONT_DISPLAY}`;
+            ctx.fillStyle = '#FACC15';
+            drawCrispText(ctx, codeStr, titleCursorX, curY + 13, style, 3.5);
+            titleCursorX += ctx.measureText(codeStr).width;
+
+            ctx.font = `900 24px ${FONT_DISPLAY}`;
+            ctx.fillStyle = '#ef4444';
+            drawCrispText(ctx, ' • ', titleCursorX, curY + 13, style, 3.5);
+            titleCursorX += ctx.measureText(' • ').width;
+          }
+
+          const remTitleW = Math.max(60, textX + maxTextW - titleCursorX);
+          ctx.font = `800 24px ${FONT_DISPLAY}`;
+          ctx.fillStyle = '#FFFFFF';
+          drawCrispText(
+            ctx,
+            truncateText(ctx, item.name || `Especial ${idx + 1}`, remTitleW),
+            titleCursorX,
+            curY + 13,
+            style,
+            3.6
+          );
+
+          // Left side Line 2: Compact times
+          const timesStr =
+            (item.timesText || '').trim() ||
+            `${item.passCount || 1} ${(item.passCount || 1) === 1 ? 'passagem' : 'passagens'}`;
+          ctx.font = `700 17px ${FONT_MONO}`;
+          ctx.fillStyle = '#CBD5E1';
+          drawCrispText(
+            ctx,
+            truncateText(ctx, timesStr, maxTextW),
+            textX,
+            curY + 44,
+            style,
+            3.2
+          );
+
+          curY += rowH + rowGap;
+        });
+      }
+
+      // 3. Footer Total Summary Bar
+      const footerH = 48;
+      const footerY = h - footerH;
+
+      ctx.save();
+      resetShadow(ctx);
+      if (style === 'card') {
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.12)';
+        ctx.fillRect(0, footerY, w, footerH);
+      }
+      ctx.fillStyle = style === 'card' ? 'rgba(239, 68, 68, 0.42)' : 'rgba(255, 255, 255, 0.35)';
+      ctx.fillRect(0, footerY, w, 1.5);
+      ctx.restore();
+
+      const totalCount = cfg.totalStagesCount ?? list.reduce((s, i) => s + Math.max(1, i.passCount || 1), 0);
+      const totalKmVal =
+        cfg.totalTimedKm ??
+        Number(
+          list
+            .reduce((s, i) => s + (Number(i.distanceKm) || 0) * Math.max(1, i.passCount || 1), 0)
+            .toFixed(1)
+        );
+      const totalStagesLabel = `${totalCount} ${totalCount === 1 ? 'ESPECIAL' : 'ESPECIAIS'}`;
+      const totalKmLabel = `${totalKmVal.toFixed(1).replace('.', ',')} KM CRONOMETRADOS`;
+
+      ctx.font = `800 17px ${FONT_SANS}`;
+      const p1W = ctx.measureText('TOTAL: ').width;
+      ctx.font = `900 20px ${FONT_MONO}`;
+      const p2W = ctx.measureText(totalStagesLabel).width;
+      const p3W = ctx.measureText(' • ').width;
+      const p4W = ctx.measureText(totalKmLabel).width;
+      const fullFooterW = p1W + p2W + p3W + p4W;
+
+      let fx = (w - fullFooterW) / 2;
+      const fy = footerY + footerH / 2 + 1;
+      ctx.textBaseline = 'middle';
+
+      ctx.font = `800 17px ${FONT_SANS}`;
+      ctx.fillStyle = '#CBD5E1';
+      drawCrispText(ctx, 'TOTAL: ', fx, fy, style, 3.2);
+      fx += p1W;
+
+      ctx.font = `900 20px ${FONT_MONO}`;
+      ctx.fillStyle = '#FFFFFF';
+      drawCrispText(ctx, totalStagesLabel, fx, fy, style, 3.6);
+      fx += p2W;
+
+      ctx.fillStyle = '#ef4444';
+      drawCrispText(ctx, ' • ', fx, fy, style, 3.6);
+      fx += p3W;
+
+      ctx.fillStyle = '#FACC15';
+      drawCrispText(ctx, totalKmLabel, fx, fy, style, 3.6);
+
+      ctx.restore();
+    });
+  }
+
   // === OVERLAY 8 (NEW): CARD DE APRESENTAÇÃO DA ESPECIAL ===
   if (activeStage) {
     placeOverlay('stageIntro', 540, 540, (w, h) => {
@@ -3754,6 +4168,12 @@ export function getOverlayRect(id: OverlayId, state: StudioState): OverlayRect |
       baseW = 680;
       baseH = computeStageScheduleHeight(state);
       break;
+    case 'eventSummary': {
+      const sz = computeEventSummaryLayout(state);
+      baseW = sz.baseW;
+      baseH = sz.baseH;
+      break;
+    }
     case 'stageIntro':
       baseW = 540;
       baseH = 540;

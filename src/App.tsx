@@ -8,6 +8,7 @@ import {
   Film,
   Grid,
   Home,
+  LayoutTemplate,
   Map as MapIcon,
   Maximize2,
   Minimize2,
@@ -19,7 +20,6 @@ import {
   Scissors,
   Share2,
   SlidersHorizontal,
-  Stamp,
   Type,
   Undo2,
   Volume2,
@@ -39,6 +39,7 @@ import type {
   CrewBadgeConfig,
   EnterAnimationType,
   EventHeaderConfig,
+  EventSummaryConfig,
   EventWatermarkConfig,
   ExitAnimationType,
   FreeTextItem,
@@ -74,11 +75,16 @@ import { enrichStageElevation } from './utils/elevation';
 import {
   exportPng1080x1920,
   exportVerticalVideo,
-  saveExportedMediaToDevice,
   shareExportedMedia,
   type ExportedMediaAsset,
 } from './utils/exporter';
-import { parseKmlDocument, SAMPLE_RALLY_KML } from './utils/kmlParser';
+import {
+  RALLY_INTEGRACAO_TEST_KML,
+  SAMPLE_RALLY_KML,
+  SUGGESTED_TEST_TRACKS,
+  parseKmlDocument,
+  type SuggestedTestTrack,
+} from './utils/kmlParser';
 import { applyLayoutPreset } from './utils/layoutPresets';
 import {
   DEFAULT_CREW_BADGE,
@@ -196,6 +202,7 @@ function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
     supportLocationName,
     supportLocationCoordsDms,
     stages: initialStages,
+    eventSummary: initialEventSummary,
   } = parseKmlDocument(SAMPLE_RALLY_KML);
   const firstVisible =
     initialStages.find((s) => !s.isIgnoredByDefault) || initialStages[0];
@@ -242,6 +249,7 @@ function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
       broadcastBar: makeBaseOverlay(0.5, 0.88, 0.98, false, 'card', 'slide', 'none', 'slide-out'),
       interviewHeadline: makeBaseOverlay(0.5, 0.78, 0.96, false, 'card', 'typewriter', 'none', 'fade-out'),
       eventWatermark: makeBaseOverlay(0.8, 0.78, 0.9, true, 'clean'),
+      eventSummary: makeBaseOverlay(0.5, 0.48, 0.94, false, 'card', 'slide'),
     },
     minimap: {
       color: '#DC2626',
@@ -253,6 +261,7 @@ function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
       officialTime: '06:48.4',
       showTime: true,
       showAvgSpeed: true,
+      showAltitude: false,
     },
     crewBadge: crewOverride ? normalizeCrewBadge(crewOverride) : { ...DEFAULT_CREW_BADGE },
     eventHeader: {
@@ -285,6 +294,7 @@ function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
       tagColor: '#DC2626',
       headline: 'PILOTO ANDERSON GRAEFF PROJETA PRÓXIMA ESPECIAL',
     },
+    eventSummary: initialEventSummary,
     freeTexts: [],
     soundtrack: {
       enabled: false,
@@ -415,6 +425,10 @@ function buildInitialState(): StudioState {
         ...baseState.interviewHeadline,
         ...(cachedSession.interviewHeadline || {}),
       },
+      eventSummary: {
+        ...baseState.eventSummary,
+        ...(cachedSession.eventSummary || {}),
+      },
       freeTexts: mergedTexts,
       soundtrack: cachedSession.soundtrack
         ? { ...baseState.soundtrack!, ...cachedSession.soundtrack }
@@ -539,6 +553,7 @@ export default function App() {
   const isPlayingRef = useRef<boolean>(false);
   isPlayingRef.current = isPlaying;
   const scrubberRef = useRef<HTMLInputElement | null>(null);
+  const fullscreenScrubberRef = useRef<HTMLInputElement | null>(null);
   const frameSubscribersRef = useRef<Set<(timeSec: number) => void>>(new Set());
 
   const subscribePlaybackFrame = useCallback((cb: (timeSec: number) => void) => {
@@ -553,22 +568,34 @@ export default function App() {
     if (scrubberRef.current) {
       scrubberRef.current.value = String(tSec);
     }
+    if (fullscreenScrubberRef.current) {
+      fullscreenScrubberRef.current.value = String(tSec);
+    }
     setCurrentTime(tSec);
   }, []);
 
-  // Fullscreen preview ("Ver Limpo (Tela Cheia)")
+  // Fullscreen Studio Mode + Quick Text Edit overlay + Montar Vídeo overlay toggle
   const [isFullscreenPreview, setIsFullscreenPreview] = useState(false);
+  const [showVideoOverlays, setShowVideoOverlays] = useState(false);
+  const [editingFullscreenEl, setEditingFullscreenEl] = useState<SelectedElement>(null);
 
   useEffect(() => {
-    if (!isFullscreenPreview) return;
+    if (!isFullscreenPreview) {
+      setEditingFullscreenEl(null);
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setIsFullscreenPreview(false);
+        if (editingFullscreenEl) {
+          setEditingFullscreenEl(null);
+        } else {
+          setIsFullscreenPreview(false);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isFullscreenPreview]);
+  }, [isFullscreenPreview, editingFullscreenEl]);
 
   // Multi-clip loaded HTML media elements pool
   const mediaMapRef = useRef<Map<string, HTMLImageElement | HTMLVideoElement>>(new Map());
@@ -1016,6 +1043,9 @@ export default function App() {
       if (scrubberRef.current) {
         scrubberRef.current.value = String(next);
       }
+      if (fullscreenScrubberRef.current) {
+        fullscreenScrubberRef.current.value = String(next);
+      }
       frameSubscribersRef.current.forEach((cb) => cb(next));
 
       // Throttle React numeric clock updates to 4x/sec (250ms)
@@ -1120,12 +1150,25 @@ export default function App() {
   // === KML HANDLERS ===
   const handleUploadKml = async (file: File, enterEditor = false) => {
     try {
-      const text = await file.text();
+      const rawText = await file.text();
+      const text = rawText.replace(/^\uFEFF/, '').trim();
+      if (!text) {
+        throw new Error('O arquivo selecionado está vazio.');
+      }
+      if (text.startsWith('PK')) {
+        throw new Error(
+          'Arquivo .KMZ compactado detectado. Exporte como .KML (não compactado) para importar.'
+        );
+      }
+      if (!/<(?:kml|Placemark|Document|coordinates)\b/i.test(text)) {
+        throw new Error('O arquivo selecionado não contém traçado .KML válido.');
+      }
       const {
         documentName,
         supportLocationName,
         supportLocationCoordsDms,
         stages: parsed,
+        eventSummary: parsedEventSummary,
       } = parseKmlDocument(text);
 
       commitState((prev) => {
@@ -1163,6 +1206,7 @@ export default function App() {
             ...prev.stageIntro,
             topBannerText: documentName || prev.stageIntro.topBannerText,
           },
+          eventSummary: parsedEventSummary,
         };
       });
 
@@ -1188,6 +1232,7 @@ export default function App() {
       supportLocationName,
       supportLocationCoordsDms,
       stages: parsed,
+      eventSummary: parsedEventSummary,
     } = parseKmlDocument(SAMPLE_RALLY_KML);
     commitState((prev) => {
       const visible = prev.ignoreTransit
@@ -1211,9 +1256,45 @@ export default function App() {
           ...prev.stageIntro,
           topBannerText: documentName || DEFAULT_HEADER_TITLE,
         },
+        eventSummary: parsedEventSummary,
       };
     });
     showToast('KML de exemplo restaurado.');
+  };
+
+  const handleLoadSuggestedTrack = (trackId: SuggestedTestTrack['id']) => {
+    const meta = SUGGESTED_TEST_TRACKS.find((t) => t.id === trackId);
+    if (!meta) return;
+    const {
+      documentName,
+      supportLocationCoordsDms,
+      stages: parsed,
+      eventSummary: parsedEventSummary,
+    } = parseKmlDocument(RALLY_INTEGRACAO_TEST_KML);
+    const chosen =
+      parsed.find((s) => s.name === meta.stageName) || parsed[0];
+
+    commitState((prev) => ({
+      ...prev,
+      stages: parsed,
+      activeStageId: chosen?.id || prev.activeStageId,
+      eventHeader: {
+        ...prev.eventHeader,
+        title: documentName || meta.eventTitle,
+        subtitle: meta.eventSubtitle,
+      },
+      gpsLocation: {
+        ...prev.gpsLocation,
+        title: meta.eventTitle,
+        coordsOrCity: supportLocationCoordsDms || prev.gpsLocation.coordsOrCity,
+      },
+      stageIntro: {
+        ...prev.stageIntro,
+        topBannerText: documentName || meta.eventTitle,
+      },
+      eventSummary: parsedEventSummary,
+    }));
+    showToast(`Pista "${meta.shortTitle}" carregada!`);
   };
 
   const handleToggleIgnoreTransit = (ignore: boolean) => {
@@ -1861,33 +1942,40 @@ export default function App() {
     [commitState]
   );
 
-  const handleEditElementFromCanvas = useCallback((sel: NonNullable<SelectedElement>) => {
-    if (sel.kind === 'text') {
-      setActiveTab('camadas');
-      setMobileSubTab('camadas');
-      setFocusedSection({ tab: 'camadas', sectionId: 'freeTexts', nonce: Date.now() });
+  const handleEditElementFromCanvas = useCallback(
+    (sel: NonNullable<SelectedElement>) => {
+      if (isFullscreenPreview) {
+        setEditingFullscreenEl(sel);
+        return;
+      }
+      if (sel.kind === 'text') {
+        setActiveTab('camadas');
+        setMobileSubTab('camadas');
+        setFocusedSection({ tab: 'camadas', sectionId: 'freeTexts', nonce: Date.now() });
+        if (window.innerWidth < 1024) {
+          setMobileStep('edit');
+        }
+        return;
+      }
+      if (sel.id === 'eventWatermark') {
+        setActiveTab('cards');
+        setMobileSubTab('cards');
+        setFocusedSection({ tab: 'cards', sectionId: 'watermark', nonce: Date.now() });
+      } else if (sel.id === 'minimap') {
+        setActiveTab('pista');
+        setMobileSubTab('pista');
+        setFocusedSection({ tab: 'pista', sectionId: 'minimapa', nonce: Date.now() });
+      } else {
+        setActiveTab('cards');
+        setMobileSubTab('cards');
+        setFocusedSection({ tab: 'cards', sectionId: sel.id, nonce: Date.now() });
+      }
       if (window.innerWidth < 1024) {
         setMobileStep('edit');
       }
-      return;
-    }
-    if (sel.id === 'eventWatermark') {
-      setActiveTab('marca');
-      setMobileSubTab('marca');
-      setFocusedSection({ tab: 'marca', sectionId: 'watermark', nonce: Date.now() });
-    } else if (sel.id === 'minimap') {
-      setActiveTab('pista');
-      setMobileSubTab('pista');
-      setFocusedSection({ tab: 'pista', sectionId: 'minimapa', nonce: Date.now() });
-    } else {
-      setActiveTab('cards');
-      setMobileSubTab('cards');
-      setFocusedSection({ tab: 'cards', sectionId: sel.id, nonce: Date.now() });
-    }
-    if (window.innerWidth < 1024) {
-      setMobileStep('edit');
-    }
-  }, []);
+    },
+    [isFullscreenPreview]
+  );
 
   const handleToggleElementStyle = useCallback(
     (sel: NonNullable<SelectedElement>) => {
@@ -1947,10 +2035,13 @@ export default function App() {
   );
 
   const handleApplyLayoutPreset = useCallback(
-    (presetId: LayoutPresetId) => {
+    (presetId: LayoutPresetId, enableVideoPreview = false) => {
       setSelectedElement(null);
       setActiveLayoutPreset(presetId);
       commitState((prev) => applyLayoutPreset(prev, presetId));
+      if (enableVideoPreview) {
+        setShowVideoOverlays(true);
+      }
     },
     [commitState]
   );
@@ -2028,6 +2119,8 @@ export default function App() {
             ? state.gpsLocation.title
             : sel.id === 'interviewHeadline'
             ? state.interviewHeadline.headline
+            : sel.id === 'eventSummary'
+            ? state.eventSummary.eventName
             : ELEMENT_LABELS[sel.id].toUpperCase();
 
         commitState((prev) => {
@@ -2103,10 +2196,9 @@ export default function App() {
   };
 
   const dadosTabs: Array<{ id: StudioTab; label: string; icon: React.ReactNode }> = [
-    { id: 'pista', label: 'Pista KML', icon: <Route className="h-3.5 w-3.5 shrink-0" /> },
+    { id: 'pista', label: 'Pista & Mapa', icon: <Route className="h-4 w-4 shrink-0" /> },
     { id: 'cards', label: 'Cards', icon: <LayoutTemplateIcon /> },
-    { id: 'camadas', label: 'Textos', icon: <Type className="h-3.5 w-3.5 shrink-0" /> },
-    { id: 'marca', label: "Marca d'Água", icon: <Stamp className="h-3.5 w-3.5 shrink-0" /> },
+    { id: 'camadas', label: 'Textos', icon: <Type className="h-4 w-4 shrink-0" /> },
   ];
 
   const activeSegAtTime = resolveClipAtTime(state.clips, currentTime)?.segment;
@@ -2128,6 +2220,7 @@ export default function App() {
       onApplyLayoutPreset={handleApplyLayoutPreset}
       onUploadKml={handleUploadKml}
       onResetSampleKml={handleResetSampleKml}
+      onLoadSuggestedTrack={handleLoadSuggestedTrack}
       onSelectStage={(stageId) =>
         commitState((prev) => ({ ...prev, activeStageId: stageId }))
       }
@@ -2228,6 +2321,12 @@ export default function App() {
         commitState(
           (prev) => ({ ...prev, interviewHeadline: { ...prev.interviewHeadline, ...patch } }),
           'interview-hl'
+        )
+      }
+      onUpdateEventSummary={(patch: Partial<EventSummaryConfig>) =>
+        commitState(
+          (prev) => ({ ...prev, eventSummary: { ...prev.eventSummary, ...patch } }),
+          'event-summary'
         )
       }
       onAddFreeText={handleAddFreeText}
@@ -2565,25 +2664,37 @@ export default function App() {
 
           {/* WORKSPACE BODY */}
           <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+            {/* DESKTOP TOP VIDEO-ONLY TIMELINE DOCK (CLEAN AT TOP IN MENU 2: MONTAR VÍDEO) */}
+            {!isFullscreenPreview && isVideoStep && (
+              <section className="hidden lg:block shrink-0 border-b border-white/10 bg-[#111114]">
+                <TimelineStudio
+                  {...timelineProps}
+                  videoOnlyMode
+                  isCollapsed={timelineCollapsed}
+                  onToggleCollapse={() => setTimelineCollapsed((c) => !c)}
+                />
+              </section>
+            )}
+
             <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
-              {/* DESKTOP LEFT SIDEBAR (hidden on < lg and hidden in clean fullscreen) */}
+              {/* DESKTOP LEFT SIDEBAR (hidden on < lg and hidden in fullscreen) */}
               {!isFullscreenPreview && (
                 <aside className="hidden lg:flex w-[400px] xl:w-[430px] shrink-0 flex-col border-r border-white/10 bg-[#111114]">
                   {isVideoStep ? (
                     <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-white/10">
                       <div className="flex items-center gap-2">
                         <SlidersHorizontal className="h-5 w-5 text-[#DC2626]" />
-                        <span className="text-xs font-bold uppercase tracking-wider text-zinc-200">
+                        <span className="text-xs font-bold uppercase tracking-wider text-white">
                           Clipes, Enquadramento &amp; Filtros
                         </span>
                       </div>
-                      <span className="text-xs font-mono-tabular text-zinc-400">
+                      <span className="text-xs font-mono-tabular text-[#CBD5E1]">
                         {state.clips.length} {state.clips.length === 1 ? 'clipe' : 'clipes'}
                       </span>
                     </div>
                   ) : (
                     <div className="p-3 border-b border-white/10">
-                      <div className="grid grid-cols-4 gap-1 rounded-xl bg-zinc-950 p-1 border border-white/10">
+                      <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-zinc-950 p-1.5 border border-white/10">
                         {dadosTabs.map((tab) => {
                           const active = activeTab === tab.id;
                           return (
@@ -2591,10 +2702,10 @@ export default function App() {
                               key={tab.id}
                               type="button"
                               onClick={() => setActiveTab(tab.id)}
-                              className={`flex min-h-[42px] items-center justify-center gap-1 rounded-lg px-1.5 text-[11px] font-bold transition whitespace-nowrap ${
+                              className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition whitespace-nowrap ${
                                 active
                                   ? 'bg-[#DC2626] text-white shadow-sm'
-                                  : 'text-zinc-400 hover:text-zinc-100'
+                                  : 'text-[#CBD5E1] hover:text-white'
                               }`}
                             >
                               {tab.icon}
@@ -2610,7 +2721,7 @@ export default function App() {
                     {isVideoStep
                       ? renderPanels('midia', true)
                       : renderPanels(activeTab === 'midia' ? 'pista' : activeTab, false)}
-                    <div className="mt-6 border-t border-white/8 pt-3 text-center text-[11px] font-medium text-zinc-500">
+                    <div className="mt-6 border-t border-white/8 pt-3 text-center text-[11px] font-medium text-[#CBD5E1]/70">
                       Desenvolvido por Márlon Zill · PitStop-Sports
                     </div>
                   </div>
@@ -2621,8 +2732,8 @@ export default function App() {
               {!isFullscreenPreview && mobileStep === 'edit' && (
                 <section className="lg:hidden flex flex-1 min-h-0 flex-col bg-[#09090B]">
                   {isDadosStep && (
-                    <div className="shrink-0 border-b border-white/10 bg-[#111114]/95 px-2.5 py-2">
-                      <div className="grid grid-cols-4 gap-1 rounded-xl bg-zinc-950 p-1 border border-white/10">
+                    <div className="shrink-0 border-b border-white/10 bg-[#111114]/95 px-3 py-2.5">
+                      <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-zinc-950 p-1.5 border border-white/10">
                         {dadosTabs.map((tab) => {
                           const active = mobileSubTab === tab.id;
                           return (
@@ -2630,10 +2741,10 @@ export default function App() {
                               key={tab.id}
                               type="button"
                               onClick={() => setMobileSubTab(tab.id)}
-                              className={`flex min-h-[44px] items-center justify-center gap-1 rounded-lg px-1 text-[11px] font-bold transition whitespace-nowrap ${
+                              className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition whitespace-nowrap ${
                                 active
                                   ? 'bg-[#DC2626] text-white shadow-sm'
-                                  : 'text-zinc-400 hover:text-zinc-100'
+                                  : 'text-[#CBD5E1] hover:text-white'
                               }`}
                             >
                               {tab.icon}
@@ -2660,24 +2771,24 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setMobileStep('preview')}
-                      className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-bold text-white shadow-lg shadow-[#DC2626]/20 hover:bg-[#B91C1C] transition"
+                      className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-bold text-white shadow-lg shadow-[#DC2626]/20 hover:bg-[#B91C1C] transition"
                     >
                       <Eye className="h-4 w-4 shrink-0" />
                       <span>
                         {isVideoStep
-                          ? 'Visualizar Vídeo (9:16)'
+                          ? 'Visualizar Vídeo & Posicionar Cards (9:16)'
                           : 'Visualizar & Ajustar no Preview 9:16'}
                       </span>
                     </button>
 
-                    <div className="border-t border-white/8 pt-3 pb-2 text-center text-[11px] font-medium text-zinc-500">
+                    <div className="border-t border-white/8 pt-3 pb-2 text-center text-[11px] font-medium text-[#CBD5E1]/70">
                       Desenvolvido por Márlon Zill · PitStop-Sports
                     </div>
                   </div>
                 </section>
               )}
 
-              {/* 9:16 INTERACTIVE STAGE (Clean video-only in Menu 2; Full telemetry/cards/drag in Menu 3) */}
+              {/* 9:16 INTERACTIVE STAGE */}
               <main
                 className={`${
                   isFullscreenPreview
@@ -2690,7 +2801,7 @@ export default function App() {
                 <div
                   className={
                     isFullscreenPreview
-                      ? 'flex h-[90dvh] w-full max-w-[96vw] items-center justify-center'
+                      ? 'flex h-[84dvh] w-full max-w-[96vw] items-center justify-center'
                       : 'flex flex-1 min-h-0 w-full items-center justify-center'
                   }
                 >
@@ -2700,10 +2811,14 @@ export default function App() {
                     isPlaying={isPlaying}
                     playheadRef={playheadRef}
                     subscribePlaybackFrame={subscribePlaybackFrame}
-                    selectedElement={isFullscreenPreview || isVideoStep ? null : selectedElement}
+                    selectedElement={
+                      isVideoStep && !isFullscreenPreview && !showVideoOverlays
+                        ? null
+                        : selectedElement
+                    }
                     showInstagramGuides={showInstagramGuides}
                     isFullscreen={isFullscreenPreview}
-                    hideOverlays={isVideoStep}
+                    hideOverlays={isVideoStep && !isFullscreenPreview && !showVideoOverlays}
                     mediaMap={mediaMapRef.current}
                     mediaVersion={mediaVersion}
                     logoEl={logoEl}
@@ -2726,36 +2841,606 @@ export default function App() {
                   />
                 </div>
 
-                {/* CLEAN FULLSCREEN MODE: 90dvh VIDEO + DISCREET FLOATING PLAY/PAUSE & EXIT */}
+                {/* INTERACTIVE FULLSCREEN STUDIO FLOATING TIME BAR */}
                 {isFullscreenPreview ? (
-                  <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-2xl border border-white/15 bg-zinc-950/75 px-2.5 py-1.5 shadow-2xl backdrop-blur-md">
-                    <button
-                      type="button"
-                      onClick={handleTogglePlay}
-                      title={isPlaying ? 'Pausar' : 'Reproduzir'}
-                      aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
-                      className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                  <>
+                    <div
+                      data-floating-toolbar="true"
+                      className="fixed bottom-3 left-1/2 -translate-x-1/2 z-50 flex w-[calc(100%-24px)] max-w-[540px] items-center gap-2 rounded-2xl border border-white/15 bg-zinc-950/85 px-3 py-2 shadow-2xl backdrop-blur-md"
                     >
-                      {isPlaying ? (
-                        <Pause className="h-4 w-4" />
-                      ) : (
-                        <Play className="h-4 w-4 ml-0.5" />
-                      )}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={handleTogglePlay}
+                        title={isPlaying ? 'Pausar' : 'Reproduzir'}
+                        aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                      >
+                        {isPlaying ? (
+                          <Pause className="h-4 w-4" />
+                        ) : (
+                          <Play className="h-4 w-4 ml-0.5" />
+                        )}
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setIsFullscreenPreview(false)}
-                      title="Sair da Tela Cheia"
-                      aria-label="Sair da Tela Cheia"
-                      className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/15 bg-zinc-900/90 px-3 text-xs font-semibold text-zinc-100 hover:border-[#DC2626] hover:text-white transition whitespace-nowrap"
-                    >
-                      <Minimize2 className="h-4 w-4 text-zinc-300" />
-                      <span>Sair</span>
-                    </button>
-                  </div>
+                      <span className="font-mono-tabular text-[11px] font-semibold text-white whitespace-nowrap shrink-0">
+                        {formatClock(currentTime)} / {formatClock(totalDuration)}
+                      </span>
+
+                      <input
+                        ref={fullscreenScrubberRef}
+                        type="range"
+                        min={0}
+                        max={totalDuration}
+                        step={0.05}
+                        value={currentTime}
+                        onChange={(e) => {
+                          setIsPlaying(false);
+                          seekPlayhead(Number.parseFloat(e.target.value));
+                        }}
+                        aria-label="Linha do tempo em tela cheia"
+                        className="studio-slider flex-1 min-w-[48px]"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => setShowInstagramGuides((g) => !g)}
+                        title="Grid & Área Segura Reels"
+                        aria-label="Grid & Área Segura Reels"
+                        className={`inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-bold transition whitespace-nowrap ${
+                          showInstagramGuides
+                            ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                            : 'border-white/15 bg-zinc-900/90 text-white hover:border-white/30'
+                        }`}
+                      >
+                        <Grid className="h-4 w-4 shrink-0" />
+                        <span className="hidden sm:inline">Grid Reels</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setIsFullscreenPreview(false)}
+                        title="Sair da Tela Cheia"
+                        aria-label="Sair da Tela Cheia"
+                        className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-white/15 bg-zinc-900/90 px-3 text-xs font-bold text-white hover:border-[#DC2626] transition whitespace-nowrap"
+                      >
+                        <Minimize2 className="h-4 w-4 text-[#CBD5E1]" />
+                        <span>Sair</span>
+                      </button>
+                    </div>
+
+                    {/* INLINE QUICK TEXT/DATA EDIT SHEET INSIDE FULLSCREEN */}
+                    {editingFullscreenEl && (
+                      <div
+                        data-floating-toolbar="true"
+                        className="fixed inset-0 z-[75] flex items-end sm:items-center justify-center bg-black/65 p-3 backdrop-blur-xs"
+                        onClick={() => setEditingFullscreenEl(null)}
+                      >
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="w-full max-w-md rounded-2xl border border-white/15 bg-[#111114] p-4 shadow-2xl space-y-3.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <h4 className="text-sm font-extrabold text-white">
+                              Edição Rápida:{' '}
+                              {editingFullscreenEl.kind === 'text'
+                                ? 'Texto Livre'
+                                : ELEMENT_LABELS[editingFullscreenEl.id]}
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => setEditingFullscreenEl(null)}
+                              aria-label="Fechar edição rápida"
+                              className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/15 bg-zinc-900 text-white"
+                            >
+                              <X className="h-4 w-4" />
+                            </button>
+                          </div>
+
+                          {editingFullscreenEl.kind === 'text' ? (() => {
+                            const txt = state.freeTexts.find((t) => t.id === editingFullscreenEl.id);
+                            if (!txt) return null;
+                            return (
+                              <div className="space-y-3">
+                                <div>
+                                  <label className="block text-xs font-semibold text-white mb-1.5">
+                                    Texto Principal
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={txt.text}
+                                    onChange={(e) =>
+                                      handleUpdateFreeText(
+                                        txt.id,
+                                        { text: e.target.value },
+                                        `fs-txt-${txt.id}`
+                                      )
+                                    }
+                                    className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                  />
+                                </div>
+                                {(txt.layoutMode || 'single') === 'two-line' && (
+                                  <div>
+                                    <label className="block text-xs font-semibold text-white mb-1.5">
+                                      Subtítulo (Linha 2)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={txt.subtitleText ?? ''}
+                                      onChange={(e) =>
+                                        handleUpdateFreeText(
+                                          txt.id,
+                                          { subtitleText: e.target.value },
+                                          `fs-sub-${txt.id}`
+                                        )
+                                      }
+                                      className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                    />
+                                  </div>
+                                )}
+                                <div className="flex items-center gap-2">
+                                  <span className="text-xs font-semibold text-[#CBD5E1]">Cor:</span>
+                                  {['#FFFFFF', '#FACC15', '#DC2626', '#22D3EE', '#4ADE80'].map(
+                                    (hex) => (
+                                      <button
+                                        key={hex}
+                                        type="button"
+                                        onClick={() => handleUpdateFreeText(txt.id, { color: hex })}
+                                        className={`h-8 w-8 rounded-full border-2 ${
+                                          txt.color.toUpperCase() === hex
+                                            ? 'border-white scale-110'
+                                            : 'border-white/25'
+                                        }`}
+                                        style={{ backgroundColor: hex }}
+                                      />
+                                    )
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })() : editingFullscreenEl.id === 'eventHeader' ? (
+                            <div className="space-y-3">
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1.5">
+                                  Título do Evento
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.eventHeader.title}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        eventHeader: { ...p.eventHeader, title: e.target.value },
+                                      }),
+                                      'fs-eh-t'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1.5">
+                                  Subtítulo / Local
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.eventHeader.subtitle}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        eventHeader: { ...p.eventHeader, subtitle: e.target.value },
+                                      }),
+                                      'fs-eh-s'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          ) : editingFullscreenEl.id === 'stageStats' ? (
+                            <div className="space-y-3">
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1.5">
+                                  Tempo Oficial (MM:SS.d)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.stageStats.officialTime}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        stageStats: {
+                                          ...p.stageStats,
+                                          officialTime: e.target.value,
+                                        },
+                                      }),
+                                      'fs-ss-time'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 font-mono-tabular text-sm font-bold text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                              {activeStage && (
+                                <div>
+                                  <label className="block text-xs font-semibold text-white mb-1.5">
+                                    Nome da Especial
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={activeStage.customName}
+                                    onChange={(e) =>
+                                      commitState(
+                                        (p) => ({
+                                          ...p,
+                                          stages: p.stages.map((s) =>
+                                            s.id === activeStage.id
+                                              ? { ...s, customName: e.target.value }
+                                              : s
+                                          ),
+                                        }),
+                                        'fs-ss-name'
+                                      )
+                                    }
+                                    className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          ) : editingFullscreenEl.id === 'interviewHeadline' ? (
+                            <div className="space-y-3">
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1.5">
+                                  Etiqueta Superior
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.interviewHeadline.tag}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        interviewHeadline: {
+                                          ...p.interviewHeadline,
+                                          tag: e.target.value,
+                                        },
+                                      }),
+                                      'fs-ih-tag'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-bold uppercase text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1.5">
+                                  Manchete
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  value={state.interviewHeadline.headline}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        interviewHeadline: {
+                                          ...p.interviewHeadline,
+                                          headline: e.target.value,
+                                        },
+                                      }),
+                                      'fs-ih-hl'
+                                    )
+                                  }
+                                  className="w-full rounded-xl border border-white/15 bg-zinc-950 p-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none resize-none"
+                                />
+                              </div>
+                            </div>
+                          ) : editingFullscreenEl.id === 'podiumSeal' ? (
+                            <div className="space-y-3">
+                              <div className="grid grid-cols-3 gap-2">
+                                {['1º', '2º', '3º'].map((pos) => (
+                                  <button
+                                    key={pos}
+                                    type="button"
+                                    onClick={() =>
+                                      commitState((p) => ({
+                                        ...p,
+                                        crewBadge: { ...p.crewBadge, placement: pos },
+                                      }))
+                                    }
+                                    className={`h-11 rounded-xl font-bold text-sm border ${
+                                      state.crewBadge.placement === pos
+                                        ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                                        : 'border-white/15 bg-zinc-950 text-[#CBD5E1]'
+                                    }`}
+                                  >
+                                    {pos} Lugar
+                                  </button>
+                                ))}
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1.5">
+                                  Rótulo do Selo
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.crewBadge.podiumLabel ?? 'PÓDIO'}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        crewBadge: {
+                                          ...p.crewBadge,
+                                          podiumLabel: e.target.value,
+                                        },
+                                      }),
+                                      'fs-pod-lbl'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          ) : editingFullscreenEl.id === 'minimap' ? (
+                            <div className="space-y-3">
+                              <div className="flex items-center gap-2">
+                                <span className="text-xs font-semibold text-white">Cor:</span>
+                                {['#DC2626', '#FACC15', '#22D3EE', '#4ADE80', '#FFFFFF'].map(
+                                  (hex) => (
+                                    <button
+                                      key={hex}
+                                      type="button"
+                                      onClick={() =>
+                                        commitState((p) => ({
+                                          ...p,
+                                          minimap: { ...p.minimap, color: hex },
+                                        }))
+                                      }
+                                      className={`h-8 w-8 rounded-full border-2 ${
+                                        state.minimap.color.toUpperCase() === hex
+                                          ? 'border-white scale-110'
+                                          : 'border-white/25'
+                                      }`}
+                                      style={{ backgroundColor: hex }}
+                                    />
+                                  )
+                                )}
+                              </div>
+                            </div>
+                          ) : editingFullscreenEl.id === 'crewBadge' ? (
+                            <div className="space-y-2.5">
+                              <div className="grid grid-cols-3 gap-2">
+                                <div className="col-span-1">
+                                  <label className="block text-xs font-semibold text-white mb-1">
+                                    Nº Carro
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={state.crewBadge.carNumber}
+                                    onChange={(e) =>
+                                      commitState(
+                                        (p) => ({
+                                          ...p,
+                                          crewBadge: { ...p.crewBadge, carNumber: e.target.value },
+                                        }),
+                                        'fs-cb-num'
+                                      )
+                                    }
+                                    className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 font-mono-tabular text-sm font-bold text-white focus:border-[#DC2626] focus:outline-none"
+                                  />
+                                </div>
+                                <div className="col-span-2">
+                                  <label className="block text-xs font-semibold text-white mb-1">
+                                    Carro / Modelo
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={state.crewBadge.carModel}
+                                    onChange={(e) =>
+                                      commitState(
+                                        (p) => ({
+                                          ...p,
+                                          crewBadge: { ...p.crewBadge, carModel: e.target.value },
+                                        }),
+                                        'fs-cb-car'
+                                      )
+                                    }
+                                    className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                  />
+                                </div>
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1">
+                                  Piloto
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.crewBadge.driver}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        crewBadge: { ...p.crewBadge, driver: e.target.value },
+                                      }),
+                                      'fs-cb-drv'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1">
+                                  Navegador
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.crewBadge.coDriver}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        crewBadge: { ...p.crewBadge, coDriver: e.target.value },
+                                      }),
+                                      'fs-cb-codrv'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          ) : editingFullscreenEl.id === 'gpsLocation' ? (
+                            <div className="space-y-2.5">
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1">
+                                  Local / Título
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.gpsLocation.title}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        gpsLocation: { ...p.gpsLocation, title: e.target.value },
+                                      }),
+                                      'fs-gps-t'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1">
+                                  Cidade / Coordenadas
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.gpsLocation.coordsOrCity}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        gpsLocation: { ...p.gpsLocation, coordsOrCity: e.target.value },
+                                      }),
+                                      'fs-gps-c'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          ) : editingFullscreenEl.id === 'stageSchedule' ? (
+                            <div>
+                              <label className="block text-xs font-semibold text-white mb-1">
+                                Cabeçalho do Cronograma
+                              </label>
+                              <input
+                                type="text"
+                                value={state.stageSchedule.headerLabel}
+                                onChange={(e) =>
+                                  commitState(
+                                    (p) => ({
+                                      ...p,
+                                      stageSchedule: {
+                                        ...p.stageSchedule,
+                                        headerLabel: e.target.value,
+                                      },
+                                    }),
+                                    'fs-sch-h'
+                                  )
+                                }
+                                className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-bold uppercase text-white focus:border-[#DC2626] focus:outline-none"
+                              />
+                            </div>
+                          ) : editingFullscreenEl.id === 'eventSummary' ? (
+                            <div>
+                              <label className="block text-xs font-semibold text-white mb-1">
+                                Nome do Evento
+                              </label>
+                              <input
+                                type="text"
+                                value={state.eventSummary.eventName}
+                                onChange={(e) =>
+                                  commitState(
+                                    (p) => ({
+                                      ...p,
+                                      eventSummary: {
+                                        ...p.eventSummary,
+                                        eventName: e.target.value,
+                                      },
+                                    }),
+                                    'fs-es-name'
+                                  )
+                                }
+                                className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-bold uppercase text-white focus:border-[#DC2626] focus:outline-none"
+                              />
+                            </div>
+                          ) : editingFullscreenEl.id === 'stageIntro' ? (
+                            <div className="space-y-2.5">
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1">
+                                  Faixa Superior
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.stageIntro.topBannerText}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        stageIntro: {
+                                          ...p.stageIntro,
+                                          topBannerText: e.target.value,
+                                        },
+                                      }),
+                                      'fs-si-top'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-bold uppercase text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-white mb-1">
+                                  Passagens / Subtítulo
+                                </label>
+                                <input
+                                  type="text"
+                                  value={state.stageIntro.passCountText}
+                                  onChange={(e) =>
+                                    commitState(
+                                      (p) => ({
+                                        ...p,
+                                        stageIntro: {
+                                          ...p.stageIntro,
+                                          passCountText: e.target.value,
+                                        },
+                                      }),
+                                      'fs-si-pass'
+                                    )
+                                  }
+                                  className="w-full h-11 rounded-xl border border-white/15 bg-zinc-950 px-3 text-sm font-semibold text-white focus:border-[#DC2626] focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-xs text-[#CBD5E1] leading-relaxed">
+                              Arraste este card livremente na tela cheia, aproxime do centro para alinhar com o snap magnético ou use a alça no canto inferior direito para redimensionar.
+                            </p>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => setEditingFullscreenEl(null)}
+                            className="h-11 w-full rounded-xl bg-[#DC2626] text-sm font-bold text-white hover:bg-[#B91C1C] transition"
+                          >
+                            Concluir Edição
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 ) : (
-                  <div className="w-full max-w-[540px] shrink-0 pt-2">
+                  <div className="w-full max-w-[540px] shrink-0 space-y-2 pt-2">
                     {/* PLAYBACK, GUIDES & VER LIMPO BAR */}
                     <div className="flex w-full items-center gap-2 rounded-xl border border-white/10 bg-[#111114] px-2.5 py-1.5">
                       <button
@@ -2786,7 +3471,7 @@ export default function App() {
                         className="studio-slider flex-1 min-w-[48px]"
                       />
 
-                      <span className="font-mono-tabular text-xs font-medium text-zinc-300 whitespace-nowrap shrink-0">
+                      <span className="font-mono-tabular text-xs font-medium text-white whitespace-nowrap shrink-0">
                         {formatClock(currentTime)} / {formatClock(totalDuration)}
                       </span>
 
@@ -2796,7 +3481,7 @@ export default function App() {
                           onClick={() => setIsMuted((m) => !m)}
                           title={isMuted ? 'Ativar áudio do vídeo' : 'Silenciar vídeo'}
                           aria-label="Alternar áudio do vídeo"
-                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-zinc-300 hover:text-white border border-white/10 transition"
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-white border border-white/10 transition"
                         >
                           {isMuted ? (
                             <VolumeX className="h-4 w-4" />
@@ -2812,57 +3497,104 @@ export default function App() {
                           onClick={() => handleCenterClip(activeSegAtTime.clip.id)}
                           title="Centralizar clipe atual"
                           aria-label="Centralizar clipe atual"
-                          className="hidden sm:flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-semibold text-zinc-300 hover:text-white border border-white/10 transition shrink-0 whitespace-nowrap"
+                          className="hidden sm:flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-semibold text-white border border-white/10 transition shrink-0 whitespace-nowrap"
                         >
                           <RotateCcw className="h-4 w-4" />
                           <span>Centralizar</span>
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => setShowInstagramGuides((g) => !g)}
-                        title="Guias Instagram"
-                        className={`flex h-10 items-center gap-1.5 rounded-lg px-2.5 sm:px-3 text-xs font-semibold transition shrink-0 whitespace-nowrap ${
-                          showInstagramGuides
-                            ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
-                            : 'bg-zinc-900 text-zinc-300 border border-white/10 hover:text-white'
-                        }`}
-                      >
-                        <Grid className="h-4 w-4 shrink-0" />
-                        <span className="hidden sm:inline">Guias</span>
-                      </button>
+                      {isVideoStep && (
+                        <button
+                          type="button"
+                          onClick={() => setShowVideoOverlays((v) => !v)}
+                          title="Mostrar/ocultar cards no preview"
+                          className={`flex h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition shrink-0 whitespace-nowrap ${
+                            showVideoOverlays
+                              ? 'bg-[#DC2626]/20 text-white border border-[#DC2626]/60'
+                              : 'bg-zinc-900 text-[#CBD5E1] border border-white/10 hover:text-white'
+                          }`}
+                        >
+                          <Eye className="h-4 w-4 shrink-0" />
+                          <span className="hidden sm:inline">Cards</span>
+                        </button>
+                      )}
 
                       <button
                         type="button"
-                        onClick={() => {
-                          setSelectedElement(null);
-                          setIsFullscreenPreview(true);
-                        }}
-                        title="Ver Limpo (100% Tela Cheia)"
-                        aria-label="Ver Limpo (100% Tela Cheia)"
-                        className="flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-bold text-zinc-100 border border-white/15 hover:text-white hover:border-[#DC2626] transition shrink-0 whitespace-nowrap"
+                        onClick={() => setShowInstagramGuides((g) => !g)}
+                        title="Grid & Área Segura Reels"
+                        className={`flex h-10 items-center gap-1.5 rounded-lg px-2.5 sm:px-3 text-xs font-semibold transition shrink-0 whitespace-nowrap ${
+                          showInstagramGuides
+                            ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
+                            : 'bg-zinc-900 text-[#CBD5E1] border border-white/10 hover:text-white'
+                        }`}
                       >
-                        <Maximize2 className="h-4 w-4 text-[#DC2626] shrink-0" />
-                        <span>Ver Limpo</span>
+                        <Grid className="h-4 w-4 shrink-0" />
+                        <span className="hidden sm:inline">Grid Reels</span>
                       </button>
+
+                      {!isVideoStep && (
+                        <button
+                          type="button"
+                          onClick={() => setIsFullscreenPreview(true)}
+                          title="Modo Estúdio Tela Cheia (9:16)"
+                          aria-label="Modo Estúdio Tela Cheia (9:16)"
+                          className="flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-bold text-white border border-white/15 hover:border-[#DC2626] transition shrink-0 whitespace-nowrap"
+                        >
+                          <Maximize2 className="h-4 w-4 text-[#DC2626] shrink-0" />
+                          <span>Tela Cheia</span>
+                        </button>
+                      )}
                     </div>
+
+                    {/* MONTAR VÍDEO: HIGHLIGHT FULLSCREEN CTA + 3 ONE-TAP QUICK LAYOUT PRESETS */}
+                    {isVideoStep && (
+                      <div className="space-y-2 rounded-2xl border border-white/10 bg-[#111114] p-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setIsFullscreenPreview(true)}
+                          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-xs sm:text-sm font-extrabold text-white shadow-lg shadow-[#DC2626]/20 hover:bg-[#B91C1C] transition"
+                        >
+                          <Maximize2 className="h-4 w-4 shrink-0" />
+                          <span>Ajustar Elementos em Tela Cheia (9:16)</span>
+                        </button>
+
+                        <div className="grid grid-cols-3 gap-2">
+                          {(
+                            [
+                              { id: 'reels-seguro', label: 'Reels Seguro' },
+                              { id: 'transmissao', label: 'TV WRC' },
+                              { id: 'minimalista', label: 'Minimalista' },
+                            ] as Array<{ id: LayoutPresetId; label: string }>
+                          ).map((preset) => {
+                            const active = activeLayoutPreset === preset.id;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => {
+                                  handleApplyLayoutPreset(preset.id, true);
+                                  showToast(`Layout "${preset.label}" aplicado!`);
+                                }}
+                                className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border px-2 text-xs font-bold transition whitespace-nowrap ${
+                                  active
+                                    ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                                    : 'border-white/12 bg-zinc-950 text-white hover:border-white/30'
+                                }`}
+                              >
+                                <LayoutTemplate className="h-3.5 w-3.5 text-[#DC2626] shrink-0" />
+                                <span className="truncate">{preset.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </main>
             </div>
-
-            {/* DESKTOP BOTTOM VIDEO-ONLY TIMELINE DOCK (ONLY IN MENU 2: MONTAR VÍDEO) */}
-            {!isFullscreenPreview && isVideoStep && (
-              <section className="hidden lg:block shrink-0 border-t border-white/10 bg-[#111114]">
-                <TimelineStudio
-                  {...timelineProps}
-                  videoOnlyMode
-                  isCollapsed={timelineCollapsed}
-                  onToggleCollapse={() => setTimelineCollapsed((c) => !c)}
-                />
-              </section>
-            )}
           </div>
         </>
       )}
@@ -2968,9 +3700,9 @@ export default function App() {
                   try {
                     const res = await shareExportedMedia(readyMediaAsset);
                     if (res === 'shared') {
-                      showToast('Compartilhado com sucesso!');
+                      showToast('Salvo / compartilhado com sucesso!');
                     } else if (res === 'downloaded') {
-                      showToast('Arquivo salvo no aparelho (compartilhamento nativo indisponível neste navegador).');
+                      showToast('Arquivo baixado para Downloads (menu de compartilhamento indisponível).');
                     }
                   } catch (err) {
                     showToast(
@@ -2981,25 +3713,32 @@ export default function App() {
                     setIsSharingMedia(false);
                   }
                 }}
-                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-bold text-white shadow-lg shadow-[#DC2626]/25 hover:bg-[#B91C1C] disabled:opacity-60 transition"
+                className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-extrabold tracking-wide text-white shadow-lg shadow-[#DC2626]/30 hover:bg-[#B91C1C] disabled:opacity-60 transition"
               >
-                <Share2 className="h-4 w-4 shrink-0" />
+                <Share2 className="h-5 w-5 shrink-0" />
                 <span>
-                  {isSharingMedia ? 'Abrindo compartilhamento...' : 'Compartilhar Direto (Instagram / WhatsApp)'}
+                  {isSharingMedia
+                    ? 'Abrindo menu do aparelho...'
+                    : 'SALVAR NA GALERIA / FOTOS'}
                 </span>
               </button>
 
-              <button
-                type="button"
+              <p className="text-center text-[11px] font-medium text-[#CBD5E1] leading-snug px-1">
+                No iPhone: toque em &ldquo;Salvar Vídeo&rdquo; ou &ldquo;Salvar Imagem&rdquo; no menu que abrir para enviar direto para suas Fotos.
+              </p>
+
+              <a
+                href={readyMediaAsset.previewUrl}
+                download={readyMediaAsset.filename}
+                rel="noopener"
                 onClick={() => {
-                  saveExportedMediaToDevice(readyMediaAsset);
-                  showToast(`"${readyMediaAsset.filename}" salvo no aparelho!`);
+                  showToast(`"${readyMediaAsset.filename}" baixado!`);
                 }}
-                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 text-sm font-bold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 transition"
+                className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 text-sm font-bold text-white hover:border-white/30 hover:bg-zinc-800 transition"
               >
                 <Download className="h-4 w-4 shrink-0 text-[#DC2626]" />
-                <span>Salvar no Aparelho</span>
-              </button>
+                <span>Baixar Arquivo</span>
+              </a>
             </div>
           </div>
         </div>

@@ -10,7 +10,8 @@ export type OverlayId =
   | 'stageIntro'
   | 'broadcastBar'
   | 'interviewHeadline'
-  | 'eventWatermark';
+  | 'eventWatermark'
+  | 'eventSummary';
 
 export type EditorMode = 'quick' | 'timeline';
 export type MainMenuStep = 'home' | 'video' | 'dados';
@@ -55,6 +56,7 @@ export type VisualFilterId =
   | 'serra-neblina';
 
 export type LayoutPresetId =
+  | 'reels-seguro'
   | 'resultado'
   | 'tracado'
   | 'minimalista'
@@ -158,6 +160,7 @@ export interface StageStatsConfig {
   officialTime: string; // MM:SS or MM:SS.d
   showTime: boolean;
   showAvgSpeed: boolean;
+  showAltitude?: boolean;
 }
 
 export type CrewFlagId =
@@ -259,6 +262,25 @@ export interface InterviewHeadlineConfig {
   headline: string;
 }
 
+export interface EventSummaryStageItem {
+  id: string;
+  stageId?: string;
+  codeLabel: string;
+  name: string;
+  distanceKm: number;
+  timesText: string;
+  passCount: number;
+}
+
+export interface EventSummaryConfig {
+  eventName: string;
+  badgeLabel: string;
+  showMiniTracks: boolean;
+  stages: EventSummaryStageItem[];
+  totalStagesCount: number;
+  totalTimedKm: number;
+}
+
 export type FreeTextStyle = 'clean-outline' | 'red-banner' | 'dark-box';
 export type FreeTextFont = 'condensed' | 'impact' | 'modern';
 export type FreeTextLayoutMode = 'single' | 'two-line';
@@ -311,6 +333,7 @@ export interface StudioState {
   stageIntro: StageIntroConfig;
   broadcastBar: BroadcastBarConfig;
   interviewHeadline: InterviewHeadlineConfig;
+  eventSummary: EventSummaryConfig;
   freeTexts: FreeTextItem[];
   soundtrack?: SoundtrackConfig;
 }

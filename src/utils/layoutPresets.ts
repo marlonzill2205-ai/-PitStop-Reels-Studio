@@ -18,6 +18,11 @@ export interface LayoutPresetDefinition {
 
 export const LAYOUT_PRESETS: LayoutPresetDefinition[] = [
   {
+    id: 'reels-seguro',
+    name: 'Reels Seguro',
+    description: 'Cards e minimapa 100% dentro da área segura do Instagram Reels',
+  },
+  {
     id: 'resultado',
     name: 'Resultado da Especial',
     description: 'Destaque para Tempo Oficial, Média (km/h) e Pódio com Troféu',
@@ -44,7 +49,7 @@ export const LAYOUT_PRESETS: LayoutPresetDefinition[] = [
   },
   {
     id: 'transmissao',
-    name: 'Transmissão TV (WRC / BR)',
+    name: 'TV WRC (Transmissão)',
     description: 'Localização GPS + Apresentação da Especial + Barra Inferior Oficial',
   },
 ];
@@ -83,10 +88,23 @@ function baseHiddenExtras(prev: OverlayMap): Pick<
   | 'broadcastBar'
   | 'interviewHeadline'
   | 'eventWatermark'
+  | 'eventSummary'
 > {
   const keys: Array<
-    'gpsLocation' | 'stageSchedule' | 'stageIntro' | 'broadcastBar' | 'interviewHeadline'
-  > = ['gpsLocation', 'stageSchedule', 'stageIntro', 'broadcastBar', 'interviewHeadline'];
+    | 'gpsLocation'
+    | 'stageSchedule'
+    | 'stageIntro'
+    | 'broadcastBar'
+    | 'interviewHeadline'
+    | 'eventSummary'
+  > = [
+    'gpsLocation',
+    'stageSchedule',
+    'stageIntro',
+    'broadcastBar',
+    'interviewHeadline',
+    'eventSummary',
+  ];
   const out = {} as Pick<
     OverlayMap,
     | 'gpsLocation'
@@ -95,9 +113,10 @@ function baseHiddenExtras(prev: OverlayMap): Pick<
     | 'broadcastBar'
     | 'interviewHeadline'
     | 'eventWatermark'
+    | 'eventSummary'
   >;
   for (const k of keys) {
-    out[k] = { ...prev[k], visible: false };
+    out[k] = prev[k] ? { ...prev[k], visible: false } : makeOverlay(0.5, 0.48, 0.94, false, 'card', 'slide');
   }
   out.eventWatermark = prev.eventWatermark || makeOverlay(0.8, 0.78, 0.9, true, 'clean');
   return out;
@@ -112,6 +131,25 @@ export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): 
   });
 
   switch (presetId) {
+    case 'reels-seguro':
+      return {
+        ...prev,
+        stageStats: {
+          ...prev.stageStats,
+          showTime: true,
+          showAvgSpeed: true,
+        },
+        overlays: {
+          ...extrasHidden,
+          eventHeader: keepTiming('eventHeader', makeOverlay(0.5, 0.165, 0.88, true, 'card')),
+          minimap: keepTiming('minimap', makeOverlay(0.71, 0.34, 0.86, true, 'clean')),
+          stageStats: keepTiming('stageStats', makeOverlay(0.3, 0.54, 0.88, true, 'card', 'slide')),
+          crewBadge: keepTiming('crewBadge', makeOverlay(0.34, 0.69, 0.88, true, 'card', 'slide')),
+          podiumSeal: keepTiming('podiumSeal', makeOverlay(0.73, 0.69, 0.86, true, 'card', 'bounce')),
+          elevationChart: keepTiming('elevationChart', makeOverlay(0.44, 0.75, 0.84, false, 'card')),
+        },
+      };
+
     case 'resultado':
       return {
         ...prev,
@@ -222,6 +260,7 @@ export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): 
             8
           ),
           eventWatermark: extrasHidden.eventWatermark,
+          eventSummary: makeOverlay(0.5, 0.48, 0.94, false, 'card', 'slide'),
         },
       };
   }

@@ -54,6 +54,7 @@ export const ELEMENT_LABELS: Record<OverlayId, string> = {
   broadcastBar: 'Barra TV',
   interviewHeadline: 'Manchete Entrevista',
   eventWatermark: "Marca d'Água",
+  eventSummary: 'Resumo da Prova',
 };
 
 export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
@@ -126,6 +127,9 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     };
   }, []);
 
+  const [snapGuide, setSnapGuide] = useState<{ x: boolean; y: boolean }>({ x: false, y: false });
+  const pointerDownInfo = useRef<{ x: number; y: number; wasEmptyTap: boolean } | null>(null);
+
   const dragMode = useRef<
     | { type: 'none' }
     | {
@@ -135,6 +139,14 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
         startCanvasY: number;
         origX: number;
         origY: number;
+      }
+    | {
+        type: 'scale-handle';
+        target: NonNullable<SelectedElement>;
+        centerCanvasX: number;
+        centerCanvasY: number;
+        initialDist: number;
+        initialScale: number;
       }
     | {
         type: 'media';
@@ -245,15 +257,33 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     return txt ? txt.scale : 1;
   };
 
+  const handleScaleHandlePointerDown = (
+    sel: NonNullable<SelectedElement>,
+    rect: OverlayRect,
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    e.stopPropagation();
+    const container = containerRef.current;
+    if (!container) return;
+    container.setPointerCapture(e.pointerId);
+    activePointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const { cx, cy } = toCanvasCoords(e.clientX, e.clientY);
+    const centerCanvasX = rect.x + rect.width / 2;
+    const centerCanvasY = rect.y + rect.height / 2;
+    const initialDist = Math.max(24, Math.hypot(cx - centerCanvasX, cy - centerCanvasY));
+    pointerDownInfo.current = { x: e.clientX, y: e.clientY, wasEmptyTap: false };
+    dragMode.current = {
+      type: 'scale-handle',
+      target: sel,
+      centerCanvasX,
+      centerCanvasY,
+      initialDist,
+      initialScale: getCurrentElementScale(sel),
+    };
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('[data-floating-toolbar="true"]')) {
-      return;
-    }
-
-    if (isFullscreen) {
-      onSelectElement(null);
-      dragMode.current = { type: 'none' };
-      onFullscreenTap?.();
       return;
     }
 
@@ -261,6 +291,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     activePointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (activePointers.current.size === 2) {
+      pointerDownInfo.current = null;
       const pts = Array.from(activePointers.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       if (selectedElement && !hideOverlays) {
@@ -296,6 +327,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     }
 
     if (hit) {
+      pointerDownInfo.current = { x: e.clientX, y: e.clientY, wasEmptyTap: false };
       if (hit.kind === 'text') {
         const textItem = state.freeTexts.find((t) => t.id === hit!.id);
         if (textItem) {
@@ -331,6 +363,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     }
 
     onSelectElement(null);
+    pointerDownInfo.current = { x: e.clientX, y: e.clientY, wasEmptyTap: true };
     if (state.media.backgroundMode === 'transparent' || !activeClip) {
       dragMode.current = { type: 'none' };
       return;
@@ -385,11 +418,40 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       const { cx, cy } = toCanvasCoords(e.clientX, e.clientY);
       const dxNorm = (cx - mode.startCanvasX) / CANVAS_W;
       const dyNorm = (cy - mode.startCanvasY) / CANVAS_H;
-      const nx = Math.max(0.06, Math.min(0.94, mode.origX + dxNorm));
-      const ny = Math.max(0.04, Math.min(0.96, mode.origY + dyNorm));
+      const rawNx = Math.max(0.06, Math.min(0.94, mode.origX + dxNorm));
+      const rawNy = Math.max(0.04, Math.min(0.96, mode.origY + dyNorm));
+
+      // Magnetic center snap (especially helpful with alignment grid & fullscreen)
+      const SNAP_THRESHOLD = 0.026;
+      const snappedX = Math.abs(rawNx - 0.5) < SNAP_THRESHOLD;
+      const snappedY = Math.abs(rawNy - 0.5) < SNAP_THRESHOLD;
+      const nx = snappedX ? 0.5 : rawNx;
+      const ny = snappedY ? 0.5 : rawNy;
+
+      setSnapGuide((prev) =>
+        prev.x === snappedX && prev.y === snappedY ? prev : { x: snappedX, y: snappedY }
+      );
+
       const target = mode.target;
       scheduleRafMove(() => {
         onMoveElement(target, nx, ny);
+      });
+    } else if (mode.type === 'scale-handle') {
+      const snapshot = mode;
+      const { cx, cy } = toCanvasCoords(e.clientX, e.clientY);
+      const dist = Math.max(16, Math.hypot(cx - snapshot.centerCanvasX, cy - snapshot.centerCanvasY));
+      const ratio = dist / snapshot.initialDist;
+      const maxScale = snapshot.target.kind === 'text' ? 2.2 : 1.8;
+      const nextScale = Number(
+        Math.max(0.6, Math.min(maxScale, snapshot.initialScale * ratio)).toFixed(2)
+      );
+      scheduleRafMove(() => {
+        if (onSetElementScale) {
+          onSetElementScale(snapshot.target, nextScale);
+        } else {
+          const delta = nextScale - getCurrentElementScale(snapshot.target);
+          if (Math.abs(delta) >= 0.02) onResizeElement(snapshot.target, delta);
+        }
       });
     } else if (mode.type === 'media') {
       const box = containerRef.current?.getBoundingClientRect();
@@ -407,6 +469,17 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     flushOrCancelRafMove(true);
+    setSnapGuide({ x: false, y: false });
+    const down = pointerDownInfo.current;
+    if (
+      isFullscreen &&
+      down?.wasEmptyTap &&
+      activePointers.current.size <= 1 &&
+      Math.hypot(e.clientX - down.x, e.clientY - down.y) < 6
+    ) {
+      onFullscreenTap?.();
+    }
+    pointerDownInfo.current = null;
     activePointers.current.delete(e.pointerId);
     if (
       activePointers.current.size < 2 &&
@@ -419,7 +492,6 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (isFullscreen) return;
     if (selectedElement && !hideOverlays) {
       e.preventDefault();
       const step = e.deltaY < 0 ? 0.06 : -0.06;
@@ -439,7 +511,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   let overlayBgStyle: 'clean' | 'card' | null = null;
   let textStyleLabel = '';
 
-  if (!isFullscreen && !hideOverlays && selectedElement) {
+  if (!hideOverlays && selectedElement) {
     if (selectedElement.kind === 'overlay') {
       selectedRect = getOverlayRect(selectedElement.id, state);
       selectedLabel = ELEMENT_LABELS[selectedElement.id];
@@ -464,6 +536,122 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
 
   const isTransparentMode = state.media.backgroundMode === 'transparent';
 
+  const renderContextualToolbarContent = () => {
+    if (!selectedElement || !selectedRect) return null;
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Element identity + Scale controls */}
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="px-1.5 text-xs font-bold text-white truncate max-w-[125px]">
+            {selectedLabel}
+          </span>
+          <button
+            type="button"
+            onClick={() => onResizeElement(selectedElement, -0.1)}
+            title="Diminuir tamanho"
+            aria-label="Diminuir tamanho"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-zinc-900 text-white hover:border-white/30 active:scale-95 transition"
+          >
+            <Minus className="h-4 w-4" />
+          </button>
+          <span className="w-10 text-center font-mono-tabular text-xs font-bold text-white">
+            {Math.round(selectedScale * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() => onResizeElement(selectedElement, 0.1)}
+            title="Aumentar tamanho"
+            aria-label="Aumentar tamanho"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-zinc-900 text-white hover:border-white/30 active:scale-95 transition"
+          >
+            <Plus className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Unified [Fundo Limpo | Card Escuro] + Editar Texto/Dados + Ocultar */}
+        <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+          {selectedElement.kind === 'overlay' && overlayBgStyle !== null ? (
+            <div className="grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (onSetOverlayBgStyle) {
+                    onSetOverlayBgStyle(selectedElement.id, 'clean');
+                  } else if (overlayBgStyle !== 'clean') {
+                    onToggleElementStyle(selectedElement);
+                  }
+                }}
+                className={`h-8 rounded-lg px-2.5 text-xs font-semibold transition whitespace-nowrap ${
+                  overlayBgStyle === 'clean'
+                    ? 'bg-zinc-800 text-white'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                Fundo Limpo
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onSetOverlayBgStyle) {
+                    onSetOverlayBgStyle(selectedElement.id, 'card');
+                  } else if (overlayBgStyle !== 'card') {
+                    onToggleElementStyle(selectedElement);
+                  }
+                }}
+                className={`h-8 rounded-lg px-2.5 text-xs font-semibold transition whitespace-nowrap ${
+                  overlayBgStyle === 'card'
+                    ? 'bg-zinc-800 text-white'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                Card Escuro
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onToggleElementStyle(selectedElement)}
+              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/15 bg-zinc-900 px-3 text-xs font-semibold text-white hover:border-white/30 transition whitespace-nowrap"
+            >
+              <span>Estilo: {textStyleLabel}</span>
+            </button>
+          )}
+
+          {onEditElement && (
+            <button
+              type="button"
+              onClick={() => onEditElement(selectedElement)}
+              className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#DC2626] px-3 text-xs font-bold text-white hover:bg-[#B91C1C] transition whitespace-nowrap"
+            >
+              <Edit3 className="h-4 w-4 shrink-0" />
+              <span>{isFullscreen ? 'Editar Texto' : 'Editar Dados'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onHideElement(selectedElement)}
+            title="Ocultar elemento"
+            aria-label="Ocultar elemento"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-zinc-900 text-slate-200 hover:bg-[#DC2626] hover:text-white transition"
+          >
+            <EyeOff className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectElement(null)}
+            title="Fechar seleção"
+            aria-label="Fechar seleção"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-950 text-slate-300 hover:text-white transition"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="flex h-full w-full min-h-0 min-w-0 flex-col items-center justify-center gap-2">
       <div
@@ -483,10 +671,10 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
               : undefined
           }
           className={`relative aspect-[9/16] select-none overflow-hidden shadow-2xl shadow-black/70 touch-none ${
-            isFullscreen ? 'rounded-none sm:rounded-xl border-0' : 'rounded-2xl border border-white/10'
+            isFullscreen ? 'rounded-xl border border-white/10' : 'rounded-2xl border border-white/10'
           } ${isTransparentMode ? 'studio-checkerboard' : 'bg-[#09090B]'} ${
             fitSize ? '' : 'h-full w-auto max-w-full'
-          } ${isFullscreen ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'}`}
+          } cursor-grab active:cursor-grabbing`}
         >
           <canvas
             ref={canvasRef}
@@ -495,14 +683,24 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
             className="block h-full w-full pointer-events-none"
           />
 
-          {/* Instagram Reels Safe-Zone Guides (UI overlay only — never baked into PNG/MP4 exports) */}
-          {showInstagramGuides && !isFullscreen && (
+          {/* Alignment Grid + Instagram Reels Safe-Zone Guides (UI overlay only — never baked into exports) */}
+          {showInstagramGuides && (
             <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between">
-              <div className="h-[11%] w-full border-b border-dashed border-amber-400/75 bg-amber-500/10 px-3 pt-2 flex items-start justify-between">
-                <span className="rounded bg-black/55 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+              {/* Rule-of-thirds & center alignment grid */}
+              <div className="absolute inset-0">
+                <div className="absolute top-0 bottom-0 left-1/3 w-px bg-white/15" />
+                <div className="absolute top-0 bottom-0 left-2/3 w-px bg-white/15" />
+                <div className="absolute left-0 right-0 top-1/3 h-px bg-white/15" />
+                <div className="absolute left-0 right-0 top-2/3 h-px bg-white/15" />
+                <div className="absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-px border-l border-dashed border-cyan-400/55" />
+                <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-px border-t border-dashed border-cyan-400/55" />
+              </div>
+
+              <div className="relative h-[11%] w-full border-b border-dashed border-amber-400/75 bg-amber-500/10 px-3 pt-2 flex items-start justify-between">
+                <span className="rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
                   Topo Reels
                 </span>
-                <span className="rounded bg-black/55 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                <span className="rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
                   Câmera / Áudio
                 </span>
               </div>
@@ -517,8 +715,8 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
                 </div>
               </div>
 
-              <div className="h-[20%] w-full border-t border-dashed border-amber-400/75 bg-amber-500/12 px-3 py-2 flex flex-col justify-between">
-                <span className="inline-block w-fit rounded bg-black/55 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+              <div className="relative h-[20%] w-full border-t border-dashed border-amber-400/75 bg-amber-500/12 px-3 py-2 flex flex-col justify-between">
+                <span className="inline-block w-fit rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
                   Zona Legenda & Música (Evite cobrir)
                 </span>
                 <div className="space-y-1.5 opacity-65">
@@ -529,7 +727,15 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
             </div>
           )}
 
-          {/* Selected Element Highlight Frame (#DC2626) */}
+          {/* Magnetic Center Snap Active Crosshair Guides */}
+          {snapGuide.x && (
+            <div className="pointer-events-none absolute top-0 bottom-0 left-1/2 z-15 w-0.5 -translate-x-1/2 bg-cyan-400 shadow-[0_0_10px_rgba(34,211,238,0.95)]" />
+          )}
+          {snapGuide.y && (
+            <div className="pointer-events-none absolute left-0 right-0 top-1/2 z-15 h-0.5 -translate-y-1/2 bg-cyan-400 shadow-[0_0_10px_rgba(34,211,238,0.95)]" />
+          )}
+
+          {/* Selected Element Highlight Frame (#DC2626) + Interactive Corner Scale Handle */}
           {selectedRect && selectedElement && (
             <div
               className="pointer-events-none absolute z-20 rounded-xl border-2 border-[#DC2626] shadow-[0_0_0_1px_rgba(255,255,255,0.45)] will-change-transform"
@@ -543,128 +749,35 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
               <span className="absolute -top-1.5 -left-1.5 h-2.5 w-2.5 rounded-sm bg-[#DC2626] border border-white" />
               <span className="absolute -top-1.5 -right-1.5 h-2.5 w-2.5 rounded-sm bg-[#DC2626] border border-white" />
               <span className="absolute -bottom-1.5 -left-1.5 h-2.5 w-2.5 rounded-sm bg-[#DC2626] border border-white" />
-              <span className="absolute -bottom-1.5 -right-1.5 h-2.5 w-2.5 rounded-sm bg-[#DC2626] border border-white" />
+              <div
+                onPointerDown={(e) => handleScaleHandlePointerDown(selectedElement, selectedRect!, e)}
+                title="Arrastar para redimensionar"
+                className="pointer-events-auto absolute -bottom-2.5 -right-2.5 flex h-6 w-6 cursor-nwse-resize items-center justify-center rounded-full bg-[#DC2626] border-2 border-white shadow-lg touch-none"
+              >
+                <div className="h-2 w-2 rounded-xs bg-white/90" />
+              </div>
             </div>
           )}
         </div>
       </div>
 
-      {/* UNIFIED CONTEXTUAL FLOATING BAR (Single source for Position/Size/Style/Edit/Hide across Mobile & Desktop) */}
+      {/* UNIFIED CONTEXTUAL FLOATING BAR (Normal Mode) */}
       {!isFullscreen && !hideOverlays && !hideFloatingToolbar && selectedElement && selectedRect && (
         <div
           data-floating-toolbar="true"
           className="w-full max-w-[540px] shrink-0 rounded-2xl border border-[#DC2626]/50 bg-[#111114]/95 p-2 shadow-xl backdrop-blur-md"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            {/* Element identity + Scale controls */}
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="px-1.5 text-xs font-bold text-white truncate max-w-[120px]">
-                {selectedLabel}
-              </span>
-              <button
-                type="button"
-                onClick={() => onResizeElement(selectedElement, -0.1)}
-                title="Diminuir tamanho"
-                aria-label="Diminuir tamanho"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-900 text-zinc-100 hover:border-white/25 active:scale-95 transition"
-              >
-                <Minus className="h-4 w-4" />
-              </button>
-              <span className="w-10 text-center font-mono-tabular text-xs font-bold text-zinc-200">
-                {Math.round(selectedScale * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={() => onResizeElement(selectedElement, 0.1)}
-                title="Aumentar tamanho"
-                aria-label="Aumentar tamanho"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-900 text-zinc-100 hover:border-white/25 active:scale-95 transition"
-              >
-                <Plus className="h-4 w-4" />
-              </button>
-            </div>
+          {renderContextualToolbarContent()}
+        </div>
+      )}
 
-            {/* Unified [Fundo Limpo | Card Escuro] + Editar Dados + Ocultar */}
-            <div className="flex flex-wrap items-center gap-1.5 ml-auto">
-              {selectedElement.kind === 'overlay' && overlayBgStyle !== null ? (
-                <div className="grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (onSetOverlayBgStyle) {
-                        onSetOverlayBgStyle(selectedElement.id, 'clean');
-                      } else if (overlayBgStyle !== 'clean') {
-                        onToggleElementStyle(selectedElement);
-                      }
-                    }}
-                    className={`h-8 rounded-lg px-2.5 text-xs font-semibold transition whitespace-nowrap ${
-                      overlayBgStyle === 'clean'
-                        ? 'bg-zinc-800 text-white'
-                        : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    Fundo Limpo
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (onSetOverlayBgStyle) {
-                        onSetOverlayBgStyle(selectedElement.id, 'card');
-                      } else if (overlayBgStyle !== 'card') {
-                        onToggleElementStyle(selectedElement);
-                      }
-                    }}
-                    className={`h-8 rounded-lg px-2.5 text-xs font-semibold transition whitespace-nowrap ${
-                      overlayBgStyle === 'card'
-                        ? 'bg-zinc-800 text-white'
-                        : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    Card Escuro
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => onToggleElementStyle(selectedElement)}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/12 bg-zinc-900 px-3 text-xs font-semibold text-zinc-100 hover:border-white/25 transition whitespace-nowrap"
-                >
-                  <span>Estilo: {textStyleLabel}</span>
-                </button>
-              )}
-
-              {onEditElement && (
-                <button
-                  type="button"
-                  onClick={() => onEditElement(selectedElement)}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#DC2626] px-3 text-xs font-bold text-white hover:bg-[#B91C1C] transition whitespace-nowrap"
-                >
-                  <Edit3 className="h-4 w-4 shrink-0" />
-                  <span>Editar Dados</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => onHideElement(selectedElement)}
-                title="Ocultar elemento"
-                aria-label="Ocultar elemento"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-zinc-900 text-zinc-300 hover:bg-[#DC2626] hover:text-white transition"
-              >
-                <EyeOff className="h-4 w-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onSelectElement(null)}
-                title="Fechar seleção"
-                aria-label="Fechar seleção"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-950 text-zinc-400 hover:text-white transition"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
+      {/* FULLSCREEN STUDIO CONTEXTUAL BAR (Docked cleanly above floating time bar) */}
+      {isFullscreen && !hideOverlays && !hideFloatingToolbar && selectedElement && selectedRect && (
+        <div
+          data-floating-toolbar="true"
+          className="fixed bottom-[76px] left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-24px)] max-w-[540px] rounded-2xl border border-[#DC2626]/60 bg-[#111114]/92 p-2.5 shadow-2xl backdrop-blur-md"
+        >
+          {renderContextualToolbarContent()}
         </div>
       )}
     </div>

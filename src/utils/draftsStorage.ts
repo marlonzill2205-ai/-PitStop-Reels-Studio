@@ -170,6 +170,10 @@ export function hydrateStudioStateFromOffline(
       ...baseFallback.interviewHeadline,
       ...(rawState.interviewHeadline || {}),
     },
+    eventSummary: {
+      ...baseFallback.eventSummary,
+      ...(rawState.eventSummary || {}),
+    },
     freeTexts: Array.isArray(rawState.freeTexts) ? rawState.freeTexts : [],
     soundtrack: (() => {
       const merged = rawState.soundtrack

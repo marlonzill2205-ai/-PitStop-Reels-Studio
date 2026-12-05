@@ -1,4 +1,9 @@
-import type { RallyStage, TrackPoint } from '../types/studio';
+import type {
+  EventSummaryConfig,
+  EventSummaryStageItem,
+  RallyStage,
+  TrackPoint,
+} from '../types/studio';
 
 const EARTH_RADIUS_KM = 6371;
 
@@ -7,6 +12,7 @@ export interface ParsedKmlDocument {
   supportLocationName: string | null;
   supportLocationCoordsDms: string | null;
   stages: RallyStage[];
+  eventSummary: EventSummaryConfig;
 }
 
 export function formatDmsCoords(lat: number, lon: number): string {
@@ -27,7 +33,9 @@ export function extractStageCodeAndName(
   fallbackIndex: number
 ): { code: string; label: string } {
   const trimmed = rawName.trim();
-  const m = trimmed.match(/^(SS\s*\d+|PE\s*\d+|ES\s*\d+|E\s*\d+)\s*[—–\-:|]?\s*(.*)$/i);
+  const m = trimmed.match(
+    /^(SS\s*\d+|PE\s*\d+|ES\s*\d+|E\s*\d+)(?:\s*\/\s*(?:SS\s*\d+|PE\s*\d+|ES\s*\d+|E\s*\d+))*\s*[—–\-:|]?\s*(.*)$/i
+  );
   if (m) {
     const code = m[1].replace(/\s+/g, '').toUpperCase();
     const label = m[2].trim() || trimmed;
@@ -159,6 +167,135 @@ function parseKmlStageDetails(
   };
 }
 
+function compactStageCodesList(rawCodes: string[]): string {
+  const unique = Array.from(
+    new Set(rawCodes.map((c) => c.replace(/\s+/g, '').toUpperCase()).filter(Boolean))
+  );
+  if (unique.length <= 1) return unique[0] || '';
+  const firstMatch = unique[0].match(/^([A-Z]+)(\d+)$/);
+  if (!firstMatch) return unique.join('/');
+  const prefix = firstMatch[1];
+  const nums: string[] = [firstMatch[2]];
+  for (let i = 1; i < unique.length; i++) {
+    const m = unique[i].match(/^([A-Z]+)(\d+)$/);
+    if (m && m[1] === prefix) {
+      nums.push(m[2]);
+    } else {
+      return unique.join('/');
+    }
+  }
+  return `${prefix}${nums.join('/')}`;
+}
+
+function extractClockTimesList(rawText: string): string[] {
+  const found: string[] = [];
+  const regex = /\b(\d{1,2})\s*[:h]\s*(\d{2})\s*h?\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(rawText)) !== null) {
+    const hh = Number.parseInt(match[1], 10);
+    const mm = Number.parseInt(match[2], 10);
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+      const formatted = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+      if (!found.includes(formatted)) {
+        found.push(formatted);
+      }
+    }
+  }
+  return found;
+}
+
+export function recalculateEventSummaryTotals(
+  stages: EventSummaryStageItem[]
+): { totalStagesCount: number; totalTimedKm: number } {
+  const totalStagesCount = stages.reduce(
+    (sum, item) => sum + Math.max(1, Math.round(item.passCount || 1)),
+    0
+  );
+  const rawKm = stages.reduce(
+    (sum, item) =>
+      sum + Math.max(0, Number(item.distanceKm) || 0) * Math.max(1, Math.round(item.passCount || 1)),
+    0
+  );
+  return {
+    totalStagesCount,
+    totalTimedKm: Number(rawKm.toFixed(1)),
+  };
+}
+
+export function buildEventSummaryFromStages(
+  eventName: string | null | undefined,
+  stages: RallyStage[]
+): EventSummaryConfig {
+  const timedStages = stages.filter((s) => !s.isIgnoredByDefault);
+  const sourceStages = timedStages.length > 0 ? timedStages : stages;
+
+  const items: EventSummaryStageItem[] = sourceStages.map((st, idx) => {
+    const trimmedName = st.customName.trim();
+    const prefixMatch = trimmedName.match(
+      /^((?:SS|PE|ES|E)\s*\d+(?:\s*\/\s*(?:SS|PE|ES|E)\s*\d+)*)\s*[—–\-:|]?\s*(.*)$/i
+    );
+    const nameCodes = prefixMatch
+      ? prefixMatch[1]
+          .split('/')
+          .map((c) => c.replace(/\s+/g, '').toUpperCase())
+          .filter(Boolean)
+      : [];
+
+    const descSource = [st.description, st.scheduleLine].filter(Boolean).join(' ');
+    const descCodesMatches = descSource.match(/\b(?:SS|PE|ES)\s*\d+\b/gi) || [];
+    const descCodes = descCodesMatches.map((c) => c.replace(/\s+/g, '').toUpperCase());
+
+    const mergedCodes =
+      nameCodes.length > 1
+        ? nameCodes
+        : descCodes.length > nameCodes.length
+        ? descCodes
+        : nameCodes.length > 0
+        ? nameCodes
+        : [`SS${idx + 1}`];
+
+    const codeLabel = compactStageCodesList(mergedCodes) || `SS${idx + 1}`;
+    const cleanName =
+      (prefixMatch?.[2] || '').trim() ||
+      extractStageCodeAndName(trimmedName, idx).label ||
+      trimmedName ||
+      `Especial ${idx + 1}`;
+
+    const timesList = extractClockTimesList(descSource);
+    const timesText = timesList.join(' • ');
+
+    // Prefer explicit km parsed into officialLengthLine if valid, otherwise calculated km
+    const lenMatch = (st.officialLengthLine || '').match(/(\d+(?:[.,]\d+)?)\s*km/i);
+    const parsedKm = lenMatch ? Number.parseFloat(lenMatch[1].replace(',', '.')) : NaN;
+    const distanceKm =
+      Number.isFinite(parsedKm) && parsedKm > 0
+        ? Number(parsedKm.toFixed(1))
+        : Number((st.distanceKm || 0).toFixed(1));
+
+    const passCount = Math.max(1, nameCodes.length, descCodes.length, timesList.length);
+
+    return {
+      id: `sum-${st.id}`,
+      stageId: st.id,
+      codeLabel,
+      name: cleanName,
+      distanceKm,
+      timesText,
+      passCount,
+    };
+  });
+
+  const totals = recalculateEventSummaryTotals(items);
+  return {
+    eventName: (eventName || '').trim() || 'CAMPEONATO DE RALLY',
+    badgeLabel: 'CRONOGRAMA & ESPECIAIS',
+    showMiniTracks: true,
+    stages: items,
+    totalStagesCount: totals.totalStagesCount,
+    totalTimedKm: totals.totalTimedKm,
+  };
+}
+
 function extractDocumentName(doc: Document): string | null {
   const docEl = doc.getElementsByTagName('Document')[0];
   if (docEl) {
@@ -285,8 +422,16 @@ function buildTrackPoints(rawPts: Array<{ lat: number; lon: number; ele?: number
 }
 
 export function parseKmlDocument(kmlText: string): ParsedKmlDocument {
+  const cleanedRaw = kmlText.replace(/^\uFEFF/, '').trim();
   const parser = new DOMParser();
-  const doc = parser.parseFromString(kmlText, 'application/xml');
+  let doc = parser.parseFromString(cleanedRaw, 'application/xml');
+  if (doc.querySelector('parsererror')) {
+    const sanitized = cleanedRaw.replace(
+      /&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/gi,
+      '&amp;'
+    );
+    doc = parser.parseFromString(sanitized, 'application/xml');
+  }
   const parserError = doc.querySelector('parsererror');
   if (parserError) {
     throw new Error('Arquivo KML inválido ou mal formatado.');
@@ -397,12 +542,14 @@ export function parseKmlDocument(kmlText: string): ParsedKmlDocument {
 
   const firstStagePt = stages.find((s) => !s.isIgnoredByDefault)?.points[0] || stages[0]?.points[0];
   const fallbackDms = firstStagePt ? formatDmsCoords(firstStagePt.lat, firstStagePt.lon) : null;
+  const eventSummary = buildEventSummaryFromStages(documentName, stages);
 
   return {
     documentName,
     supportLocationName: supportInfo.name,
     supportLocationCoordsDms: supportInfo.coordsDms || fallbackDms,
     stages,
+    eventSummary,
   };
 }
 
@@ -500,3 +647,60 @@ export const SAMPLE_RALLY_KML = `<?xml version="1.0" encoding="UTF-8"?>
   </Document>
 </kml>
 `;
+
+export interface SuggestedTestTrack {
+  id: 'integracao-gfmix' | 'integracao-sicredi';
+  eventTitle: string;
+  eventSubtitle: string;
+  label: string;
+  shortTitle: string;
+  stageName: string;
+  distanceLabel: string;
+  scheduleSummary: string;
+  coordinates: string;
+}
+
+export const SUGGESTED_TEST_TRACKS: SuggestedTestTrack[] = [
+  {
+    id: 'integracao-gfmix',
+    eventTitle: '3º RALLY INTEGRAÇÃO',
+    eventSubtitle: 'Etapa Oficial · Erechim / RS',
+    label: '3º Rally Integração — SS1/SS3/SS5: GF MIX Concreto Usinado (9,6 km)',
+    shortTitle: 'SS1/SS3/SS5: GF MIX Concreto Usinado',
+    stageName: 'SS1/SS3/SS5: GF MIX Concreto Usinado',
+    distanceLabel: '9,6 km',
+    scheduleSummary: 'SS1 - 11:45h | SS3 - 13:40h | SS5 - 15:35h',
+    coordinates:
+      '-52.3603822,-27.5870201 -52.3592986,-27.5876881 -52.3580353,-27.5890717 -52.3563991,-27.5907357 -52.3546074,-27.5920764 -52.3530625,-27.5929988 -52.351186,-27.5931822 -52.3496204,-27.5945447 -52.3476517,-27.5959995 -52.3462502,-27.5978664 -52.3452524,-27.599112 -52.3436806,-27.598494 -52.341272,-27.5986366 -52.340071,-27.5980528 -52.3378179,-27.5984046 -52.3356132,-27.5989893 -52.3351304,-27.6004108 -52.3337785,-27.6017799 -52.3314718,-27.6030634 -52.3308116,-27.6047621 -52.3317235,-27.6062928 -52.334041,-27.6078044 -52.3349958,-27.6095347 -52.3357576,-27.6117118 -52.3373455,-27.6131854 -52.3373991,-27.6151058 -52.3363976,-27.6171843 -52.3359148,-27.6192091 -52.3377817,-27.6191141 -52.34026,-27.6195514 -52.3413758,-27.6200742 -52.3418264,-27.6184677 -52.3430173,-27.6165664 -52.3458712,-27.6154066 -52.3491542,-27.6153781 -52.3521583,-27.6156728 -52.3547741,-27.6159702 -52.3577997,-27.6161223 -52.3601815,-27.6166356 -52.3629495,-27.6177574 -52.3642477,-27.619383 -52.365217,-27.6217287 -52.3655657,-27.6222373',
+  },
+  {
+    id: 'integracao-sicredi',
+    eventTitle: '3º RALLY INTEGRAÇÃO',
+    eventSubtitle: 'Etapa Oficial · Erechim / RS',
+    label: '3º Rally Integração — SS2/SS4/SS6: SICREDI (17,9 km)',
+    shortTitle: 'SS2/SS4/SS6: SICREDI',
+    stageName: 'SS2/SS4/SS6: SICREDI',
+    distanceLabel: '17,9 km',
+    scheduleSummary: 'SS2 - 12:05h | SS4 - 14:00h | SS6 - 15:55h',
+    coordinates:
+      '-52.370883,-27.6332829 -52.3695428,-27.6337151 -52.3682125,-27.634176 -52.3675416,-27.6356474 -52.3659752,-27.6372798 -52.3639712,-27.6385217 -52.3630324,-27.6394032 -52.3629925,-27.6419788 -52.3629173,-27.6441315 -52.3631319,-27.6459705 -52.362161,-27.6474864 -52.3616245,-27.649677 -52.3606053,-27.6515254 -52.3590577,-27.6534423 -52.3585905,-27.6564523 -52.3580463,-27.6584492 -52.3601062,-27.6585252 -52.3621018,-27.657841 -52.3647196,-27.6573279 -52.3656316,-27.6579171 -52.365535,-27.6625544 -52.3654707,-27.6706502 -52.3675199,-27.6694055 -52.3705561,-27.6690824 -52.3729808,-27.6698806 -52.3754626,-27.6707888 -52.3784238,-27.6710358 -52.3808914,-27.6711498 -52.3822003,-27.6698956 -52.3839598,-27.6697246 -52.3856443,-27.6709788 -52.3880368,-27.6714634 -52.3900431,-27.6728031 -52.3919099,-27.6740383 -52.3934763,-27.6756156 -52.3948972,-27.6771224 -52.3966245,-27.6772459 -52.3991136,-27.6765618 -52.4011306,-27.6754977 -52.4028544,-27.674055 -52.404174,-27.6724493 -52.4064593,-27.6705204 -52.4083046,-27.6691902 -52.4101178,-27.6674798 -52.4100175,-27.6666761 -52.4093217,-27.665763 -52.4092788,-27.6636154 -52.4077124,-27.6624276 -52.4056846,-27.6618575 -52.4029488,-27.6624181 -52.4011571,-27.6617149 -52.3994726,-27.6610213 -52.3974127,-27.6606792 -52.3950845,-27.6606126 -52.3931426,-27.6612683 -52.39119,-27.6612113 -52.3898811,-27.6600425 -52.3881001,-27.6597004 -52.3878962,-27.658332 -52.3861367,-27.6574292 -52.3842806,-27.6569255 -52.383594,-27.6560418 -52.3822207,-27.6548159 -52.3806113,-27.6546353 -52.3781544,-27.655348 -52.3765048,-27.6562255 -52.3749008,-27.6565486 -52.3735114,-27.6563015 -52.3733934,-27.6551659 -52.3733129,-27.6532937 -52.3729374,-27.6515736 -52.3731469,-27.6490889 -52.374724,-27.648091 -52.375239,-27.6469695 -52.3741554,-27.6461522 -52.3741983,-27.6451353 -52.3744558,-27.6435196 -52.3744343,-27.6423316 -52.3734366,-27.6414097 -52.37334,-27.6399745 -52.3733507,-27.6396133',
+  },
+];
+
+export const RALLY_INTEGRACAO_TEST_KML = `<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name>3º RALLY INTEGRAÇÃO</name>
+    ${SUGGESTED_TEST_TRACKS.map(
+      (track) => `<Placemark>
+      <name>${track.stageName}</name>
+      <description><![CDATA[Extensão Oficial: ${track.distanceLabel} | ${track.scheduleSummary}]]></description>
+      <LineString>
+        <coordinates>${track.coordinates}</coordinates>
+      </LineString>
+    </Placemark>`
+    ).join('\n    ')}
+  </Document>
+</kml>
+`;
+
