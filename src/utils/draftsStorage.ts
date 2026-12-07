@@ -91,6 +91,17 @@ export async function serializeStudioStateForOffline(state: StudioState): Promis
     }
   }
 
+  let safeSplitScreen = state.splitScreen;
+  if (safeSplitScreen?.secondaryMedia?.src?.startsWith('blob:')) {
+    const secDataUrl = await urlToDataUrl(safeSplitScreen.secondaryMedia.src, 42 * 1024 * 1024);
+    safeSplitScreen = {
+      ...safeSplitScreen,
+      secondaryMedia: secDataUrl
+        ? { ...safeSplitScreen.secondaryMedia, src: secDataUrl }
+        : null,
+    };
+  }
+
   let safeSoundtrack = state.soundtrack;
   if (safeSoundtrack?.src?.startsWith('blob:')) {
     const audioDataUrl = await urlToDataUrl(safeSoundtrack.src, 18 * 1024 * 1024);
@@ -101,7 +112,11 @@ export async function serializeStudioStateForOffline(state: StudioState): Promis
 
   return {
     ...state,
-    clips: serializedClips.length > 0 ? serializedClips : state.clips.filter((c) => !c.src.startsWith('blob:')),
+    clips:
+      serializedClips.length > 0
+        ? serializedClips
+        : state.clips.filter((c) => !c.src.startsWith('blob:')),
+    splitScreen: safeSplitScreen,
     eventHeader: {
       ...state.eventHeader,
       logoSrc: safeLogo,
@@ -146,9 +161,30 @@ export function hydrateStudioStateFromOffline(
     });
   }
 
+  const mergedSplitScreen = (() => {
+    const baseSplit = baseFallback.splitScreen || {
+      mode: 'none' as const,
+      dividerGap: 6,
+      secondaryMedia: null,
+    };
+    if (!rawState.splitScreen) return baseSplit;
+    let sec = rawState.splitScreen.secondaryMedia || null;
+    if (sec?.src?.startsWith('data:video/')) {
+      const objUrl = dataUrlToObjectUrl(sec.src);
+      createdUrls.push(objUrl);
+      sec = { ...sec, src: objUrl };
+    }
+    return {
+      ...baseSplit,
+      ...rawState.splitScreen,
+      secondaryMedia: sec,
+    };
+  })();
+
   const state: StudioState = {
     ...baseFallback,
     ...rawState,
+    aspectRatio: rawState.aspectRatio || baseFallback.aspectRatio || '9:16',
     stages:
       Array.isArray(rawState.stages) && rawState.stages.length > 0
         ? rawState.stages
@@ -156,12 +192,25 @@ export function hydrateStudioStateFromOffline(
     clips: mergedClips,
     activeClipId: rawState.activeClipId || mergedClips[0]?.id || baseFallback.activeClipId,
     media: { ...baseFallback.media, ...(rawState.media || {}) },
+    splitScreen: mergedSplitScreen,
     overlays: mergedOverlays,
     minimap: { ...baseFallback.minimap, ...(rawState.minimap || {}) },
     stageStats: { ...baseFallback.stageStats, ...(rawState.stageStats || {}) },
     crewBadge: normalizeCrewBadge(rawState.crewBadge || baseFallback.crewBadge),
     eventHeader: { ...baseFallback.eventHeader, ...(rawState.eventHeader || {}) },
     eventWatermark: { ...baseFallback.eventWatermark, ...(rawState.eventWatermark || {}) },
+    sponsorBar: {
+      ...(baseFallback.sponsorBar || {
+        enabled: false,
+        logos: [],
+        position: 'bottom' as const,
+        mode: 'cutout' as const,
+        size: 1,
+        opacity: 0.9,
+        showBackdrop: true,
+      }),
+      ...(rawState.sponsorBar || {}),
+    },
     gpsLocation: { ...baseFallback.gpsLocation, ...(rawState.gpsLocation || {}) },
     stageSchedule: { ...baseFallback.stageSchedule, ...(rawState.stageSchedule || {}) },
     stageIntro: { ...baseFallback.stageIntro, ...(rawState.stageIntro || {}) },

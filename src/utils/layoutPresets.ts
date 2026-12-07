@@ -9,6 +9,7 @@ import type {
   OverlayTransform,
   StudioState,
 } from '../types/studio';
+import { clampStudioElementsToAspectRatio } from './canvasRenderer';
 
 export interface LayoutPresetDefinition {
   id: LayoutPresetId;
@@ -89,6 +90,10 @@ function baseHiddenExtras(prev: OverlayMap): Pick<
   | 'interviewHeadline'
   | 'eventWatermark'
   | 'eventSummary'
+  | 'hudFooter'
+  | 'hudSpeedometer'
+  | 'hudGForce'
+  | 'hudTimeDelta'
 > {
   const keys: Array<
     | 'gpsLocation'
@@ -97,6 +102,10 @@ function baseHiddenExtras(prev: OverlayMap): Pick<
     | 'broadcastBar'
     | 'interviewHeadline'
     | 'eventSummary'
+    | 'hudFooter'
+    | 'hudSpeedometer'
+    | 'hudGForce'
+    | 'hudTimeDelta'
   > = [
     'gpsLocation',
     'stageSchedule',
@@ -104,6 +113,10 @@ function baseHiddenExtras(prev: OverlayMap): Pick<
     'broadcastBar',
     'interviewHeadline',
     'eventSummary',
+    'hudFooter',
+    'hudSpeedometer',
+    'hudGForce',
+    'hudTimeDelta',
   ];
   const out = {} as Pick<
     OverlayMap,
@@ -114,6 +127,10 @@ function baseHiddenExtras(prev: OverlayMap): Pick<
     | 'interviewHeadline'
     | 'eventWatermark'
     | 'eventSummary'
+    | 'hudFooter'
+    | 'hudSpeedometer'
+    | 'hudGForce'
+    | 'hudTimeDelta'
   >;
   for (const k of keys) {
     out[k] = prev[k] ? { ...prev[k], visible: false } : makeOverlay(0.5, 0.48, 0.94, false, 'card', 'slide');
@@ -123,6 +140,13 @@ function baseHiddenExtras(prev: OverlayMap): Pick<
 }
 
 export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): StudioState {
+  const targetRatio = prev.aspectRatio || '9:16';
+  const rawPreset = buildLayoutPreset916(prev, presetId);
+  if (targetRatio === '9:16') return rawPreset;
+  return clampStudioElementsToAspectRatio({ ...rawPreset, aspectRatio: '9:16' }, targetRatio);
+}
+
+function buildLayoutPreset916(prev: StudioState, presetId: LayoutPresetId): StudioState {
   const extrasHidden = baseHiddenExtras(prev.overlays);
   const keepTiming = (id: OverlayId, next: OverlayTransform): OverlayTransform => ({
     ...next,
@@ -237,6 +261,7 @@ export function applyLayoutPreset(prev: StudioState, presetId: LayoutPresetId): 
       return {
         ...prev,
         overlays: {
+          ...extrasHidden,
           eventHeader: makeOverlay(0.5, 0.08, 0.88, false, 'card'),
           minimap: makeOverlay(0.74, 0.3, 0.95, false, 'clean', 'slide'),
           stageStats: makeOverlay(0.34, 0.58, 0.92, false, 'card'),

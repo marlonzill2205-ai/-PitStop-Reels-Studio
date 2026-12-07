@@ -1,12 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Edit3, EyeOff, Minus, Plus, X } from 'lucide-react';
+import { AlignCenterHorizontal, Edit3, EyeOff, Minus, Plus, X } from 'lucide-react';
 import type { OverlayId, OverlayRect, SelectedElement, StudioState } from '../types/studio';
 import {
-  CANVAS_H,
-  CANVAS_W,
-  PREVIEW_H,
-  PREVIEW_SCALE,
-  PREVIEW_W,
+  getCanvasDimensions,
   getFreeTextRect,
   getOverlayRect,
   renderStudioFrame,
@@ -28,6 +24,7 @@ interface CanvasPreviewProps {
   mediaVersion: number;
   logoEl: HTMLImageElement | null;
   watermarkEl?: HTMLCanvasElement | HTMLImageElement | null;
+  sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>;
   onSelectElement: (sel: SelectedElement) => void;
   onMoveElement: (sel: NonNullable<SelectedElement>, x: number, y: number) => void;
   onResizeElement: (sel: NonNullable<SelectedElement>, delta: number) => void;
@@ -38,6 +35,8 @@ interface CanvasPreviewProps {
   onEditElement?: (sel: NonNullable<SelectedElement>) => void;
   onPanClip: (clipId: string, panX: number, panY: number) => void;
   onZoomClip: (clipId: string, zoom: number) => void;
+  onPanSplitSecondary?: (panX: number, panY: number) => void;
+  onZoomSplitSecondary?: (zoom: number) => void;
   onFullscreenTap?: () => void;
 }
 
@@ -53,6 +52,10 @@ export const ELEMENT_LABELS: Record<OverlayId, string> = {
   stageIntro: 'Apresentação',
   broadcastBar: 'Barra TV',
   interviewHeadline: 'Manchete Entrevista',
+  hudFooter: 'Rodapé HUD',
+  hudSpeedometer: 'Velocímetro',
+  hudGForce: 'Força G',
+  hudTimeDelta: 'Tempo & Delta',
   eventWatermark: "Marca d'Água",
   eventSummary: 'Resumo da Prova',
 };
@@ -72,6 +75,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   mediaVersion,
   logoEl,
   watermarkEl = null,
+  sponsorCanvases,
   onSelectElement,
   onMoveElement,
   onResizeElement,
@@ -82,16 +86,41 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   onEditElement,
   onPanClip,
   onZoomClip,
+  onPanSplitSecondary,
+  onZoomSplitSecondary,
   onFullscreenTap,
 }) => {
+  const dims = getCanvasDimensions(state.aspectRatio);
+  const canvasW = dims.width;
+  const canvasH = dims.height;
+  const previewW = dims.previewW;
+  const previewH = dims.previewH;
+  const previewScale = dims.previewScale;
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const rectsRef = useRef<OverlayRect[]>([]);
   const [fitSize, setFitSize] = useState<{ width: number; height: number } | null>(null);
 
-  const latestRenderRef = useRef({ state, currentTime, mediaMap, logoEl, watermarkEl, hideOverlays });
-  latestRenderRef.current = { state, currentTime, mediaMap, logoEl, watermarkEl, hideOverlays };
+  const latestRenderRef = useRef({
+    state,
+    currentTime,
+    mediaMap,
+    logoEl,
+    watermarkEl,
+    sponsorCanvases,
+    hideOverlays,
+  });
+  latestRenderRef.current = {
+    state,
+    currentTime,
+    mediaMap,
+    logoEl,
+    watermarkEl,
+    sponsorCanvases,
+    hideOverlays,
+  };
 
   const activeClip =
     resolveClipAtTime(state.clips, currentTime)?.segment.clip || state.clips[0] || null;
@@ -150,13 +179,20 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       }
     | {
         type: 'media';
+        target: 'clip' | 'split-secondary';
         clipId: string;
         startClientX: number;
         startClientY: number;
         origPanX: number;
         origPanY: number;
       }
-    | { type: 'pinch-media'; clipId: string; initialDist: number; initialZoom: number }
+    | {
+        type: 'pinch-media';
+        target: 'clip' | 'split-secondary';
+        clipId: string;
+        initialDist: number;
+        initialZoom: number;
+      }
     | {
         type: 'pinch-element';
         target: NonNullable<SelectedElement>;
@@ -171,10 +207,12 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     const cur = latestRenderRef.current;
-    ctx.setTransform(PREVIEW_SCALE, 0, 0, PREVIEW_SCALE, 0, 0);
+    const d = getCanvasDimensions(cur.state.aspectRatio);
+    ctx.setTransform(d.previewScale, 0, 0, d.previewScale, 0, 0);
     const rects = renderStudioFrame(ctx, cur.state, tSec, null, cur.logoEl, {
       mediaMap: cur.mediaMap,
       watermarkCanvas: cur.watermarkEl,
+      sponsorCanvases: cur.sponsorCanvases,
       hideOverlays: cur.hideOverlays,
       previewMode: true,
       disableBgCache,
@@ -197,7 +235,17 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       ? playheadRef?.current ?? latestRenderRef.current.currentTime
       : latestRenderRef.current.currentTime;
     drawPreviewAt(tSec, isPlaying);
-  }, [state, mediaMap, mediaVersion, logoEl, watermarkEl, hideOverlays, isPlaying, playheadRef]);
+  }, [
+    state,
+    mediaMap,
+    mediaVersion,
+    logoEl,
+    watermarkEl,
+    sponsorCanvases,
+    hideOverlays,
+    isPlaying,
+    playheadRef,
+  ]);
 
   // Redraw on manual scrubbing / paused seeks (skipped during playback to avoid duplicate work)
   useEffect(() => {
@@ -226,8 +274,9 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     const computeSize = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const w = Math.max(120, Math.floor(Math.min(rect.width, (rect.height * 9) / 16)));
-      const h = Math.floor((w * 16) / 9);
+      const ratio = canvasW / canvasH;
+      const w = Math.max(120, Math.floor(Math.min(rect.width, rect.height * ratio)));
+      const h = Math.floor(w / ratio);
       setFitSize((prev) =>
         prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }
       );
@@ -237,18 +286,26 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     const observer = new ResizeObserver(computeSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [canvasW, canvasH]);
 
   const toCanvasCoords = (clientX: number, clientY: number) => {
     const el = containerRef.current;
     if (!el) return { cx: 0, cy: 0 };
     const box = el.getBoundingClientRect();
-    const scaleX = CANVAS_W / box.width;
-    const scaleY = CANVAS_H / box.height;
+    const scaleX = canvasW / box.width;
+    const scaleY = canvasH / box.height;
     return {
       cx: (clientX - box.left) * scaleX,
       cy: (clientY - box.top) * scaleY,
     };
+  };
+
+  const isPointInSplitSecondary = (cx: number, cy: number): boolean => {
+    const split = state.splitScreen;
+    if (!split || split.mode === 'none' || !split.secondaryMedia) return false;
+    if (split.mode === 'top-bottom') return cy >= canvasH / 2;
+    if (split.mode === 'left-right') return cx >= canvasW / 2;
+    return false;
   };
 
   const getCurrentElementScale = (sel: NonNullable<SelectedElement>): number => {
@@ -304,8 +361,24 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
         return;
       }
       if (state.media.backgroundMode !== 'transparent' && activeClip) {
+        const midClientX = (pts[0].x + pts[1].x) / 2;
+        const midClientY = (pts[0].y + pts[1].y) / 2;
+        const midCanvas = toCanvasCoords(midClientX, midClientY);
+        const hitSecondary = isPointInSplitSecondary(midCanvas.cx, midCanvas.cy);
+        const secMedia = state.splitScreen?.secondaryMedia;
+        if (hitSecondary && secMedia && onZoomSplitSecondary) {
+          dragMode.current = {
+            type: 'pinch-media',
+            target: 'split-secondary',
+            clipId: 'split-secondary',
+            initialDist: Math.max(dist, 1),
+            initialZoom: secMedia.zoom,
+          };
+          return;
+        }
         dragMode.current = {
           type: 'pinch-media',
+          target: 'clip',
           clipId: activeClip.id,
           initialDist: Math.max(dist, 1),
           initialZoom: activeClip.zoom,
@@ -368,8 +441,23 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       dragMode.current = { type: 'none' };
       return;
     }
+    const hitSecondary = isPointInSplitSecondary(cx, cy);
+    const secMedia = state.splitScreen?.secondaryMedia;
+    if (hitSecondary && secMedia && onPanSplitSecondary) {
+      dragMode.current = {
+        type: 'media',
+        target: 'split-secondary',
+        clipId: 'split-secondary',
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        origPanX: secMedia.panX,
+        origPanY: secMedia.panY,
+      };
+      return;
+    }
     dragMode.current = {
       type: 'media',
+      target: 'clip',
       clipId: activeClip.id,
       startClientX: e.clientX,
       startClientY: e.clientY,
@@ -405,9 +493,13 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       if (dragMode.current.type === 'pinch-media') {
         const snapshot = dragMode.current;
         const ratio = dist / snapshot.initialDist;
-        const nextZoom = Math.max(1, Math.min(3, snapshot.initialZoom * ratio));
+        const nextZoom = Number(Math.max(1, Math.min(3, snapshot.initialZoom * ratio)).toFixed(2));
         scheduleRafMove(() => {
-          onZoomClip(snapshot.clipId, Number(nextZoom.toFixed(2)));
+          if (snapshot.target === 'split-secondary' && onZoomSplitSecondary) {
+            onZoomSplitSecondary(nextZoom);
+          } else {
+            onZoomClip(snapshot.clipId, nextZoom);
+          }
         });
         return;
       }
@@ -416,8 +508,8 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     const mode = dragMode.current;
     if (mode.type === 'element') {
       const { cx, cy } = toCanvasCoords(e.clientX, e.clientY);
-      const dxNorm = (cx - mode.startCanvasX) / CANVAS_W;
-      const dyNorm = (cy - mode.startCanvasY) / CANVAS_H;
+      const dxNorm = (cx - mode.startCanvasX) / canvasW;
+      const dyNorm = (cy - mode.startCanvasY) / canvasH;
       const rawNx = Math.max(0.06, Math.min(0.94, mode.origX + dxNorm));
       const rawNy = Math.max(0.04, Math.min(0.96, mode.origY + dyNorm));
 
@@ -461,8 +553,13 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
       const nextX = Math.max(-1.25, Math.min(1.25, mode.origPanX + dx));
       const nextY = Math.max(-1.25, Math.min(1.25, mode.origPanY + dy));
       const clipId = mode.clipId;
+      const mediaTarget = mode.target;
       scheduleRafMove(() => {
-        onPanClip(clipId, nextX, nextY);
+        if (mediaTarget === 'split-secondary' && onPanSplitSecondary) {
+          onPanSplitSecondary(nextX, nextY);
+        } else {
+          onPanClip(clipId, nextX, nextY);
+        }
       });
     }
   };
@@ -500,7 +597,14 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     }
     if (state.media.backgroundMode === 'transparent' || !activeClip) return;
     e.preventDefault();
+    const { cx, cy } = toCanvasCoords(e.clientX, e.clientY);
     const step = e.deltaY < 0 ? 0.08 : -0.08;
+    const secMedia = state.splitScreen?.secondaryMedia;
+    if (isPointInSplitSecondary(cx, cy) && secMedia && onZoomSplitSecondary) {
+      const nextZoom = Math.max(1, Math.min(3, secMedia.zoom + step));
+      onZoomSplitSecondary(Number(nextZoom.toFixed(2)));
+      return;
+    }
     const nextZoom = Math.max(1, Math.min(3, activeClip.zoom + step));
     onZoomClip(activeClip.id, Number(nextZoom.toFixed(2)));
   };
@@ -521,7 +625,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     } else {
       const txt = state.freeTexts.find((t) => t.id === selectedElement.id);
       if (txt) {
-        selectedRect = getFreeTextRect(txt);
+        selectedRect = getFreeTextRect(txt, state.aspectRatio);
         selectedLabel = txt.text.trim() ? txt.text.slice(0, 16) : 'Texto Livre';
         selectedScale = txt.scale;
         textStyleLabel =
@@ -587,7 +691,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
-                Fundo Limpo
+                Transparente
               </button>
               <button
                 type="button"
@@ -630,6 +734,22 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
 
           <button
             type="button"
+            onClick={() => {
+              const curY =
+                selectedElement.kind === 'overlay'
+                  ? state.overlays[selectedElement.id].y
+                  : state.freeTexts.find((t) => t.id === selectedElement.id)?.y ?? 0.5;
+              onMoveElement(selectedElement, 0.5, curY);
+            }}
+            title="Centralizar na tela"
+            aria-label="Centralizar na tela"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-zinc-900 text-slate-200 hover:border-white/30 hover:text-white transition"
+          >
+            <AlignCenterHorizontal className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => onHideElement(selectedElement)}
             title="Ocultar elemento"
             aria-label="Ocultar elemento"
@@ -668,9 +788,9 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
           style={
             fitSize
               ? { width: `${fitSize.width}px`, height: `${fitSize.height}px` }
-              : undefined
+              : { aspectRatio: dims.cssAspect }
           }
-          className={`relative aspect-[9/16] select-none overflow-hidden shadow-2xl shadow-black/70 touch-none ${
+          className={`relative select-none overflow-hidden shadow-2xl shadow-black/70 touch-none ${
             isFullscreen ? 'rounded-xl border border-white/10' : 'rounded-2xl border border-white/10'
           } ${isTransparentMode ? 'studio-checkerboard' : 'bg-[#09090B]'} ${
             fitSize ? '' : 'h-full w-auto max-w-full'
@@ -678,12 +798,12 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
         >
           <canvas
             ref={canvasRef}
-            width={PREVIEW_W}
-            height={PREVIEW_H}
+            width={previewW}
+            height={previewH}
             className="block h-full w-full pointer-events-none"
           />
 
-          {/* Alignment Grid + Instagram Reels Safe-Zone Guides (UI overlay only — never baked into exports) */}
+          {/* Alignment Grid + Instagram Format-Aware Safe-Zone Guides (UI overlay only — never baked into exports) */}
           {showInstagramGuides && (
             <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between">
               {/* Rule-of-thirds & center alignment grid */}
@@ -696,34 +816,52 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
                 <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-px border-t border-dashed border-cyan-400/55" />
               </div>
 
-              <div className="relative h-[11%] w-full border-b border-dashed border-amber-400/75 bg-amber-500/10 px-3 pt-2 flex items-start justify-between">
-                <span className="rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-                  Topo Reels
-                </span>
-                <span className="rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-                  Câmera / Áudio
-                </span>
-              </div>
+              {dims.id === '9:16' ? (
+                <>
+                  <div className="relative h-[11%] w-full border-b border-dashed border-amber-400/75 bg-amber-500/10 px-3 pt-2 flex items-start justify-between">
+                    <span className="rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                      Topo Reels
+                    </span>
+                    <span className="rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                      Câmera / Áudio
+                    </span>
+                  </div>
 
-              <div className="relative flex-1 mx-[4.5%] border-x border-dashed border-amber-400/35">
-                <div className="absolute right-0 bottom-[6%] flex flex-col items-center gap-2.5 rounded-lg border border-dashed border-amber-400/75 bg-amber-500/12 px-1.5 py-2.5">
-                  <div className="h-4 w-4 rounded-full border border-amber-300/80" />
-                  <div className="h-4 w-4 rounded-full border border-amber-300/80" />
-                  <div className="h-4 w-4 rounded-full border border-amber-300/80" />
-                  <div className="h-3.5 w-3.5 rounded border border-amber-300/80" />
-                  <span className="text-[9px] font-semibold text-amber-200">Ações</span>
-                </div>
-              </div>
+                  <div className="relative flex-1 mx-[4.5%] border-x border-dashed border-amber-400/35">
+                    <div className="absolute right-0 bottom-[6%] flex flex-col items-center gap-2.5 rounded-lg border border-dashed border-amber-400/75 bg-amber-500/12 px-1.5 py-2.5">
+                      <div className="h-4 w-4 rounded-full border border-amber-300/80" />
+                      <div className="h-4 w-4 rounded-full border border-amber-300/80" />
+                      <div className="h-4 w-4 rounded-full border border-amber-300/80" />
+                      <div className="h-3.5 w-3.5 rounded border border-amber-300/80" />
+                      <span className="text-[9px] font-semibold text-amber-200">Ações</span>
+                    </div>
+                  </div>
 
-              <div className="relative h-[20%] w-full border-t border-dashed border-amber-400/75 bg-amber-500/12 px-3 py-2 flex flex-col justify-between">
-                <span className="inline-block w-fit rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-                  Zona Legenda & Música (Evite cobrir)
-                </span>
-                <div className="space-y-1.5 opacity-65">
-                  <div className="h-2.5 w-28 rounded bg-amber-300/45" />
-                  <div className="h-2 w-44 rounded bg-amber-300/35" />
+                  <div className="relative h-[20%] w-full border-t border-dashed border-amber-400/75 bg-amber-500/12 px-3 py-2 flex flex-col justify-between">
+                    <span className="inline-block w-fit rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                      Zona Legenda & Música (Evite cobrir)
+                    </span>
+                    <div className="space-y-1.5 opacity-65">
+                      <div className="h-2.5 w-28 rounded bg-amber-300/45" />
+                      <div className="h-2 w-44 rounded bg-amber-300/35" />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="relative flex-1 m-[4.5%] rounded-xl border border-dashed border-amber-400/70 bg-amber-500/[0.04] p-2.5 flex flex-col justify-between">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="rounded bg-black/70 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                      Margem Segura Feed ({dims.shortLabel})
+                    </span>
+                    <span className="rounded bg-black/70 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                      {dims.id === '4:5' ? '1080×1350' : '1080×1080'}
+                    </span>
+                  </div>
+                  <span className="w-fit rounded bg-black/70 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                    Carrossel / Feed Instagram (sem corte nas bordas)
+                  </span>
                 </div>
-              </div>
+              )}
             </div>
           )}
 
@@ -740,10 +878,10 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
             <div
               className="pointer-events-none absolute z-20 rounded-xl border-2 border-[#DC2626] shadow-[0_0_0_1px_rgba(255,255,255,0.45)] will-change-transform"
               style={{
-                left: `${(selectedRect.x / CANVAS_W) * 100}%`,
-                top: `${(selectedRect.y / CANVAS_H) * 100}%`,
-                width: `${(selectedRect.width / CANVAS_W) * 100}%`,
-                height: `${(selectedRect.height / CANVAS_H) * 100}%`,
+                left: `${(selectedRect.x / canvasW) * 100}%`,
+                top: `${(selectedRect.y / canvasH) * 100}%`,
+                width: `${(selectedRect.width / canvasW) * 100}%`,
+                height: `${(selectedRect.height / canvasH) * 100}%`,
               }}
             >
               <span className="absolute -top-1.5 -left-1.5 h-2.5 w-2.5 rounded-sm bg-[#DC2626] border border-white" />

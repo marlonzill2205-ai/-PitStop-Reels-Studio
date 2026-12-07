@@ -1,4 +1,5 @@
 import type {
+  AspectRatioId,
   CarBrandId,
   CrewBadgeVisualStyle,
   CrewDisplayMode,
@@ -18,6 +19,12 @@ import type {
 } from '../types/studio';
 import { applyCanvasColorGrade, buildMediaCssFilter } from './canvasFilters';
 import { calculateAvgSpeedKmh, extractStageCodeAndName } from './kmlParser';
+import {
+  formatTelemetryClock,
+  resolveActiveTelemetryTrack,
+  resolveTelemetryTimeSec,
+  sampleTelemetryAtTime,
+} from './telemetryParser';
 import { getTotalTimelineDuration, resolveClipAtTime } from './timeline';
 
 export const CANVAS_W = 1080;
@@ -26,43 +33,110 @@ export const PREVIEW_SCALE = 0.5;
 export const PREVIEW_W = CANVAS_W * PREVIEW_SCALE;
 export const PREVIEW_H = CANVAS_H * PREVIEW_SCALE;
 
+export interface AspectRatioMeta {
+  id: AspectRatioId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  width: number;
+  height: number;
+  previewScale: number;
+  previewW: number;
+  previewH: number;
+  cssAspect: string;
+}
+
+export const ASPECT_RATIO_OPTIONS: AspectRatioMeta[] = [
+  {
+    id: '9:16',
+    label: 'Stories / Reels',
+    shortLabel: '9:16',
+    description: '1080×1920 Vertical',
+    width: 1080,
+    height: 1920,
+    previewScale: 0.5,
+    previewW: 540,
+    previewH: 960,
+    cssAspect: '9 / 16',
+  },
+  {
+    id: '4:5',
+    label: 'Feed Retrato',
+    shortLabel: '4:5',
+    description: '1080×1350 Ideal Fotos',
+    width: 1080,
+    height: 1350,
+    previewScale: 0.5,
+    previewW: 540,
+    previewH: 675,
+    cssAspect: '4 / 5',
+  },
+  {
+    id: '1:1',
+    label: 'Feed Quadrado',
+    shortLabel: '1:1',
+    description: '1080×1080 Carrossel',
+    width: 1080,
+    height: 1080,
+    previewScale: 0.5,
+    previewW: 540,
+    previewH: 540,
+    cssAspect: '1 / 1',
+  },
+];
+
+export function getCanvasDimensions(aspectRatio?: AspectRatioId): AspectRatioMeta {
+  return (
+    ASPECT_RATIO_OPTIONS.find((opt) => opt.id === aspectRatio) || ASPECT_RATIO_OPTIONS[0]
+  );
+}
+
 export interface RenderFrameOptions {
   backgroundOverride?: 'transparent' | '#00B140' | '#000000';
   mediaMap?: Map<string, HTMLImageElement | HTMLVideoElement>;
   watermarkCanvas?: HTMLCanvasElement | HTMLImageElement | null;
+  sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>;
   hideOverlays?: boolean;
   disableBgCache?: boolean;
   previewMode?: boolean;
 }
 
 let cachedMediaCanvas: HTMLCanvasElement | null = null;
-function getMediaBufferCanvas(): HTMLCanvasElement {
+function getMediaBufferCanvas(w: number, h: number): HTMLCanvasElement {
   if (!cachedMediaCanvas) {
     cachedMediaCanvas = document.createElement('canvas');
-    cachedMediaCanvas.width = CANVAS_W;
-    cachedMediaCanvas.height = CANVAS_H;
+  }
+  if (cachedMediaCanvas.width !== w || cachedMediaCanvas.height !== h) {
+    cachedMediaCanvas.width = w;
+    cachedMediaCanvas.height = h;
   }
   return cachedMediaCanvas;
 }
 
 let cachedBgCompositeCanvas: HTMLCanvasElement | null = null;
 let cachedBgCompositeKey = '';
-function getBgCompositeCanvas(): HTMLCanvasElement {
+function getBgCompositeCanvas(w: number, h: number): HTMLCanvasElement {
   if (!cachedBgCompositeCanvas) {
     cachedBgCompositeCanvas = document.createElement('canvas');
-    cachedBgCompositeCanvas.width = CANVAS_W;
-    cachedBgCompositeCanvas.height = CANVAS_H;
+  }
+  if (cachedBgCompositeCanvas.width !== w || cachedBgCompositeCanvas.height !== h) {
+    cachedBgCompositeCanvas.width = w;
+    cachedBgCompositeCanvas.height = h;
+    cachedBgCompositeKey = '';
   }
   return cachedBgCompositeCanvas;
 }
 
 let cachedPreviewBgCanvas: HTMLCanvasElement | null = null;
 let cachedPreviewBgKey = '';
-function getPreviewBgCompositeCanvas(): HTMLCanvasElement {
+function getPreviewBgCompositeCanvas(pw: number, ph: number): HTMLCanvasElement {
   if (!cachedPreviewBgCanvas) {
     cachedPreviewBgCanvas = document.createElement('canvas');
-    cachedPreviewBgCanvas.width = PREVIEW_W;
-    cachedPreviewBgCanvas.height = PREVIEW_H;
+  }
+  if (cachedPreviewBgCanvas.width !== pw || cachedPreviewBgCanvas.height !== ph) {
+    cachedPreviewBgCanvas.width = pw;
+    cachedPreviewBgCanvas.height = ph;
+    cachedPreviewBgKey = '';
   }
   return cachedPreviewBgCanvas;
 }
@@ -1811,13 +1885,21 @@ function getFreeTextMetrics(
   };
 }
 
+interface MediaViewport {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 function drawClipMediaToContext(
   targetCtx: CanvasRenderingContext2D,
   mediaObj: HTMLImageElement | HTMLVideoElement,
-  clip: TimelineClip,
+  clip: Pick<TimelineClip, 'type' | 'kenBurns' | 'zoom' | 'panX' | 'panY'>,
   clipProgress: number,
   alpha = 1,
-  extra?: { offsetX?: number; offsetY?: number; extraZoom?: number }
+  extra?: { offsetX?: number; offsetY?: number; extraZoom?: number },
+  viewport: MediaViewport = { x: 0, y: 0, w: CANVAS_W, h: CANVAS_H }
 ) {
   const srcW =
     mediaObj instanceof HTMLVideoElement ? mediaObj.videoWidth : mediaObj.naturalWidth;
@@ -1825,7 +1907,7 @@ function drawClipMediaToContext(
     mediaObj instanceof HTMLVideoElement ? mediaObj.videoHeight : mediaObj.naturalHeight;
   if (srcW <= 0 || srcH <= 0) return;
 
-  const baseScale = Math.max(CANVAS_W / srcW, CANVAS_H / srcH);
+  const baseScale = Math.max(viewport.w / srcW, viewport.h / srcH);
   const kbMultiplier =
     clip.type === 'image' && clip.kenBurns ? 1 + 0.12 * clipProgress : 1;
   const totalZoom = clamp(clip.zoom, 1, 3) * kbMultiplier * (extra?.extraZoom ?? 1);
@@ -1833,16 +1915,21 @@ function drawClipMediaToContext(
   const drawW = srcW * baseScale * totalZoom;
   const drawH = srcH * baseScale * totalZoom;
 
-  const extraW = Math.max(0, (drawW - CANVAS_W) / 2);
-  const extraH = Math.max(0, (drawH - CANVAS_H) / 2);
+  const extraW = Math.max(0, (drawW - viewport.w) / 2);
+  const extraH = Math.max(0, (drawH - viewport.h) / 2);
 
-  const maxPanX = Math.max(extraW, CANVAS_W * 0.25 * (totalZoom - 1 + 0.25));
-  const maxPanY = Math.max(extraH, CANVAS_H * 0.25 * (totalZoom - 1 + 0.25));
+  const maxPanX = Math.max(extraW, viewport.w * 0.25 * (totalZoom - 1 + 0.25));
+  const maxPanY = Math.max(extraH, viewport.h * 0.25 * (totalZoom - 1 + 0.25));
 
-  const drawX = (CANVAS_W - drawW) / 2 + clip.panX * maxPanX + (extra?.offsetX ?? 0);
-  const drawY = (CANVAS_H - drawH) / 2 + clip.panY * maxPanY + (extra?.offsetY ?? 0);
+  const drawX =
+    viewport.x + (viewport.w - drawW) / 2 + clip.panX * maxPanX + (extra?.offsetX ?? 0);
+  const drawY =
+    viewport.y + (viewport.h - drawH) / 2 + clip.panY * maxPanY + (extra?.offsetY ?? 0);
 
   targetCtx.save();
+  targetCtx.beginPath();
+  targetCtx.rect(viewport.x, viewport.y, viewport.w, viewport.h);
+  targetCtx.clip();
   targetCtx.globalAlpha = clamp(alpha, 0, 1);
   targetCtx.drawImage(mediaObj, drawX, drawY, drawW, drawH);
   targetCtx.restore();
@@ -1860,6 +1947,13 @@ export function renderStudioFrame(
   logoEl: HTMLImageElement | null,
   options?: RenderFrameOptions
 ): OverlayRect[] {
+  const dims = getCanvasDimensions(state.aspectRatio);
+  const canvasW = dims.width;
+  const canvasH = dims.height;
+  const previewW = dims.previewW;
+  const previewH = dims.previewH;
+  const previewScale = dims.previewScale;
+
   const duration = Math.max(getTotalTimelineDuration(state), 0.1);
   const progress = clamp(currentTimeSec / duration, 0, 1);
 
@@ -1871,10 +1965,10 @@ export function renderStudioFrame(
   // 1. Background Clear / Base + Cached Media & Filter Pass (for 60 FPS mobile dragging)
   ctx.save();
   if (isTransparentPreview) {
-    ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+    ctx.clearRect(0, 0, canvasW, canvasH);
   } else if (isSolidVideoOverlay && bgOverride) {
     ctx.fillStyle = bgOverride;
-    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+    ctx.fillRect(0, 0, canvasW, canvasH);
   } else {
     const resolved = resolveClipAtTime(state.clips, currentTimeSec);
     const filterId = state.media.visualFilter || 'original';
@@ -1887,6 +1981,25 @@ export function renderStudioFrame(
     );
     const isPreviewMode = Boolean(options?.previewMode);
     const needsIsolatedGrade = !isPreviewMode && filterId !== 'original' && intensity > 0.005;
+
+    const splitCfg = state.splitScreen;
+    const splitMode = splitCfg?.mode || 'none';
+    const splitGap = splitMode === 'none' ? 0 : Math.max(0, splitCfg?.dividerGap ?? 6);
+    const secondaryCfg = splitCfg?.secondaryMedia || null;
+    const secondaryMediaEl =
+      splitMode !== 'none' ? options?.mediaMap?.get('split-secondary') : undefined;
+
+    let vpA: MediaViewport = { x: 0, y: 0, w: canvasW, h: canvasH };
+    let vpB: MediaViewport | null = null;
+    if (splitMode === 'top-bottom') {
+      const halfH = Math.floor((canvasH - splitGap) / 2);
+      vpA = { x: 0, y: 0, w: canvasW, h: halfH };
+      vpB = { x: 0, y: halfH + splitGap, w: canvasW, h: canvasH - (halfH + splitGap) };
+    } else if (splitMode === 'left-right') {
+      const halfW = Math.floor((canvasW - splitGap) / 2);
+      vpA = { x: 0, y: 0, w: halfW, h: canvasH };
+      vpB = { x: halfW + splitGap, y: 0, w: canvasW - (halfW + splitGap), h: canvasH };
+    }
 
     const getMediaSignature = (m: HTMLImageElement | HTMLVideoElement | null | undefined) => {
       if (!m) return 'none';
@@ -1913,6 +2026,15 @@ export function renderStudioFrame(
     const canUseBgCache = !options?.disableBgCache && typeof document !== 'undefined';
     let bgKey = '';
     if (canUseBgCache) {
+      const splitSig =
+        splitMode === 'none'
+          ? 'single'
+          : `${splitMode}:${splitGap}:${secondaryCfg?.src || 'empty'}:${
+              secondaryCfg ? secondaryCfg.panX.toFixed(4) : '0'
+            }:${secondaryCfg ? secondaryCfg.panY.toFixed(4) : '0'}:${
+              secondaryCfg ? secondaryCfg.zoom.toFixed(4) : '1'
+            }:${getMediaSignature(secondaryMediaEl)}`;
+
       if (resolved) {
         const c = resolved.segment.clip;
         const trSig =
@@ -1924,6 +2046,8 @@ export function renderStudioFrame(
         const kbSig = c.type === 'image' && c.kenBurns ? localProg.toFixed(4) : '0';
         bgKey = [
           isPreviewMode ? 'p' : 'f',
+          `${canvasW}x${canvasH}`,
+          splitSig,
           c.id,
           c.panX.toFixed(4),
           c.panY.toFixed(4),
@@ -1938,7 +2062,7 @@ export function renderStudioFrame(
           state.media.vignette.toFixed(3),
         ].join('|');
       } else {
-        bgKey = `${isPreviewMode ? 'p' : 'f'}|fallback|${getMediaSignature(
+        bgKey = `${isPreviewMode ? 'p' : 'f'}|${canvasW}x${canvasH}|${splitSig}|fallback|${getMediaSignature(
           mediaEl
         )}|${cssFilter}|${filterId}|${intensity.toFixed(2)}|${state.media.vignette.toFixed(3)}`;
       }
@@ -1948,59 +2072,88 @@ export function renderStudioFrame(
     const activeBgKey = isPreviewMode ? cachedPreviewBgKey : cachedBgCompositeKey;
 
     if (canUseBgCache && activeBgCanvas && activeBgKey === bgKey) {
-      ctx.drawImage(activeBgCanvas, 0, 0, CANVAS_W, CANVAS_H);
+      ctx.drawImage(activeBgCanvas, 0, 0, canvasW, canvasH);
     } else {
       const bgTargetCanvas = canUseBgCache
         ? isPreviewMode
-          ? getPreviewBgCompositeCanvas()
-          : getBgCompositeCanvas()
+          ? getPreviewBgCompositeCanvas(previewW, previewH)
+          : getBgCompositeCanvas(canvasW, canvasH)
         : null;
       const bgTargetCtx = bgTargetCanvas ? bgTargetCanvas.getContext('2d') : null;
       if (bgTargetCtx && isPreviewMode) {
-        bgTargetCtx.setTransform(PREVIEW_SCALE, 0, 0, PREVIEW_SCALE, 0, 0);
+        bgTargetCtx.setTransform(previewScale, 0, 0, previewScale, 0, 0);
       }
       const targetCtx = bgTargetCtx ?? ctx;
 
       targetCtx.save();
       targetCtx.fillStyle = '#09090B';
-      targetCtx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+      targetCtx.fillRect(0, 0, canvasW, canvasH);
 
-      if (resolved) {
-        const { segment, prevSegment, transitionType, transitionProgress, flashAlpha } = resolved;
-        const curClip = segment.clip;
-        // In preview mode or when no multi-pass color grade is needed, draw directly with GPU ctx.filter (0 offscreen blits)
-        const bufCanvas = needsIsolatedGrade ? getMediaBufferCanvas() : null;
-        const bctx = bufCanvas ? bufCanvas.getContext('2d') : targetCtx;
+      const bufCanvas = needsIsolatedGrade ? getMediaBufferCanvas(canvasW, canvasH) : null;
+      const bctx = bufCanvas ? bufCanvas.getContext('2d') : targetCtx;
 
-        if (bctx) {
-          bctx.save();
-          if (bufCanvas) {
-            bctx.fillStyle = '#09090B';
-            bctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-          }
-          if ('filter' in bctx) {
-            bctx.filter = cssFilter;
-          }
+      if (bctx) {
+        bctx.save();
+        if (bufCanvas) {
+          bctx.fillStyle = '#09090B';
+          bctx.fillRect(0, 0, canvasW, canvasH);
+        }
+        if ('filter' in bctx) {
+          bctx.filter = cssFilter;
+        }
+
+        // Primary Region A (Timeline clip + transitions)
+        if (resolved) {
+          const { segment, prevSegment, transitionType, transitionProgress } = resolved;
+          const curClip = segment.clip;
 
           if (transitionType === 'whip-pan') {
             const e = easeInOutCubic(transitionProgress);
             const blurPeak = Math.sin(transitionProgress * Math.PI);
             if (prevSegment && prevMedia) {
-              const outX = -e * CANVAS_W;
-              drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, 1, { offsetX: outX });
+              const outX = -e * vpA.w;
+              drawClipMediaToContext(
+                bctx,
+                prevMedia,
+                prevSegment.clip,
+                1,
+                1,
+                { offsetX: outX },
+                vpA
+              );
               if (blurPeak > 0.08) {
-                drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, 0.35 * blurPeak, {
-                  offsetX: outX - 38 * blurPeak,
-                });
+                drawClipMediaToContext(
+                  bctx,
+                  prevMedia,
+                  prevSegment.clip,
+                  1,
+                  0.35 * blurPeak,
+                  { offsetX: outX - 38 * blurPeak },
+                  vpA
+                );
               }
             }
             if (curMedia) {
-              const inX = (1 - e) * CANVAS_W;
-              drawClipMediaToContext(bctx, curMedia, curClip, localProg, 1, { offsetX: inX });
+              const inX = (1 - e) * vpA.w;
+              drawClipMediaToContext(
+                bctx,
+                curMedia,
+                curClip,
+                localProg,
+                1,
+                { offsetX: inX },
+                vpA
+              );
               if (blurPeak > 0.08) {
-                drawClipMediaToContext(bctx, curMedia, curClip, localProg, 0.35 * blurPeak, {
-                  offsetX: inX + 38 * blurPeak,
-                });
+                drawClipMediaToContext(
+                  bctx,
+                  curMedia,
+                  curClip,
+                  localProg,
+                  0.35 * blurPeak,
+                  { offsetX: inX + 38 * blurPeak },
+                  vpA
+                );
               }
             }
           } else if (transitionType === 'zoom-through') {
@@ -2008,56 +2161,71 @@ export function renderStudioFrame(
             if (prevSegment && prevMedia) {
               const prevZoom = 1 + 0.9 * (p * p);
               const prevAlpha = clamp(1 - p * 1.15, 0, 1);
-              drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, prevAlpha, {
-                extraZoom: prevZoom,
-              });
+              drawClipMediaToContext(
+                bctx,
+                prevMedia,
+                prevSegment.clip,
+                1,
+                prevAlpha,
+                { extraZoom: prevZoom },
+                vpA
+              );
             }
             if (curMedia) {
               const curEase = 1 - Math.pow(1 - p, 3);
               const curZoom = 1.52 - 0.52 * curEase;
               const curAlpha = clamp(p * 1.4, 0, 1);
-              drawClipMediaToContext(bctx, curMedia, curClip, localProg, curAlpha, {
-                extraZoom: curZoom,
-              });
+              drawClipMediaToContext(
+                bctx,
+                curMedia,
+                curClip,
+                localProg,
+                curAlpha,
+                { extraZoom: curZoom },
+                vpA
+              );
             }
           } else if (transitionType === 'racing-wipe') {
             const e = easeInOutCubic(transitionProgress);
             if (prevSegment && prevMedia) {
-              drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, 1);
+              drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, 1, undefined, vpA);
             }
-            const skew = 260;
-            const xTop = -40 + e * (CANVAS_W + skew + 80);
+            const skew = 220;
+            const xTop = vpA.x - 40 + e * (vpA.w + skew + 80);
             const xBot = xTop - skew;
 
             if (curMedia) {
               bctx.save();
               bctx.beginPath();
-              bctx.moveTo(0, 0);
-              bctx.lineTo(xTop, 0);
-              bctx.lineTo(xBot, CANVAS_H);
-              bctx.lineTo(0, CANVAS_H);
+              bctx.moveTo(vpA.x, vpA.y);
+              bctx.lineTo(xTop, vpA.y);
+              bctx.lineTo(xBot, vpA.y + vpA.h);
+              bctx.lineTo(vpA.x, vpA.y + vpA.h);
               bctx.closePath();
               bctx.clip();
-              drawClipMediaToContext(bctx, curMedia, curClip, localProg, 1);
+              drawClipMediaToContext(bctx, curMedia, curClip, localProg, 1, undefined, vpA);
               bctx.restore();
             }
 
             bctx.save();
             bctx.filter = 'none';
             bctx.beginPath();
-            bctx.moveTo(xTop - 36, 0);
-            bctx.lineTo(xTop + 28, 0);
-            bctx.lineTo(xBot + 28, CANVAS_H);
-            bctx.lineTo(xBot - 36, CANVAS_H);
+            bctx.rect(vpA.x, vpA.y, vpA.w, vpA.h);
+            bctx.clip();
+            bctx.beginPath();
+            bctx.moveTo(xTop - 36, vpA.y);
+            bctx.lineTo(xTop + 28, vpA.y);
+            bctx.lineTo(xBot + 28, vpA.y + vpA.h);
+            bctx.lineTo(xBot - 36, vpA.y + vpA.h);
             bctx.closePath();
             bctx.fillStyle = '#DC2626';
             bctx.fill();
 
             bctx.beginPath();
-            bctx.moveTo(xTop + 28, 0);
-            bctx.lineTo(xTop + 42, 0);
-            bctx.lineTo(xBot + 42, CANVAS_H);
-            bctx.lineTo(xBot + 28, CANVAS_H);
+            bctx.moveTo(xTop + 28, vpA.y);
+            bctx.lineTo(xTop + 42, vpA.y);
+            bctx.lineTo(xBot + 42, vpA.y + vpA.h);
+            bctx.lineTo(xBot + 28, vpA.y + vpA.h);
             bctx.closePath();
             bctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
             bctx.fill();
@@ -2069,76 +2237,134 @@ export function renderStudioFrame(
                 prevMedia,
                 prevSegment.clip,
                 1,
-                1 - transitionProgress * 2
+                1 - transitionProgress * 2,
+                undefined,
+                vpA
               );
             } else if (curMedia) {
               const inAlpha = prevSegment
                 ? clamp((transitionProgress - 0.5) * 2, 0, 1)
                 : transitionProgress;
-              drawClipMediaToContext(bctx, curMedia, curClip, localProg, inAlpha);
+              drawClipMediaToContext(bctx, curMedia, curClip, localProg, inAlpha, undefined, vpA);
             }
+          } else if (curMedia) {
+            drawClipMediaToContext(bctx, curMedia, curClip, localProg, 1, undefined, vpA);
+          }
+        } else if (mediaEl) {
+          const fallbackClip: TimelineClip = {
+            id: 'fallback',
+            type: mediaEl instanceof HTMLVideoElement ? 'video' : 'image',
+            src: '',
+            fileName: '',
+            rawDuration: duration,
+            trimStart: 0,
+            trimEnd: duration,
+            speed: 1,
+            transitionIn: 'cut',
+            volume: 1,
+            panX: 0,
+            panY: 0,
+            zoom: 1,
+            kenBurns: false,
+          };
+          drawClipMediaToContext(bctx, mediaEl, fallbackClip, progress, 1, undefined, vpA);
+        }
+
+        // Secondary Region B (Split Screen Mode)
+        if (splitMode !== 'none' && vpB) {
+          if (secondaryCfg && secondaryMediaEl) {
+            drawClipMediaToContext(
+              bctx,
+              secondaryMediaEl,
+              {
+                type: secondaryCfg.type,
+                kenBurns: false,
+                zoom: secondaryCfg.zoom ?? 1,
+                panX: secondaryCfg.panX ?? 0,
+                panY: secondaryCfg.panY ?? 0,
+              },
+              progress,
+              1,
+              undefined,
+              vpB
+            );
           } else {
-            if (curMedia) {
-              drawClipMediaToContext(bctx, curMedia, curClip, localProg, 1);
-            }
-          }
-
-          if ('filter' in bctx) {
+            bctx.save();
             bctx.filter = 'none';
-          }
-          bctx.restore();
-
-          if (bufCanvas) {
-            if (needsIsolatedGrade) {
-              applyCanvasColorGrade(bctx, CANVAS_W, CANVAS_H, filterId, intensity);
-            }
-            targetCtx.drawImage(bufCanvas, 0, 0, CANVAS_W, CANVAS_H);
+            bctx.fillStyle = '#141418';
+            bctx.fillRect(vpB.x, vpB.y, vpB.w, vpB.h);
+            bctx.strokeStyle = 'rgba(220, 38, 38, 0.45)';
+            bctx.lineWidth = 3;
+            bctx.setLineDash([14, 10]);
+            bctx.strokeRect(vpB.x + 28, vpB.y + 28, vpB.w - 56, vpB.h - 56);
+            bctx.setLineDash([]);
+            bctx.fillStyle = '#FFFFFF';
+            bctx.font = `800 30px ${FONT_DISPLAY}`;
+            bctx.textAlign = 'center';
+            bctx.textBaseline = 'middle';
+            bctx.fillText('2ª MÍDIA (TELA DIVIDIDA)', vpB.x + vpB.w / 2, vpB.y + vpB.h / 2 - 18);
+            bctx.fillStyle = '#A1A1AA';
+            bctx.font = `600 20px ${FONT_SANS}`;
+            bctx.fillText(
+              'Envie uma foto ou vídeo em "Montar Vídeo"',
+              vpB.x + vpB.w / 2,
+              vpB.y + vpB.h / 2 + 22
+            );
+            bctx.restore();
           }
         }
 
-        if (flashAlpha > 0.01) {
-          targetCtx.save();
-          targetCtx.fillStyle = `rgba(255, 255, 255, ${flashAlpha.toFixed(3)})`;
-          targetCtx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-          targetCtx.restore();
+        if ('filter' in bctx) {
+          bctx.filter = 'none';
         }
-      } else if (mediaEl) {
+        bctx.restore();
+
+        // Crisp split screen divider bar
+        if (splitMode !== 'none' && vpB && splitGap > 0) {
+          const divTarget = bufCanvas ? bctx : targetCtx;
+          divTarget.save();
+          divTarget.fillStyle = '#09090B';
+          if (splitMode === 'top-bottom') {
+            divTarget.fillRect(0, vpA.h, canvasW, splitGap);
+            divTarget.fillStyle = 'rgba(220, 38, 38, 0.72)';
+            divTarget.fillRect(0, vpA.h + Math.max(0, splitGap / 2 - 1), canvasW, 2);
+          } else {
+            divTarget.fillRect(vpA.w, 0, splitGap, canvasH);
+            divTarget.fillStyle = 'rgba(220, 38, 38, 0.72)';
+            divTarget.fillRect(vpA.w + Math.max(0, splitGap / 2 - 1), 0, 2, canvasH);
+          }
+          divTarget.restore();
+        }
+
+        if (bufCanvas) {
+          if (needsIsolatedGrade) {
+            applyCanvasColorGrade(bctx, canvasW, canvasH, filterId, intensity);
+          }
+          targetCtx.drawImage(bufCanvas, 0, 0, canvasW, canvasH);
+        }
+      }
+
+      if (resolved && resolved.flashAlpha > 0.01) {
         targetCtx.save();
-        if ('filter' in targetCtx) targetCtx.filter = cssFilter;
-        const fallbackClip: TimelineClip = {
-          id: 'fallback',
-          type: mediaEl instanceof HTMLVideoElement ? 'video' : 'image',
-          src: '',
-          fileName: '',
-          rawDuration: duration,
-          trimStart: 0,
-          trimEnd: duration,
-          speed: 1,
-          transitionIn: 'cut',
-          volume: 1,
-          panX: 0,
-          panY: 0,
-          zoom: 1,
-          kenBurns: false,
-        };
-        drawClipMediaToContext(targetCtx, mediaEl, fallbackClip, progress, 1);
+        targetCtx.fillStyle = `rgba(255, 255, 255, ${resolved.flashAlpha.toFixed(3)})`;
+        targetCtx.fillRect(0, 0, canvasW, canvasH);
         targetCtx.restore();
       }
 
       // Vignette (GPU radial gradient)
       if (state.media.vignette > 0.01) {
         const vigGrad = targetCtx.createRadialGradient(
-          CANVAS_W / 2,
-          CANVAS_H / 2,
-          CANVAS_W * 0.26,
-          CANVAS_W / 2,
-          CANVAS_H / 2,
-          CANVAS_H * 0.72
+          canvasW / 2,
+          canvasH / 2,
+          canvasW * 0.26,
+          canvasW / 2,
+          canvasH / 2,
+          Math.max(canvasW, canvasH) * 0.72
         );
         vigGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
         vigGrad.addColorStop(1, `rgba(0, 0, 0, ${(state.media.vignette * 0.88).toFixed(3)})`);
         targetCtx.fillStyle = vigGrad;
-        targetCtx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+        targetCtx.fillRect(0, 0, canvasW, canvasH);
       }
 
       targetCtx.restore();
@@ -2149,7 +2375,7 @@ export function renderStudioFrame(
         } else {
           cachedBgCompositeKey = bgKey;
         }
-        ctx.drawImage(bgTargetCanvas, 0, 0, CANVAS_W, CANVAS_H);
+        ctx.drawImage(bgTargetCanvas, 0, 0, canvasW, canvasH);
       }
     }
   }
@@ -2161,6 +2387,18 @@ export function renderStudioFrame(
 
   const activeStage: RallyStage | undefined =
     state.stages.find((s) => s.id === state.activeStageId) || state.stages[0];
+
+  const activeTelemTrack = resolveActiveTelemetryTrack(state.telemetrySync, activeStage?.id);
+  const telemTimeSec = resolveTelemetryTimeSec(currentTimeSec, state.telemetrySync);
+  const telemetrySample = sampleTelemetryAtTime(
+    activeTelemTrack,
+    activeStage,
+    telemTimeSec,
+    duration,
+    state.stageStats.officialTime
+  );
+  const mapProgress =
+    activeTelemTrack || state.telemetrySync?.isLocked ? telemetrySample.progress : progress;
 
   const rects: OverlayRect[] = [];
 
@@ -2186,8 +2424,8 @@ export function renderStudioFrame(
     if (!anim.visibleNow || anim.alpha <= 0.01) return;
 
     const effScale = tr.scale * anim.scaleMul;
-    const cx = tr.x * CANVAS_W + anim.dx + anim.line1Dx * 0.65;
-    const cy = tr.y * CANVAS_H + anim.dy;
+    const cx = tr.x * canvasW + anim.dx + anim.line1Dx * 0.65;
+    const cy = tr.y * canvasH + anim.dy;
 
     ctx.save();
     ctx.globalAlpha = anim.alpha;
@@ -2219,8 +2457,8 @@ export function renderStudioFrame(
     rects.push({
       kind: 'overlay',
       id,
-      x: tr.x * CANVAS_W - (baseW * tr.scale) / 2,
-      y: tr.y * CANVAS_H - (baseH * tr.scale) / 2,
+      x: tr.x * canvasW - (baseW * tr.scale) / 2,
+      y: tr.y * canvasH - (baseH * tr.scale) / 2,
       width: baseW * tr.scale,
       height: baseH * tr.scale,
     });
@@ -2306,7 +2544,7 @@ export function renderStudioFrame(
         ctx,
         activeStage,
         state,
-        progress,
+        mapProgress,
         pad,
         pad,
         w - pad * 2,
@@ -2407,7 +2645,7 @@ export function renderStudioFrame(
           ctx.textBaseline = 'top';
           drawCrispText(ctx, 'DISTÂNCIA', contentX, layout.colsY, style, 3);
 
-          const animatedKm = activeStage.distanceKm * progress;
+          const animatedKm = activeStage.distanceKm * mapProgress;
           const kmMain = animatedKm.toFixed(1);
           const kmTotal = ` / ${activeStage.distanceKm.toFixed(1)} km`;
 
@@ -3116,7 +3354,7 @@ export function renderStudioFrame(
       ctx.textBaseline = 'top';
       drawCrispText(ctx, 'PERFIL DE ALTIMETRIA', 26, 16, style, 3.5);
 
-      const curEle = getElevationAtProgress(pts, progress);
+      const curEle = getElevationAtProgress(pts, mapProgress);
       ctx.font = `800 25px ${FONT_MONO}`;
       ctx.fillStyle = '#FACC15';
       ctx.textAlign = 'right';
@@ -3161,7 +3399,7 @@ export function renderStudioFrame(
       ctx.lineWidth = 2.5;
       ctx.stroke();
 
-      const activeX = chartX + progress * chartW;
+      const activeX = chartX + mapProgress * chartW;
       ctx.save();
       ctx.beginPath();
       ctx.rect(chartX, chartY - 12, Math.max(0, activeX - chartX), chartH + 20);
@@ -3891,6 +4129,452 @@ export function renderStudioFrame(
     }
   );
 
+  // === OVERLAY 9C: RODAPÉ HUD COMPLETO (DUPLA + VELOCIDADE + TEMPO + DELTA + MINIMAPA GPS) ===
+  placeOverlay('hudFooter', 980, 156, (w, h) => {
+    const style = state.overlays.hudFooter.bgStyle;
+    const crew = state.crewBadge;
+    drawOverlaySurface(ctx, 0, 0, w, h, style, 22);
+
+    ctx.save();
+    applyCleanTextShadow(ctx, style);
+
+    // 1. Left Crew Info: Car Plate + Driver / Co-Driver
+    const plateW = 64;
+    const plateH = 92;
+    drawDoorPlate(ctx, 18, (h - plateH) / 2, plateW, plateH, crew.carNumber || '00', 22, 10, 44);
+
+    const crewX = 18 + plateW + 16;
+    const crewMaxW = 290;
+    const driverFlag = crew.flag || 'none';
+    const hasFlag = driverFlag !== 'none';
+    if (hasFlag) {
+      drawMiniFlag(ctx, driverFlag, crewX, 30, 24, 16);
+    }
+    const nameStartX = hasFlag ? crewX + 32 : crewX;
+    ctx.font = `900 32px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textBaseline = 'top';
+    drawCrispText(
+      ctx,
+      truncateText(ctx, (crew.driver || 'PILOTO').toUpperCase(), crewMaxW - (nameStartX - crewX)),
+      nameStartX,
+      22,
+      style,
+      3.5
+    );
+
+    ctx.font = `800 24px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#E4E4E7';
+    drawCrispText(
+      ctx,
+      truncateText(ctx, (crew.coDriver || 'NAVEGADOR').toUpperCase(), crewMaxW),
+      crewX,
+      62,
+      style,
+      3.2
+    );
+
+    const subInfo = [crew.carModel?.trim(), crew.category?.trim()]
+      .filter(Boolean)
+      .join(' · ')
+      .toUpperCase();
+    ctx.font = `800 16px ${FONT_SANS}`;
+    ctx.fillStyle = '#FACC15';
+    drawCrispText(
+      ctx,
+      truncateText(ctx, subInfo || activeStage?.customName?.toUpperCase() || 'TELEMETRIA', crewMaxW),
+      crewX,
+      102,
+      style,
+      3
+    );
+
+    const sepColor = style === 'card' ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.42)';
+
+    // 2. Center Speedometer Readout
+    const speedColX = 414;
+    ctx.fillStyle = sepColor;
+    ctx.fillRect(speedColX - 18, 22, 1.5, h - 44);
+
+    ctx.font = `800 13px ${FONT_SANS}`;
+    ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
+    drawCrispText(ctx, 'VELOCIDADE', speedColX, 22, style, 2.8);
+
+    const spdStr = String(Math.round(telemetrySample.speedKmh));
+    ctx.font = `900 64px ${FONT_MONO}`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textBaseline = 'alphabetic';
+    drawCrispText(ctx, spdStr, speedColX, 102, style, 4.2);
+    const spdW = ctx.measureText(spdStr).width;
+
+    ctx.font = `800 20px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#FACC15';
+    drawCrispText(ctx, 'KM/H', speedColX + spdW + 6, 100, style, 3);
+
+    ctx.font = `800 16px ${FONT_MONO}`;
+    ctx.fillStyle = '#CBD5E1';
+    ctx.textBaseline = 'top';
+    drawCrispText(
+      ctx,
+      `${telemetrySample.gTotal.toFixed(1)}G · ${telemetrySample.distKm.toFixed(1)} km`,
+      speedColX,
+      112,
+      style,
+      2.8
+    );
+
+    // 3. Tempo & Delta Column
+    const timeColX = 636;
+    ctx.fillStyle = sepColor;
+    ctx.fillRect(timeColX - 18, 22, 1.5, h - 44);
+
+    ctx.font = `800 13px ${FONT_SANS}`;
+    ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
+    drawCrispText(
+      ctx,
+      truncateText(ctx, `TEMPO · ${telemetrySample.currentTrapLabel.toUpperCase()}`, 184),
+      timeColX,
+      22,
+      style,
+      2.8
+    );
+
+    const timeStr = formatTelemetryClock(telemetrySample.elapsedMs, true);
+    ctx.font = `900 38px ${FONT_MONO}`;
+    ctx.fillStyle = '#FFFFFF';
+    drawCrispText(ctx, timeStr, timeColX, 46, style, 3.8);
+
+    const deltaSec = telemetrySample.deltaSec ?? 0;
+    const deltaSign = deltaSec > 0.04 ? '+' : deltaSec < -0.04 ? '' : '±';
+    const deltaStr = `${deltaSign}${deltaSec.toFixed(1)}s`;
+    const deltaColor = deltaSec < -0.04 ? '#4ADE80' : deltaSec > 0.04 ? '#F87171' : '#FACC15';
+
+    ctx.font = `800 13px ${FONT_SANS}`;
+    ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
+    drawCrispText(ctx, 'DELTA', timeColX, 102, style, 2.8);
+
+    ctx.font = `900 24px ${FONT_MONO}`;
+    ctx.fillStyle = deltaColor;
+    drawCrispText(ctx, deltaStr, timeColX + 58, 96, style, 3.5);
+
+    // 4. Right Mini GPS Map
+    const mapSize = 124;
+    const mapX = w - mapSize - 18;
+    const mapY = (h - mapSize) / 2;
+    ctx.fillStyle = sepColor;
+    ctx.fillRect(mapX - 16, 22, 1.5, h - 44);
+
+    const minimapStage: RallyStage | undefined =
+      activeStage && activeStage.points.length >= 2
+        ? activeStage
+        : activeTelemTrack && activeTelemTrack.baseTrace.length >= 2
+        ? {
+            id: activeTelemTrack.id,
+            name: activeTelemTrack.name,
+            customName: activeTelemTrack.name,
+            description: `${activeTelemTrack.referenceDistanceKm.toFixed(1)} km`,
+            officialLengthLine: '',
+            scheduleLine: '',
+            isIgnoredByDefault: false,
+            distanceKm: activeTelemTrack.referenceDistanceKm,
+            points: activeTelemTrack.baseTrace.map((pt) => ({
+              lat: pt.lat,
+              lon: pt.lon,
+              ele: pt.altitudeM,
+              distKm: pt.distKm,
+            })),
+            minElevation: null,
+            maxElevation: null,
+            elevationGain: null,
+            elevationSource: 'fallback',
+          }
+        : undefined;
+
+    if (minimapStage) {
+      drawTrackTraceInBox(
+        ctx,
+        minimapStage,
+        state,
+        mapProgress,
+        mapX + 6,
+        mapY + 6,
+        mapSize - 12,
+        mapSize - 12,
+        style === 'clean',
+        state.minimap.color,
+        Math.max(4, Math.min(7, state.minimap.thickness * 0.65)),
+        Math.max(8, state.minimap.neonGlow * 0.7),
+        false
+      );
+    }
+
+    ctx.restore();
+  });
+
+  // === OVERLAY 9D: VELOCÍMETRO CIRCULAR DIGITAL (KM/H) ===
+  placeOverlay('hudSpeedometer', 270, 270, (w, h) => {
+    const style = state.overlays.hudSpeedometer.bgStyle;
+    const cx = w / 2;
+    const cy = h / 2;
+    const outerR = 126;
+    const ringR = 104;
+    const startAngle = Math.PI * 0.75; // 135 deg
+    const sweepAngle = Math.PI * 1.5; // 270 deg
+    const maxKmh = 180;
+    const spd = Math.max(0, telemetrySample.speedKmh);
+    const ratio = clamp(spd / maxKmh, 0, 1);
+
+    ctx.save();
+    if (style === 'card') {
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+      ctx.shadowBlur = 24;
+      ctx.shadowOffsetY = 8;
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(10, 10, 14, 0.82)';
+      ctx.fill();
+      resetShadow(ctx);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    applyCleanTextShadow(ctx, style);
+
+    // Base Track Ring
+    ctx.save();
+    resetShadow(ctx);
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringR, startAngle, startAngle + sweepAngle);
+    ctx.strokeStyle = style === 'card' ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.34)';
+    ctx.lineWidth = 14;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // Scale ticks around gauge
+    for (let i = 0; i <= 9; i++) {
+      const ang = startAngle + (i / 9) * sweepAngle;
+      const rIn = ringR - 18;
+      const rOut = ringR - 10;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(ang) * rIn, cy + Math.sin(ang) * rIn);
+      ctx.lineTo(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut);
+      ctx.strokeStyle = i >= 7 ? 'rgba(239, 68, 68, 0.85)' : 'rgba(255, 255, 255, 0.45)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
+
+    // Active Speed Arc
+    if (ratio > 0.005) {
+      const endAng = startAngle + ratio * sweepAngle;
+      const arcGrad = ctx.createLinearGradient(cx - ringR, cy + ringR, cx + ringR, cy - ringR);
+      arcGrad.addColorStop(0, '#FACC15');
+      arcGrad.addColorStop(0.55, '#EF4444');
+      arcGrad.addColorStop(1, '#DC2626');
+
+      ctx.shadowColor = 'rgba(220, 38, 38, 0.78)';
+      ctx.shadowBlur = 16;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, startAngle, endAng);
+      ctx.strokeStyle = arcGrad;
+      ctx.lineWidth = 14;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      resetShadow(ctx);
+
+      // Glowing Needle Dot
+      const tipX = cx + Math.cos(endAng) * ringR;
+      const tipY = cy + Math.sin(endAng) * ringR;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(tipX, tipY, 7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Center Digital Readout
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `900 72px ${FONT_MONO}`;
+    ctx.fillStyle = '#FFFFFF';
+    drawCrispText(ctx, String(Math.round(spd)), cx, cy - 6, style, 4.5);
+
+    ctx.font = `800 19px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#FACC15';
+    drawCrispText(ctx, 'KM/H', cx, cy + 40, style, 3.2);
+
+    ctx.font = `800 16px ${FONT_MONO}`;
+    ctx.fillStyle = '#CBD5E1';
+    drawCrispText(ctx, `${telemetrySample.distKm.toFixed(1)} KM`, cx, cy + 78, style, 3);
+
+    ctx.restore();
+  });
+
+  // === OVERLAY 9E: MEDIDOR DE FORÇA G (2D CIRCULAR) ===
+  placeOverlay('hudGForce', 250, 250, (w, h) => {
+    const style = state.overlays.hudGForce.bgStyle;
+    const cx = w / 2;
+    const cy = h / 2 - 6;
+    const outerR = 116;
+    const plotR = 76;
+    const maxG = 1.5;
+
+    ctx.save();
+    if (style === 'card') {
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+      ctx.shadowBlur = 24;
+      ctx.shadowOffsetY = 8;
+      roundRectPath(ctx, 4, 4, w - 8, h - 8, 28);
+      ctx.fillStyle = 'rgba(10, 10, 14, 0.82)';
+      ctx.fill();
+      resetShadow(ctx);
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    applyCleanTextShadow(ctx, style);
+
+    ctx.font = `900 16px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#E4E4E7';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    drawCrispText(ctx, 'FORÇA G', 18, 14, style, 3);
+
+    ctx.font = `800 15px ${FONT_MONO}`;
+    ctx.fillStyle = '#FACC15';
+    ctx.textAlign = 'right';
+    drawCrispText(ctx, `${telemetrySample.gTotal.toFixed(2)}G`, w - 18, 14, style, 3);
+
+    // Concentric G rings & crosshairs
+    ctx.save();
+    resetShadow(ctx);
+    [0.33, 0.66, 1].forEach((mul, idx) => {
+      ctx.beginPath();
+      ctx.arc(cx, cy, plotR * mul, 0, Math.PI * 2);
+      ctx.strokeStyle =
+        idx === 2 ? 'rgba(255, 255, 255, 0.35)' : 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = idx === 2 ? 2 : 1.2;
+      ctx.stroke();
+    });
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(cx - plotR, cy);
+    ctx.lineTo(cx + plotR, cy);
+    ctx.moveTo(cx, cy - plotR);
+    ctx.lineTo(cx, cy + plotR);
+    ctx.stroke();
+
+    // Clamped 2D vector for Lateral & Longitudinal G
+    const normX = clamp(telemetrySample.gLat / maxG, -1, 1);
+    const normY = clamp(-telemetrySample.gLon / maxG, -1, 1);
+    const mag = Math.hypot(normX, normY);
+    const clampedX = mag > 1 ? normX / mag : normX;
+    const clampedY = mag > 1 ? normY / mag : normY;
+    const ballX = cx + clampedX * plotR;
+    const ballY = cy + clampedY * plotR;
+
+    // Vector line from center
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(ballX, ballY);
+    ctx.strokeStyle = '#DC2626';
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+
+    // Glowing G-Ball
+    const gHalo = ctx.createRadialGradient(ballX, ballY, 1, ballX, ballY, 20);
+    gHalo.addColorStop(0, '#FFFFFF');
+    gHalo.addColorStop(0.35, '#EF4444');
+    gHalo.addColorStop(1, 'rgba(220, 38, 38, 0)');
+    ctx.fillStyle = gHalo;
+    ctx.beginPath();
+    ctx.arc(ballX, ballY, 20, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.arc(ballX, ballY, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Bottom numeric readout
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.font = `800 14px ${FONT_MONO}`;
+    ctx.fillStyle = '#E4E4E7';
+    drawCrispText(
+      ctx,
+      `LAT ${telemetrySample.gLat >= 0 ? '+' : ''}${telemetrySample.gLat.toFixed(1)} · LON ${
+        telemetrySample.gLon >= 0 ? '+' : ''
+      }${telemetrySample.gLon.toFixed(1)}`,
+      w / 2,
+      h - 14,
+      style,
+      2.8
+    );
+
+    // Unused outerR safeguard note: keep ring geometry consistent
+    void outerR;
+    ctx.restore();
+  });
+
+  // === OVERLAY 9F: TEMPO & DELTA ===
+  placeOverlay('hudTimeDelta', 370, 126, (w, h) => {
+    const style = state.overlays.hudTimeDelta.bgStyle;
+    drawOverlaySurface(ctx, 0, 0, w, h, style, 18);
+
+    ctx.save();
+    applyCleanTextShadow(ctx, style);
+
+    ctx.fillStyle = '#DC2626';
+    ctx.fillRect(16, 18, 6, h - 36);
+
+    ctx.textBaseline = 'top';
+    ctx.font = `800 14px ${FONT_SANS}`;
+    ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
+    drawCrispText(
+      ctx,
+      truncateText(ctx, `TEMPO · ${telemetrySample.currentTrapLabel.toUpperCase()}`, 210),
+      32,
+      18,
+      style,
+      2.8
+    );
+
+    const clockStr = formatTelemetryClock(telemetrySample.elapsedMs, true);
+    ctx.font = `900 48px ${FONT_MONO}`;
+    ctx.fillStyle = '#FFFFFF';
+    drawCrispText(ctx, clockStr, 32, 42, style, 4);
+
+    // Right Delta block
+    const rightX = 248;
+    const sepColor = style === 'card' ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.38)';
+    ctx.fillStyle = sepColor;
+    ctx.fillRect(rightX - 14, 20, 1.5, h - 40);
+
+    ctx.font = `800 13px ${FONT_SANS}`;
+    ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
+    drawCrispText(ctx, 'DELTA', rightX, 20, style, 2.8);
+
+    const deltaSec = telemetrySample.deltaSec ?? 0;
+    const deltaSign = deltaSec > 0.04 ? '+' : deltaSec < -0.04 ? '' : '±';
+    const deltaStr = `${deltaSign}${deltaSec.toFixed(1)}s`;
+    const deltaColor = deltaSec < -0.04 ? '#4ADE80' : deltaSec > 0.04 ? '#F87171' : '#FACC15';
+
+    ctx.font = `900 32px ${FONT_MONO}`;
+    ctx.fillStyle = deltaColor;
+    drawCrispText(ctx, deltaStr, rightX, 50, style, 3.6);
+
+    ctx.restore();
+  });
+
   // === OVERLAY 10: MARCA D'ÁGUA AUTOMÁTICA DO EVENTO ===
   const wmEl = options?.watermarkCanvas;
   if (state.eventWatermark?.enabled && wmEl) {
@@ -3951,8 +4635,8 @@ export function renderStudioFrame(
 
     if (!animState.visibleNow || animState.alpha <= 0.01) continue;
 
-    const cx = item.x * CANVAS_W + animState.dx;
-    const cy = item.y * CANVAS_H + animState.dy;
+    const cx = item.x * canvasW + animState.dx;
+    const cy = item.y * canvasH + animState.dy;
 
     ctx.save();
     ctx.globalAlpha = animState.alpha;
@@ -4111,112 +4795,310 @@ export function renderStudioFrame(
     rects.push({
       kind: 'text',
       id: item.id,
-      x: item.x * CANVAS_W - scaledW / 2,
-      y: item.y * CANVAS_H - scaledH / 2,
+      x: item.x * canvasW - scaledW / 2,
+      y: item.y * canvasH - scaledH / 2,
       width: scaledW,
       height: scaledH,
     });
+  }
+
+  // === SPONSOR BAR (ATÉ 5 LOGOS ALINHADAS NO RODAPÉ OU TOPO) ===
+  const sponsorBar = state.sponsorBar;
+  if (sponsorBar?.enabled && sponsorBar.logos.length > 0 && options?.sponsorCanvases) {
+    const items = sponsorBar.logos
+      .slice(0, 5)
+      .map((logo) => {
+        const el = options.sponsorCanvases?.get(logo.id);
+        if (!el) return null;
+        const sw = el instanceof HTMLImageElement ? el.naturalWidth : el.width;
+        const sh = el instanceof HTMLImageElement ? el.naturalHeight : el.height;
+        if (sw <= 0 || sh <= 0) return null;
+        return { logo, el, sw, sh };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    if (items.length > 0) {
+      const sizeMul = clamp(sponsorBar.size ?? 1, 0.65, 1.4);
+      const opacity = clamp(sponsorBar.opacity ?? 0.9, 0.2, 1);
+      const maxH = Math.round(54 * sizeMul);
+      const stripH = maxH + 26;
+      const edgeMargin = sponsorBar.position === 'top' ? 22 : 24;
+      const stripY =
+        sponsorBar.position === 'top' ? edgeMargin : canvasH - edgeMargin - stripH;
+
+      const count = items.length;
+      const baseGap = count <= 3 ? 42 : count === 4 ? 32 : 24;
+      const maxTotalStripW = canvasW - 110;
+      const maxSlotW = Math.min(
+        Math.round(210 * sizeMul),
+        (maxTotalStripW - baseGap * (count - 1)) / count
+      );
+
+      const sized = items.map((it) => {
+        const aspect = it.sw / it.sh;
+        let dw = maxH * aspect;
+        let dh = maxH;
+        if (dw > maxSlotW) {
+          dw = maxSlotW;
+          dh = dw / aspect;
+        }
+        return { ...it, dw, dh };
+      });
+
+      const totalLogosW = sized.reduce((sum, s) => sum + s.dw, 0) + baseGap * (count - 1);
+      const boxW = Math.min(canvasW - 56, Math.max(totalLogosW + 56, 280));
+      const boxX = (canvasW - boxW) / 2;
+
+      ctx.save();
+      ctx.globalAlpha = opacity;
+
+      if (sponsorBar.showBackdrop) {
+        ctx.save();
+        ctx.shadowColor = 'rgba(0,0,0,0.45)';
+        ctx.shadowBlur = 18;
+        ctx.shadowOffsetY = 4;
+        roundRectPath(ctx, boxX, stripY, boxW, stripH, 16);
+        ctx.fillStyle = 'rgba(9, 9, 11, 0.66)';
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.shadowColor = 'rgba(0,0,0,0.75)';
+        ctx.shadowBlur = 12;
+        ctx.shadowOffsetY = 2;
+      }
+
+      let curX = (canvasW - totalLogosW) / 2;
+      const centerY = stripY + stripH / 2;
+      for (const s of sized) {
+        ctx.drawImage(s.el, curX, centerY - s.dh / 2, s.dw, s.dh);
+        curX += s.dw + baseGap;
+      }
+
+      ctx.restore();
+    }
   }
 
   ctx.restore();
   return rects;
 }
 
-export function getOverlayRect(id: OverlayId, state: StudioState): OverlayRect | null {
-  const tr = state.overlays[id];
-  if (!tr || !tr.visible) return null;
-
-  let baseW = 0;
-  let baseH = 0;
-
+export function getOverlayBaseSize(
+  id: OverlayId,
+  state: StudioState
+): { baseW: number; baseH: number } {
   switch (id) {
     case 'eventHeader':
-      baseW = 940;
-      baseH = 134;
-      break;
+      return { baseW: 940, baseH: 134 };
     case 'minimap':
-      baseW = 450;
-      baseH = 450;
-      break;
+      return { baseW: 450, baseH: 450 };
     case 'stageStats': {
       const active =
         state.stages.find((s) => s.id === state.activeStageId) || state.stages[0];
       const layout = computeStageStatsLayout(getMeasureCtx(), state, active);
-      baseW = layout.baseW;
-      baseH = layout.baseH;
-      break;
+      return { baseW: layout.baseW, baseH: layout.baseH };
     }
     case 'crewBadge': {
       const sz = computeCrewBadgeSize(state);
-      baseW = sz.baseW;
-      baseH = sz.baseH;
-      break;
+      return { baseW: sz.baseW, baseH: sz.baseH };
     }
     case 'podiumSeal':
-      baseW = 180;
-      baseH = 198;
-      break;
+      return { baseW: 180, baseH: 198 };
     case 'elevationChart':
-      baseW = 940;
-      baseH = 202;
-      break;
+      return { baseW: 940, baseH: 202 };
     case 'gpsLocation':
-      baseW = 720;
-      baseH = 174;
-      break;
+      return { baseW: 720, baseH: 174 };
     case 'stageSchedule':
-      baseW = 680;
-      baseH = computeStageScheduleHeight(state);
-      break;
+      return { baseW: 680, baseH: computeStageScheduleHeight(state) };
     case 'eventSummary': {
       const sz = computeEventSummaryLayout(state);
-      baseW = sz.baseW;
-      baseH = sz.baseH;
-      break;
+      return { baseW: sz.baseW, baseH: sz.baseH };
     }
     case 'stageIntro':
-      baseW = 540;
-      baseH = 540;
-      break;
+      return { baseW: 540, baseH: 540 };
     case 'broadcastBar':
-      baseW = 980;
-      baseH = 126;
-      break;
+      return { baseW: 980, baseH: 126 };
     case 'interviewHeadline': {
       const hl = computeInterviewHeadlineLayout(getMeasureCtx(), state);
-      baseW = hl.baseW;
-      baseH = hl.baseH;
-      break;
+      return { baseW: hl.baseW, baseH: hl.baseH };
     }
+    case 'hudFooter':
+      return { baseW: 980, baseH: 156 };
+    case 'hudSpeedometer':
+      return { baseW: 270, baseH: 270 };
+    case 'hudGForce':
+      return { baseW: 250, baseH: 250 };
+    case 'hudTimeDelta':
+      return { baseW: 370, baseH: 126 };
     case 'eventWatermark':
-      baseW = 280;
-      baseH = 280;
-      break;
+      return { baseW: 280, baseH: 280 };
   }
+}
+
+export function getOverlayRect(id: OverlayId, state: StudioState): OverlayRect | null {
+  const tr = state.overlays[id];
+  if (!tr || !tr.visible) return null;
+
+  const { width: canvasW, height: canvasH } = getCanvasDimensions(state.aspectRatio);
+  const { baseW, baseH } = getOverlayBaseSize(id, state);
 
   const scaledW = baseW * tr.scale;
   const scaledH = baseH * tr.scale;
   return {
     kind: 'overlay',
     id,
-    x: tr.x * CANVAS_W - scaledW / 2,
-    y: tr.y * CANVAS_H - scaledH / 2,
+    x: tr.x * canvasW - scaledW / 2,
+    y: tr.y * canvasH - scaledH / 2,
     width: scaledW,
     height: scaledH,
   };
 }
 
-export function getFreeTextRect(item: FreeTextItem): OverlayRect | null {
+export function getFreeTextRect(
+  item: FreeTextItem,
+  aspectRatio?: AspectRatioId
+): OverlayRect | null {
   if (!item.visible) return null;
+  const { width: canvasW, height: canvasH } = getCanvasDimensions(aspectRatio);
   const { baseW, baseH } = getFreeTextMetrics(getMeasureCtx(), item);
   const scaledW = baseW * item.scale;
   const scaledH = baseH * item.scale;
   return {
     kind: 'text',
     id: item.id,
-    x: item.x * CANVAS_W - scaledW / 2,
-    y: item.y * CANVAS_H - scaledH / 2,
+    x: item.x * canvasW - scaledW / 2,
+    y: item.y * canvasH - scaledH / 2,
     width: scaledW,
     height: scaledH,
+  };
+}
+
+function clampSingleTransformToCanvas(
+  x: number,
+  y: number,
+  baseW: number,
+  baseH: number,
+  scale: number,
+  canvasW: number,
+  canvasH: number,
+  margin = 18
+): { x: number; y: number; scale: number } {
+  const maxAllowedW = Math.max(120, canvasW - margin * 2);
+  const maxAllowedH = Math.max(120, canvasH - margin * 2);
+  let nextScale = scale;
+  if (baseW * nextScale > maxAllowedW) {
+    nextScale = Math.max(0.6, Number((maxAllowedW / baseW).toFixed(2)));
+  }
+  if (baseH * nextScale > maxAllowedH) {
+    nextScale = Math.max(0.6, Number((maxAllowedH / baseH).toFixed(2)));
+  }
+
+  const halfW = (baseW * nextScale) / 2;
+  const halfH = (baseH * nextScale) / 2;
+  const minX = Math.min(0.5, (halfW + margin) / canvasW);
+  const maxX = Math.max(0.5, 1 - (halfW + margin) / canvasW);
+  const minY = Math.min(0.5, (halfH + margin) / canvasH);
+  const maxY = Math.max(0.5, 1 - (halfH + margin) / canvasH);
+
+  return {
+    x: Number(clamp(x, minX, maxX).toFixed(4)),
+    y: Number(clamp(y, minY, maxY).toFixed(4)),
+    scale: nextScale,
+  };
+}
+
+export function clampStudioElementsToAspectRatio(
+  prev: StudioState,
+  targetRatio: AspectRatioId
+): StudioState {
+  const prevDim = getCanvasDimensions(prev.aspectRatio);
+  const nextDim = getCanvasDimensions(targetRatio);
+  const nextStateBase: StudioState = { ...prev, aspectRatio: targetRatio };
+
+  const heightScaleRatio = nextDim.height / prevDim.height;
+  // Slightly soften large card scales when jumping between 9:16 and 1:1 / 4:5
+  const gentleScaleAdjust =
+    prevDim.id === '9:16' && nextDim.id === '1:1'
+      ? 0.86
+      : prevDim.id === '9:16' && nextDim.id === '4:5'
+      ? 0.92
+      : prevDim.id === '1:1' && nextDim.id === '9:16'
+      ? 1.12
+      : prevDim.id === '4:5' && nextDim.id === '9:16'
+      ? 1.06
+      : prevDim.id === '4:5' && nextDim.id === '1:1'
+      ? 0.93
+      : prevDim.id === '1:1' && nextDim.id === '4:5'
+      ? 1.07
+      : 1;
+
+  const nextOverlays = { ...prev.overlays };
+  (Object.keys(prev.overlays) as OverlayId[]).forEach((id) => {
+    const tr = prev.overlays[id];
+    const { baseW, baseH } = getOverlayBaseSize(id, nextStateBase);
+    const adjustedScale = clamp(
+      Number((tr.scale * gentleScaleAdjust).toFixed(2)),
+      0.6,
+      1.6
+    );
+    // Keep top-edge & bottom-edge proportional padding feeling balanced
+    let targetY = tr.y;
+    if (heightScaleRatio < 1) {
+      if (tr.y < 0.22) {
+        targetY = Math.max(0.08, tr.y * 1.15);
+      } else if (tr.y > 0.78) {
+        targetY = Math.min(0.92, 1 - (1 - tr.y) * 1.15);
+      }
+    } else if (heightScaleRatio > 1) {
+      if (tr.y < 0.22) {
+        targetY = Math.max(0.075, tr.y * 0.88);
+      } else if (tr.y > 0.78) {
+        targetY = Math.min(0.93, 1 - (1 - tr.y) * 0.88);
+      }
+    }
+
+    const clamped = clampSingleTransformToCanvas(
+      tr.x,
+      targetY,
+      baseW,
+      baseH,
+      adjustedScale,
+      nextDim.width,
+      nextDim.height
+    );
+    nextOverlays[id] = {
+      ...tr,
+      x: clamped.x,
+      y: clamped.y,
+      scale: clamped.scale,
+    };
+  });
+
+  const measureCtx = getMeasureCtx();
+  const nextFreeTexts = prev.freeTexts.map((item) => {
+    const { baseW, baseH } = getFreeTextMetrics(measureCtx, item);
+    const clamped = clampSingleTransformToCanvas(
+      item.x,
+      item.y,
+      baseW,
+      baseH,
+      item.scale,
+      nextDim.width,
+      nextDim.height
+    );
+    return {
+      ...item,
+      x: clamped.x,
+      y: clamped.y,
+      scale: clamped.scale,
+    };
+  });
+
+  return {
+    ...nextStateBase,
+    overlays: nextOverlays,
+    freeTexts: nextFreeTexts,
   };
 }

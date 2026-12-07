@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlignCenter,
   AlignLeft,
   AlignRight,
@@ -8,35 +9,45 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Columns2,
   Copy,
   Edit3,
   Eye,
   EyeOff,
   Film,
+  Gauge,
   Grid,
   Image as ImageIcon,
   ImagePlus,
   Layers,
   LayoutTemplate,
   ListChecks,
+  Lock,
   Map as MapIcon,
   MapPin,
   Mic,
   Mountain,
   Music,
+  Pause,
+  Play,
   Plus,
   Radio,
   RefreshCw,
   RotateCcw,
   Route,
+  Rows2,
   Settings,
   Sparkles,
+  Square,
   Stamp,
   Sun,
+  Timer,
   Trash2,
   Trophy,
+  Unlock,
   Upload,
   Users,
+  X,
 } from 'lucide-react';
 import type {
   BroadcastBarConfig,
@@ -63,22 +74,37 @@ import type {
   RallyStage,
   SelectedElement,
   SoundtrackConfig,
+  SplitMediaConfig,
+  SplitScreenConfig,
+  SplitScreenMode,
+  SponsorBarConfig,
   StageIntroConfig,
   StageScheduleConfig,
   StageStatsConfig,
   StudioState,
+  TelemetrySyncConfig,
   TimelineClip,
   WatermarkMode,
 } from '../types/studio';
 import { VISUAL_FILTERS } from '../utils/canvasFilters';
+import { getCanvasDimensions } from '../utils/canvasRenderer';
 import {
-  SUGGESTED_TEST_TRACKS,
   buildEventSummaryFromStages,
   calculateAvgSpeedKmh,
   recalculateEventSummaryTotals,
-  type SuggestedTestTrack,
 } from '../utils/kmlParser';
 import { LAYOUT_PRESETS } from '../utils/layoutPresets';
+import {
+  DEFAULT_SPONSOR_BAR,
+  DEFAULT_SPLIT_SCREEN,
+  DEFAULT_TELEMETRY_SYNC,
+} from '../utils/storage';
+import {
+  formatTelemetryClock,
+  resolveActiveTelemetryTrack,
+  resolveTelemetryTimeSec,
+  sampleTelemetryAtTime,
+} from '../utils/telemetryParser';
 import { getClipOutputDuration, getTotalTimelineDuration } from '../utils/timeline';
 import { ELEMENT_LABELS } from './CanvasPreview';
 import { CarBrandSvg, FlagSvg, SteeringWheelSvg, StopwatchSvg } from './RallyGraphics';
@@ -96,6 +122,7 @@ interface EditorPanelsProps {
   videoMenuMode?: boolean;
   state: StudioState;
   watermarkPreviewEl?: HTMLCanvasElement | null;
+  sponsorCanvases?: Map<string, HTMLCanvasElement>;
   activeLayoutPreset: LayoutPresetId | null;
   focusedSection?: FocusedAccordionRequest | null;
   onNavigateHome?: () => void;
@@ -103,8 +130,8 @@ interface EditorPanelsProps {
   onApplyLayoutPreset: (presetId: LayoutPresetId) => void;
   onUploadKml: (file: File) => void;
   onResetSampleKml: () => void;
-  onLoadSuggestedTrack?: (trackId: SuggestedTestTrack['id']) => void;
   onSelectStage: (stageId: string) => void;
+  onDeleteStage?: (stageId: string) => void;
   onRenameStage: (stageId: string, name: string) => void;
   onUpdateStageDetails: (
     stageId: string,
@@ -147,6 +174,30 @@ interface EditorPanelsProps {
     patch: Partial<EventWatermarkConfig>,
     coalesceKey?: string
   ) => void;
+  onAddSponsorLogos?: (files: FileList | File[]) => void;
+  onRemoveSponsorLogo?: (id: string) => void;
+  onUpdateSponsorBar?: (patch: Partial<SponsorBarConfig>, coalesceKey?: string) => void;
+  onUpdateSplitScreen?: (patch: Partial<SplitScreenConfig>, coalesceKey?: string) => void;
+  onUploadSplitSecondary?: (file: File) => void;
+  onUpdateSplitSecondaryMedia?: (
+    patch: Partial<SplitMediaConfig>,
+    coalesceKey?: string
+  ) => void;
+  onRemoveSplitSecondary?: () => void;
+  onCenterSplitSecondary?: () => void;
+  currentTime?: number;
+  totalDuration?: number;
+  isPlaying?: boolean;
+  onTogglePlay?: () => void;
+  onSeekVideo?: (timeSec: number) => void;
+  onStepVideo?: (deltaSec: number) => void;
+  isTelemetryPlaying?: boolean;
+  onToggleTelemetryPlay?: () => void;
+  onUpdateTelemetrySync?: (patch: Partial<TelemetrySyncConfig>, coalesceKey?: string) => void;
+  onSelectTelemetryTrack?: (trackId: string) => void;
+  onDeleteTelemetryTrack?: (trackId: string) => void;
+  onLockTelemetrySyncHere?: () => void;
+  onUnlockTelemetrySync?: () => void;
 }
 
 const MINIMAP_COLORS = [
@@ -414,7 +465,7 @@ function AccordionSection({
 const DEFAULT_OPEN_BY_TAB: Record<StudioTab, string> = {
   pista: 'kml',
   midia: 'clipes',
-  cards: 'eventHeader',
+  cards: 'hudFooter',
   camadas: 'freeTexts',
 };
 
@@ -481,6 +532,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
   videoMenuMode = false,
   state,
   watermarkPreviewEl = null,
+  sponsorCanvases,
   activeLayoutPreset,
   focusedSection = null,
   onNavigateHome,
@@ -488,8 +540,8 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
   onApplyLayoutPreset,
   onUploadKml,
   onResetSampleKml,
-  onLoadSuggestedTrack,
   onSelectStage,
+  onDeleteStage,
   onRenameStage,
   onUpdateStageDetails,
   onToggleIgnoreTransit,
@@ -522,13 +574,38 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
   onRemoveSoundtrack,
   onUploadEventWatermark,
   onUpdateEventWatermark,
+  onAddSponsorLogos,
+  onRemoveSponsorLogo,
+  onUpdateSponsorBar,
+  onUpdateSplitScreen,
+  onUploadSplitSecondary,
+  onUpdateSplitSecondaryMedia,
+  onRemoveSplitSecondary,
+  onCenterSplitSecondary,
+  currentTime = 0,
+  totalDuration: totalDurationProp,
+  isPlaying = false,
+  onTogglePlay,
+  onSeekVideo,
+  onStepVideo,
+  isTelemetryPlaying = false,
+  onToggleTelemetryPlay,
+  onUpdateTelemetrySync,
+  onSelectTelemetryTrack,
+  onDeleteTelemetryTrack,
+  onLockTelemetrySyncHere,
+  onUnlockTelemetrySync,
 }) => {
   const kmlInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const addClipInputRef = useRef<HTMLInputElement | null>(null);
+  const splitSecondaryInputRef = useRef<HTMLInputElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const soundtrackInputRef = useRef<HTMLInputElement | null>(null);
   const watermarkInputRef = useRef<HTMLInputElement | null>(null);
+  const sponsorLogoInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [confirmDeleteTrackKey, setConfirmDeleteTrackKey] = useState<string | null>(null);
 
   const [openByTab, setOpenByTab] = useState<Record<StudioTab, string | null>>({
     ...DEFAULT_OPEN_BY_TAB,
@@ -572,7 +649,12 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
     }
   };
 
-  const totalDuration = getTotalTimelineDuration(state);
+  const dims = getCanvasDimensions(state.aspectRatio);
+  const splitScreen = state.splitScreen ?? DEFAULT_SPLIT_SCREEN;
+  const sponsorBar = state.sponsorBar ?? DEFAULT_SPONSOR_BAR;
+  const telemetrySync = state.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+
+  const totalDuration = totalDurationProp ?? getTotalTimelineDuration(state);
   const activeClip =
     state.clips.find((c) => c.id === state.activeClipId) || state.clips[0] || null;
 
@@ -583,9 +665,185 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
   const activeStage =
     state.stages.find((s) => s.id === state.activeStageId) || visibleStages[0] || state.stages[0];
 
+  const activeTelemetryTrack = resolveActiveTelemetryTrack(telemetrySync, activeStage?.id || '');
+  const telemetryDurationSec =
+    activeTelemetryTrack && activeTelemetryTrack.durationMs > 0
+      ? Number((activeTelemetryTrack.durationMs / 1000).toFixed(2))
+      : Math.max(10, totalDuration);
+  const resolvedTelemetrySec = resolveTelemetryTimeSec(currentTime, telemetrySync);
+  const liveTelemetrySample = sampleTelemetryAtTime(
+    activeTelemetryTrack,
+    activeStage || null,
+    resolvedTelemetrySec,
+    telemetryDurationSec,
+    state.stageStats.officialTime
+  );
+
   const avgSpeed = activeStage
     ? calculateAvgSpeedKmh(activeStage.distanceKm, state.stageStats.officialTime)
     : null;
+
+  const renderSyncPanelBody = () => (
+    <div className="space-y-3">
+      <p className="text-[11px] leading-relaxed text-[#CBD5E1]">
+        Posicione o <strong className="text-white">Vídeo</strong> no momento exato da largada (ou curva), alinhe o ponteiro da <strong className="text-white">Telemetria</strong> e toque em <strong className="text-white">Travar Sincronia</strong>.
+      </p>
+
+      {/* CONTROLE 1: VÍDEO GOPRO */}
+      <div className="space-y-2 rounded-xl border border-white/10 bg-zinc-950/90 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-extrabold uppercase tracking-wider text-white">
+            1. Vídeo (GoPro)
+          </span>
+          <span className="font-mono-tabular text-xs font-bold text-[#FACC15]">
+            {currentTime.toFixed(1)}s / {totalDuration.toFixed(1)}s
+          </span>
+        </div>
+
+        <div className="grid grid-cols-5 gap-1.5">
+          <button
+            type="button"
+            onClick={() => onTogglePlay?.()}
+            aria-label={isPlaying ? 'Pausar Vídeo' : 'Reproduzir Vídeo'}
+            className="flex h-9 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+          >
+            {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
+          </button>
+          {[-0.5, -0.1, 0.1, 0.5].map((delta) => (
+            <button
+              key={`vid-${delta}`}
+              type="button"
+              onClick={() => onStepVideo?.(delta)}
+              className="flex h-9 items-center justify-center rounded-lg border border-white/12 bg-zinc-900 font-mono-tabular text-[11px] font-bold text-white hover:border-[#DC2626] transition"
+            >
+              {delta > 0 ? `+${delta}s` : `${delta}s`}
+            </button>
+          ))}
+        </div>
+
+        <input
+          type="range"
+          min={0}
+          max={totalDuration}
+          step={0.05}
+          value={currentTime}
+          onChange={(e) => onSeekVideo?.(Number.parseFloat(e.target.value))}
+          aria-label="Posição do vídeo para sincronia"
+          className="studio-slider w-full"
+        />
+      </div>
+
+      {/* CONTROLE 2: TELEMETRIA (.JSON / GPS) */}
+      <div className="space-y-2 rounded-xl border border-white/10 bg-zinc-950/90 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-extrabold uppercase tracking-wider text-white">
+            2. Telemetria ({liveTelemetrySample.hasRealTelemetry ? '.JSON' : 'GPS'})
+          </span>
+          <span className="font-mono-tabular text-xs font-bold text-emerald-300">
+            {formatTelemetryClock(liveTelemetrySample.elapsedMs)} ·{' '}
+            {Math.round(liveTelemetrySample.speedKmh)} km/h ·{' '}
+            {liveTelemetrySample.gTotal.toFixed(2)}G
+          </span>
+        </div>
+
+        <div className="grid grid-cols-5 gap-1.5">
+          <button
+            type="button"
+            disabled={telemetrySync.isLocked}
+            onClick={() => onToggleTelemetryPlay?.()}
+            aria-label={isTelemetryPlaying ? 'Pausar Telemetria' : 'Reproduzir Telemetria'}
+            className="flex h-9 items-center justify-center rounded-lg bg-zinc-800 border border-white/15 text-white hover:border-[#DC2626] disabled:opacity-40 transition"
+          >
+            {isTelemetryPlaying ? (
+              <Pause className="h-4 w-4" />
+            ) : (
+              <Play className="h-4 w-4 ml-0.5" />
+            )}
+          </button>
+          {[-0.5, -0.1, 0.1, 0.5].map((delta) => (
+            <button
+              key={`tel-${delta}`}
+              type="button"
+              onClick={() => {
+                const base = telemetrySync.isLocked
+                  ? resolvedTelemetrySec
+                  : telemetrySync.previewTelemetrySec;
+                const next = Math.max(
+                  0,
+                  Math.min(telemetryDurationSec, Number((base + delta).toFixed(2)))
+                );
+                if (telemetrySync.isLocked) {
+                  onUpdateTelemetrySync?.({
+                    telemetryAnchorSec: Number(
+                      (telemetrySync.telemetryAnchorSec + delta).toFixed(2)
+                    ),
+                  });
+                } else {
+                  onUpdateTelemetrySync?.({ previewTelemetrySec: next }, 'telem-step');
+                }
+              }}
+              className="flex h-9 items-center justify-center rounded-lg border border-white/12 bg-zinc-900 font-mono-tabular text-[11px] font-bold text-white hover:border-[#DC2626] transition"
+            >
+              {delta > 0 ? `+${delta}s` : `${delta}s`}
+            </button>
+          ))}
+        </div>
+
+        <input
+          type="range"
+          min={0}
+          max={telemetryDurationSec}
+          step={0.05}
+          disabled={telemetrySync.isLocked}
+          value={Math.min(
+            telemetryDurationSec,
+            telemetrySync.isLocked ? resolvedTelemetrySec : telemetrySync.previewTelemetrySec
+          )}
+          onChange={(e) =>
+            onUpdateTelemetrySync?.(
+              { previewTelemetrySec: Number.parseFloat(e.target.value) },
+              'telem-scrub'
+            )
+          }
+          aria-label="Posição da telemetria para sincronia"
+          className="studio-slider w-full disabled:opacity-50"
+        />
+      </div>
+
+      {/* BOTÃO DE TRAVAR / DESTRAVAR SINCRONIA */}
+      {telemetrySync.isLocked ? (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-200">
+            <span className="inline-flex items-center gap-1.5">
+              <Lock className="h-3.5 w-3.5 text-emerald-400" />
+              <span>Sincronia Travada</span>
+            </span>
+            <span className="font-mono-tabular text-[11px]">
+              V {telemetrySync.videoAnchorSec.toFixed(1)}s ↔ GPS{' '}
+              {telemetrySync.telemetryAnchorSec.toFixed(1)}s
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onUnlockTelemetrySync?.()}
+            className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 text-xs font-bold text-white hover:border-[#DC2626] transition"
+          >
+            <Unlock className="h-4 w-4 text-[#FACC15]" />
+            <span>Destravar para Reajustar</span>
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => onLockTelemetrySyncHere?.()}
+          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-xs font-extrabold tracking-wide text-white shadow-lg shadow-[#DC2626]/25 hover:bg-[#B91C1C] transition"
+        >
+          <Lock className="h-4 w-4 shrink-0" />
+          <span>TRAVAR SINCRONIA AQUI</span>
+        </button>
+      )}
+    </div>
+  );
 
   // === TAB 1: PISTA (SINGLE-OPEN ACCORDIONS; NO DUPLICATE WATERMARK) ===
   if (activeTab === 'pista') {
@@ -595,7 +853,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
         <input
           ref={kmlInputRef}
           type="file"
-          accept=".kml,.xml,application/vnd.google-earth.kml+xml,text/xml,*/*"
+          accept=".kml,.xml,.json,application/json,application/vnd.google-earth.kml+xml,text/xml,*/*"
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
@@ -606,8 +864,12 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
 
         <AccordionSection
           id="kml"
-          title="Traçado .KML & Pista Ativa"
-          subtitle={activeStage?.customName || 'Selecionar especial'}
+          title="Traçado .KML / Telemetria .JSON"
+          subtitle={
+            activeTelemetryTrack
+              ? `JSON: ${activeTelemetryTrack.name} · ${activeTelemetryTrack.referenceDistanceKm.toFixed(1)} km`
+              : activeStage?.customName || 'Selecionar especial'
+          }
           icon={<Route className="h-5 w-5" />}
           isOpen={curOpen === 'kml'}
           onToggle={(id) => toggleAccordion('pista', id)}
@@ -619,7 +881,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
               className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-700 bg-zinc-950 px-4 text-xs font-semibold text-white hover:border-[#DC2626] transition whitespace-nowrap"
             >
               <Upload className="h-4 w-4 text-[#DC2626]" />
-              <span>Importar .KML</span>
+              <span>Importar .KML / .JSON</span>
             </button>
             <button
               type="button"
@@ -630,44 +892,89 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
             </button>
           </div>
 
-          {onLoadSuggestedTrack && (
-            <div className="space-y-2 rounded-xl border border-[#DC2626]/25 bg-zinc-950/90 p-3">
+          {telemetrySync.tracks.length > 0 && (
+            <div className="space-y-2 rounded-xl border border-[#DC2626]/35 bg-zinc-950/90 p-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-white">
-                  Pistas Sugeridas de Teste
+                  PitStop-Sports (.JSON) · {telemetrySync.tracks.length}{' '}
+                  {telemetrySync.tracks.length === 1 ? 'Pista' : 'Pistas'}
                 </span>
-                <span className="text-[10px] font-semibold text-[#DC2626]">
-                  1 toque · 3º Rally Integração
+                <span className="truncate max-w-[140px] text-[10px] font-semibold text-emerald-300">
+                  {telemetrySync.fileName || telemetrySync.appName}
                 </span>
               </div>
-              <div className="space-y-2">
-                {SUGGESTED_TEST_TRACKS.map((track) => {
-                  const isActiveSuggested =
-                    activeStage?.name === track.stageName ||
-                    activeStage?.customName === track.stageName;
+              <div className="space-y-1.5">
+                {telemetrySync.tracks.map((tr) => {
+                  const isSel = activeTelemetryTrack?.id === tr.id;
+                  const delKey = `tel-${tr.id}`;
+                  const isConfirming = confirmDeleteTrackKey === delKey;
                   return (
-                    <button
-                      key={track.id}
-                      type="button"
-                      onClick={() => onLoadSuggestedTrack(track.id)}
-                      className={`w-full rounded-xl border px-3 py-2.5 text-left transition ${
-                        isActiveSuggested
+                    <div
+                      key={tr.id}
+                      className={`flex items-center gap-2 rounded-xl border px-3 py-2 transition ${
+                        isSel
                           ? 'border-[#DC2626] bg-[#DC2626]/15'
-                          : 'border-white/12 bg-zinc-900/90 hover:border-[#DC2626]/60'
+                          : 'border-white/10 bg-zinc-900/90 hover:border-white/25'
                       }`}
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="text-xs font-bold text-white leading-snug">
-                          {track.label}
-                        </span>
-                        <span className="shrink-0 rounded-md bg-[#DC2626]/20 px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-red-200">
-                          {track.distanceLabel}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-[11px] font-mono-tabular text-[#CBD5E1]">
-                        {track.scheduleSummary}
-                      </p>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => onSelectTelemetryTrack?.(tr.id)}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-xs font-bold text-white">{tr.name}</span>
+                          <span className="shrink-0 rounded-md bg-zinc-950 px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-[#FACC15]">
+                            {tr.referenceDistanceKm.toFixed(1)} km
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-2 font-mono-tabular text-[10px] text-[#CBD5E1]">
+                          <span>Vmáx {tr.maxSpeedKmh} km/h</span>
+                          <span>·</span>
+                          <span>{tr.traps.length} parciais</span>
+                          <span>·</span>
+                          <span>{formatTelemetryClock(tr.durationMs, false)}</span>
+                        </div>
+                      </button>
+
+                      {onDeleteTelemetryTrack && (
+                        isConfirming ? (
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteTelemetryTrack(tr.id);
+                                setConfirmDeleteTrackKey(null);
+                              }}
+                              title="Confirmar exclusão da pista"
+                              aria-label="Confirmar exclusão"
+                              className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteTrackKey(null)}
+                              title="Cancelar exclusão"
+                              aria-label="Cancelar exclusão"
+                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-zinc-950 text-zinc-300 hover:text-white transition"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteTrackKey(delKey)}
+                            title="Excluir pista da lista"
+                            aria-label={`Excluir pista ${tr.name}`}
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-zinc-950 text-zinc-400 hover:border-[#DC2626]/50 hover:text-[#DC2626] transition"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -689,36 +996,95 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
           <div className="space-y-2.5">
             {visibleStages.map((stage) => {
               const isSelected = stage.id === activeStage?.id;
+              const delKey = `stage-${stage.id}`;
+              const isConfirming = confirmDeleteTrackKey === delKey;
               return (
-                <button
+                <div
                   key={stage.id}
-                  type="button"
-                  onClick={() => onSelectStage(stage.id)}
-                  className={`w-full min-h-[60px] rounded-xl border p-3.5 text-left transition ${
+                  className={`flex min-h-[60px] items-center gap-2 rounded-xl border p-3.5 transition ${
                     isSelected
                       ? 'border-[#DC2626] bg-[#DC2626]/10'
                       : 'border-white/10 bg-zinc-950 hover:border-white/25'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-sm font-bold text-white">
-                      {stage.customName}
-                    </span>
-                    {isSelected && <Check className="h-4 w-4 shrink-0 text-[#DC2626]" />}
-                  </div>
-                  <div className="mt-1 flex items-center gap-2 text-xs text-[#CBD5E1] font-mono-tabular">
-                    <span>{stage.distanceKm.toFixed(2)} km</span>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {stage.elevationSource === 'loading'
-                        ? 'Buscando altitude...'
-                        : `Alt ${stage.minElevation ?? '--'}–${stage.maxElevation ?? '--'}m`}
-                    </span>
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectStage(stage.id)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-bold text-white">
+                        {stage.customName}
+                      </span>
+                      {isSelected && <Check className="h-4 w-4 shrink-0 text-[#DC2626]" />}
+                    </div>
+                    <div className="mt-1 flex items-center gap-2 text-xs text-[#CBD5E1] font-mono-tabular">
+                      <span>{stage.distanceKm.toFixed(2)} km</span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {stage.elevationSource === 'loading'
+                          ? 'Buscando altitude...'
+                          : `Alt ${stage.minElevation ?? '--'}–${stage.maxElevation ?? '--'}m`}
+                      </span>
+                    </div>
+                  </button>
+
+                  {onDeleteStage && (
+                    isConfirming ? (
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDeleteStage(stage.id);
+                            setConfirmDeleteTrackKey(null);
+                          }}
+                          title="Confirmar exclusão da pista"
+                          aria-label="Confirmar exclusão"
+                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteTrackKey(null)}
+                          title="Cancelar exclusão"
+                          aria-label="Cancelar exclusão"
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-zinc-900 text-zinc-300 hover:text-white transition"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteTrackKey(delKey)}
+                        title="Excluir pista"
+                        aria-label={`Excluir pista ${stage.customName}`}
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-zinc-900 text-zinc-400 hover:border-[#DC2626]/50 hover:text-[#DC2626] transition"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )
+                  )}
+                </div>
               );
             })}
           </div>
+        </AccordionSection>
+
+        <AccordionSection
+          id="sync"
+          title="Alinhar Vídeo e Telemetria"
+          subtitle={
+            telemetrySync.isLocked
+              ? `Travado (V ${telemetrySync.videoAnchorSec.toFixed(1)}s = GPS ${telemetrySync.telemetryAnchorSec.toFixed(1)}s)`
+              : `${Math.round(liveTelemetrySample.speedKmh)} km/h · ${liveTelemetrySample.gTotal.toFixed(2)}G`
+          }
+          icon={<Gauge className="h-5 w-5" />}
+          isOpen={curOpen === 'sync'}
+          onToggle={(id) => toggleAccordion('pista', id)}
+        >
+          {renderSyncPanelBody()}
         </AccordionSection>
 
         {activeStage && (
@@ -853,7 +1219,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
           {state.media.backgroundMode === 'transparent' && (
             <div className="space-y-3 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3">
               <p className="text-xs text-zinc-200 leading-relaxed">
-                <strong>Foto PNG:</strong> Exporta 1080×1920 com fundo 100% transparente (canal Alfa).
+                <strong>Foto PNG:</strong> Exporta {dims.width}×{dims.height} com fundo 100% transparente (canal Alfa).
               </p>
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -1058,6 +1424,17 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
             e.target.value = '';
           }}
         />
+        <input
+          ref={splitSecondaryInputRef}
+          type="file"
+          accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/webm"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f && onUploadSplitSecondary) onUploadSplitSecondary(f);
+            e.target.value = '';
+          }}
+        />
 
         {videoMenuMode && isTransparent && (
           <div className="space-y-3 rounded-2xl border border-amber-400/30 bg-amber-500/10 p-4">
@@ -1119,7 +1496,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
             <div className="space-y-3 border-t border-white/10 pt-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-zinc-300">
-                  Zoom ({activeClip.zoom.toFixed(2)}x) · arraste ou faça pinça na tela
+                  {splitScreen.mode !== 'none' ? 'Zoom Metade 1' : 'Zoom'} ({activeClip.zoom.toFixed(2)}x) · arraste ou pinça
                 </span>
                 <button
                   type="button"
@@ -1191,6 +1568,176 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                   </div>
                 </>
               )}
+            </div>
+          )}
+        </AccordionSection>
+
+        <AccordionSection
+          id="split"
+          title="Modo Tela Dividida (2 Mídias)"
+          subtitle={
+            splitScreen.mode === 'none'
+              ? 'Único (Tela Cheia)'
+              : splitScreen.mode === 'top-bottom'
+              ? 'Cima / Baixo (2 quadros)'
+              : 'Lado a Lado (2 quadros)'
+          }
+          icon={<Columns2 className="h-5 w-5" />}
+          isOpen={curOpen === 'split'}
+          onToggle={(id) => toggleAccordion('midia', id)}
+        >
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                { id: 'none', label: 'Único', icon: <Square className="h-4 w-4" /> },
+                { id: 'top-bottom', label: 'Cima / Baixo', icon: <Rows2 className="h-4 w-4" /> },
+                { id: 'left-right', label: 'Lado a Lado', icon: <Columns2 className="h-4 w-4" /> },
+              ] as Array<{ id: SplitScreenMode; label: string; icon: React.ReactNode }>
+            ).map((opt) => {
+              const active = splitScreen.mode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onUpdateSplitScreen?.({ mode: opt.id })}
+                  className={`flex min-h-[46px] flex-col items-center justify-center gap-1 rounded-xl border px-2 py-1.5 text-[11px] font-semibold transition ${
+                    active
+                      ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                      : 'border-white/12 bg-zinc-950 text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  {opt.icon}
+                  <span>{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {splitScreen.mode !== 'none' && (
+            <div className="space-y-3 rounded-xl border border-white/10 bg-zinc-950/75 p-3">
+              <div>
+                <div className="flex justify-between text-xs mb-1">
+                  <span className="text-zinc-300 font-medium">Divisória entre quadros</span>
+                  <span className="font-mono-tabular text-zinc-100">{splitScreen.dividerGap} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={16}
+                  step={1}
+                  value={splitScreen.dividerGap}
+                  onChange={(e) =>
+                    onUpdateSplitScreen?.(
+                      { dividerGap: Number.parseInt(e.target.value, 10) },
+                      'split-gap'
+                    )
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              <div className="space-y-2 border-t border-white/10 pt-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-white">
+                    2ª Mídia (Metade {splitScreen.mode === 'top-bottom' ? 'Inferior' : 'Direita'})
+                  </span>
+                  {splitScreen.secondaryMedia && (
+                    <span className="rounded-md bg-zinc-900 px-2 py-0.5 text-[10px] font-bold uppercase text-[#FACC15]">
+                      {splitScreen.secondaryMedia.type === 'video' ? 'Vídeo' : 'Foto'}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => splitSecondaryInputRef.current?.click()}
+                    className="flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-600 bg-zinc-900 px-3 text-xs font-semibold text-white hover:border-[#DC2626] transition whitespace-nowrap"
+                  >
+                    <Upload className="h-4 w-4 shrink-0 text-[#DC2626]" />
+                    <span>
+                      {splitScreen.secondaryMedia ? 'Trocar 2ª Mídia' : 'Enviar Foto ou Vídeo'}
+                    </span>
+                  </button>
+
+                  {splitScreen.secondaryMedia && onRemoveSplitSecondary && (
+                    <button
+                      type="button"
+                      onClick={onRemoveSplitSecondary}
+                      aria-label="Remover 2ª mídia"
+                      className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-xl border border-white/12 bg-zinc-900 text-zinc-300 hover:border-[#DC2626] hover:text-[#DC2626] transition"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+
+                {splitScreen.secondaryMedia ? (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="text-[11px] text-[#CBD5E1] truncate">
+                      Arquivo: <strong className="text-white">{splitScreen.secondaryMedia.fileName}</strong>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-zinc-300">
+                        Zoom Metade 2 ({splitScreen.secondaryMedia.zoom.toFixed(2)}x) · arraste na tela
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onCenterSplitSecondary?.()}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-white/12 bg-zinc-900 px-2.5 text-xs font-semibold text-zinc-200 hover:text-white transition whitespace-nowrap"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>Centralizar</span>
+                      </button>
+                    </div>
+
+                    <input
+                      type="range"
+                      min={1}
+                      max={3}
+                      step={0.05}
+                      value={splitScreen.secondaryMedia.zoom}
+                      onChange={(e) =>
+                        onUpdateSplitSecondaryMedia?.(
+                          { zoom: Number.parseFloat(e.target.value) },
+                          'split-sec-zoom'
+                        )
+                      }
+                      className="studio-slider w-full"
+                    />
+
+                    {splitScreen.secondaryMedia.type === 'video' && (
+                      <div>
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-zinc-300 font-medium">Volume da 2ª Mídia</span>
+                          <span className="font-mono-tabular text-zinc-200">
+                            {Math.round(splitScreen.secondaryMedia.volume * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={splitScreen.secondaryMedia.volume}
+                          onChange={(e) =>
+                            onUpdateSplitSecondaryMedia?.(
+                              { volume: Number.parseFloat(e.target.value) },
+                              'split-sec-vol'
+                            )
+                          }
+                          className="studio-slider w-full"
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#CBD5E1] leading-relaxed">
+                    Combine 2 fotos ou 2 vídeos (ex: onboard + câmera externa) no mesmo quadro e arraste cada metade direto no preview.
+                  </p>
+                )}
+              </div>
             </div>
           )}
         </AccordionSection>
@@ -1482,11 +2029,11 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
     );
   }
 
-  // === TAB 3: CARDS (UNIFIED 2-COL QUICK GRID + SINGLE INLINE EDITOR) ===
+  // === TAB 3: CARDS (UNIFIED 2-COL QUICK GRID WITH ALL 17 CARDS VISIBLE + SINGLE INLINE EDITOR) ===
   if (activeTab === 'cards') {
     const rawOpen = openByTab.cards;
     const activeCardSection =
-      rawOpen === 'eventWatermark' ? 'watermark' : rawOpen || 'crewBadge';
+      rawOpen === 'eventWatermark' ? 'watermark' : rawOpen || 'hudFooter';
     const wm = state.eventWatermark;
 
     type QuickCardDef = {
@@ -1494,11 +2041,11 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
       sectionId: string;
       label: string;
       icon: React.ReactNode;
-      group: 'main' | 'tv';
+      group: 'main' | 'hud' | 'tv';
     };
 
     const allQuickCards: QuickCardDef[] = [
-      // Principais
+      // Principais (7)
       {
         id: 'crewBadge',
         sectionId: 'crewBadge',
@@ -1548,7 +2095,36 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
         icon: <Stamp className="h-3.5 w-3.5 shrink-0" />,
         group: 'main',
       },
-      // Transmissão Oficial TV (WRC / BR)
+      // Telemetria HUD GoPro (4)
+      {
+        id: 'hudFooter',
+        sectionId: 'hudFooter',
+        label: 'Rodapé HUD',
+        icon: <Activity className="h-3.5 w-3.5 shrink-0" />,
+        group: 'hud',
+      },
+      {
+        id: 'hudSpeedometer',
+        sectionId: 'hudSpeedometer',
+        label: 'Velocímetro',
+        icon: <Gauge className="h-3.5 w-3.5 shrink-0" />,
+        group: 'hud',
+      },
+      {
+        id: 'hudGForce',
+        sectionId: 'hudGForce',
+        label: 'Força G',
+        icon: <Activity className="h-3.5 w-3.5 shrink-0" />,
+        group: 'hud',
+      },
+      {
+        id: 'hudTimeDelta',
+        sectionId: 'hudTimeDelta',
+        label: 'Tempo & Delta',
+        icon: <Timer className="h-3.5 w-3.5 shrink-0" />,
+        group: 'hud',
+      },
+      // Transmissão Oficial TV WRC / BR (6)
       {
         id: 'interviewHeadline',
         sectionId: 'interviewHeadline',
@@ -1656,9 +2232,10 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
       );
     };
 
+    const isSyncMode = activeCardSection === 'sync';
     const activeCardMeta =
       allQuickCards.find((c) => c.sectionId === activeCardSection) || allQuickCards[0];
-    const activeCardVisible = isCardVisible(activeCardMeta.id);
+    const activeCardVisible = isSyncMode ? telemetrySync.isLocked : isCardVisible(activeCardMeta.id);
 
     return (
       <div className="space-y-3">
@@ -1686,8 +2263,21 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
             e.target.value = '';
           }}
         />
+        <input
+          ref={sponsorLogoInputRef}
+          type="file"
+          multiple
+          accept="image/png,image/jpeg,image/webp,image/svg+xml"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0 && onAddSponsorLogos) {
+              onAddSponsorLogos(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
 
-        {/* UNIFIED QUICK CARDS & TV WRC GRID */}
+        {/* UNIFIED QUICK CARDS & TV WRC GRID (ALL 17 CARDS VISIBLE AT ONCE) */}
         <div className="space-y-2.5 rounded-2xl border border-white/12 bg-[#111114] p-3">
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -1705,6 +2295,36 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
 
           <div className="grid grid-cols-2 gap-1.5">
             {allQuickCards.filter((c) => c.group === 'main').map(renderQuickCardTile)}
+          </div>
+
+          <div className="space-y-1.5 border-t border-white/10 pt-2">
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <div className="flex items-center gap-1.5">
+                <Gauge className="h-3.5 w-3.5 text-[#ef4444]" />
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#CBD5E1]">
+                  Telemetria HUD (GoPro)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpenByTab((prev) => ({ ...prev, cards: 'sync' }))}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold transition ${
+                  telemetrySync.isLocked
+                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
+                    : 'border-white/15 bg-zinc-950 text-[#CBD5E1] hover:border-[#DC2626] hover:text-white'
+                } ${isSyncMode ? 'ring-1 ring-white/80' : ''}`}
+              >
+                {telemetrySync.isLocked ? (
+                  <Lock className="h-2.5 w-2.5 text-emerald-400" />
+                ) : (
+                  <Gauge className="h-2.5 w-2.5 text-[#ef4444]" />
+                )}
+                <span>Alinhar Vídeo/GPS</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {allQuickCards.filter((c) => c.group === 'hud').map(renderQuickCardTile)}
+            </div>
           </div>
 
           <div className="space-y-1.5 border-t border-white/10 pt-2">
@@ -1744,41 +2364,57 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
           <ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#CBD5E1]" />
         </div>
 
-        {/* SINGLE ACTIVE CARD EDITOR (NO LONG LIST OF CLOSED ACCORDIONS) */}
+        {/* SINGLE ACTIVE CARD EDITOR */}
         <section className="rounded-2xl border border-[#ef4444]/55 bg-[#141418] overflow-hidden">
           <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#111114]/90 px-3.5 py-2.5">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="text-[#ef4444]">{activeCardMeta.icon}</span>
+              <span className="text-[#ef4444]">
+                {isSyncMode ? <Gauge className="h-3.5 w-3.5 shrink-0" /> : activeCardMeta.icon}
+              </span>
               <div className="min-w-0">
                 <div className="text-xs font-extrabold uppercase tracking-wide text-white truncate">
-                  Editar: {activeCardMeta.label}
+                  {isSyncMode ? 'Alinhar Vídeo e Telemetria' : `Editar: ${activeCardMeta.label}`}
                 </div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => toggleCardVisibility(activeCardMeta)}
-              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-bold transition ${
-                activeCardVisible
-                  ? 'border-[#ef4444] bg-[#ef4444]/20 text-white'
-                  : 'border-white/15 bg-zinc-950 text-[#CBD5E1]'
-              }`}
-            >
-              {activeCardVisible ? (
-                <>
-                  <Eye className="h-3.5 w-3.5 text-[#ef4444]" />
-                  <span>Ativo</span>
-                </>
-              ) : (
-                <>
-                  <EyeOff className="h-3.5 w-3.5" />
-                  <span>Oculto</span>
-                </>
-              )}
-            </button>
+
+            {isSyncMode ? (
+              <span
+                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-bold ${
+                  telemetrySync.isLocked
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                    : 'border-white/15 bg-zinc-950 text-[#CBD5E1]'
+                }`}
+              >
+                {telemetrySync.isLocked ? 'Travado' : 'Livre'}
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => toggleCardVisibility(activeCardMeta)}
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-bold transition ${
+                  activeCardVisible
+                    ? 'border-[#ef4444] bg-[#ef4444]/20 text-white'
+                    : 'border-white/15 bg-zinc-950 text-[#CBD5E1]'
+                }`}
+              >
+                {activeCardVisible ? (
+                  <>
+                    <Eye className="h-3.5 w-3.5 text-[#ef4444]" />
+                    <span>Ativo</span>
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="h-3.5 w-3.5" />
+                    <span>Oculto</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
           <div className="p-3.5 space-y-3">
+            {activeCardSection === 'sync' && renderSyncPanelBody()}
             {activeCardSection === 'eventHeader' && (
               <>
                 <div>
@@ -2681,6 +3317,124 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
               </>
             )}
 
+            {(activeCardSection === 'hudFooter' ||
+              activeCardSection === 'hudSpeedometer' ||
+              activeCardSection === 'hudGForce' ||
+              activeCardSection === 'hudTimeDelta') && (() => {
+              const hudId = activeCardSection as
+                | 'hudFooter'
+                | 'hudSpeedometer'
+                | 'hudGForce'
+                | 'hudTimeDelta';
+              const hudOv = state.overlays[hudId];
+              return (
+                <>
+                  <div className="grid grid-cols-3 gap-2 rounded-xl border border-white/10 bg-zinc-950/90 p-2.5 text-center">
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase text-[#CBD5E1]">
+                        Velocidade
+                      </div>
+                      <div className="font-mono-tabular text-sm font-extrabold text-white">
+                        {Math.round(liveTelemetrySample.speedKmh)} km/h
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase text-[#CBD5E1]">
+                        Força G
+                      </div>
+                      <div className="font-mono-tabular text-sm font-extrabold text-[#FACC15]">
+                        {liveTelemetrySample.gTotal.toFixed(2)}G
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase text-[#CBD5E1]">
+                        {liveTelemetrySample.hasRealTelemetry ? '.JSON Real' : 'Estimado'}
+                      </div>
+                      <div className="font-mono-tabular text-sm font-extrabold text-emerald-300">
+                        {liveTelemetrySample.deltaText}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onUpdateOverlay(hudId, { bgStyle: 'clean' })}
+                      className={`min-h-[38px] rounded-xl border px-2 text-xs font-semibold transition ${
+                        hudOv.bgStyle === 'clean'
+                          ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                          : 'border-white/12 bg-zinc-950 text-[#CBD5E1] hover:text-white'
+                      }`}
+                    >
+                      Transparente
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateOverlay(hudId, { bgStyle: 'card' })}
+                      className={`min-h-[38px] rounded-xl border px-2 text-xs font-semibold transition ${
+                        hudOv.bgStyle === 'card'
+                          ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                          : 'border-white/12 bg-zinc-950 text-[#CBD5E1] hover:text-white'
+                      }`}
+                    >
+                      Card Escuro
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateOverlay(hudId, {
+                            scale: Math.max(0.6, Number((hudOv.scale - 0.1).toFixed(2))),
+                          })
+                        }
+                        className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/12 bg-zinc-950 text-sm font-bold text-white hover:border-[#DC2626]"
+                        aria-label="Diminuir tamanho"
+                      >
+                        −
+                      </button>
+                      <span className="w-12 text-center font-mono-tabular text-xs font-bold text-white">
+                        {Math.round(hudOv.scale * 100)}%
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateOverlay(hudId, {
+                            scale: Math.min(1.8, Number((hudOv.scale + 0.1).toFixed(2))),
+                          })
+                        }
+                        className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/12 bg-zinc-950 text-sm font-bold text-white hover:border-[#DC2626]"
+                        aria-label="Aumentar tamanho"
+                      >
+                        +
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onUpdateOverlay(hudId, { x: 0.5 })}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/12 bg-zinc-950 px-3 text-xs font-semibold text-white hover:border-[#DC2626]"
+                    >
+                      <AlignCenter className="h-3.5 w-3.5 text-[#DC2626]" />
+                      <span>Centralizar</span>
+                    </button>
+                  </div>
+
+                  <AnimationAndTimingControls
+                    enterAnimation={hudOv.enterAnimation}
+                    loopAnimation={hudOv.loopAnimation}
+                    exitAnimation={hudOv.exitAnimation}
+                    startTime={hudOv.startTime}
+                    endTime={hudOv.endTime}
+                    totalDuration={totalDuration}
+                    onChange={(patch) => onUpdateOverlay(hudId, patch)}
+                  />
+                </>
+              );
+            })()}
+
             {activeCardSection === 'watermark' && (
               <>
                 <div className="flex items-center gap-3">
@@ -2715,7 +3469,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                       )}
                     </div>
                     <p className="text-[11px] text-[#CBD5E1] leading-snug">
-                      Posição e opacidade em tempo real no Preview 9:16.
+                      Posição e opacidade em tempo real no Preview {dims.shortLabel}.
                     </p>
                   </div>
                 </div>
@@ -2772,6 +3526,191 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                   totalDuration={totalDuration}
                   onChange={(patch) => onUpdateOverlay('eventWatermark', patch)}
                 />
+
+                {/* BARRA DE PATROCINADORES / APOIADORES (ATÉ 5 LOGOS) */}
+                <div className="space-y-3 border-t border-white/12 pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-white">
+                        Barra de Patrocinadores
+                      </div>
+                      <div className="text-[11px] text-[#CBD5E1]">
+                        Até 5 logos centralizados no topo ou rodapé
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateSponsorBar?.({ enabled: !sponsorBar.enabled })
+                      }
+                      className={`min-h-[34px] rounded-xl border px-3 text-xs font-bold transition whitespace-nowrap ${
+                        sponsorBar.enabled
+                          ? 'border-[#DC2626] bg-[#DC2626] text-white'
+                          : 'border-white/15 bg-zinc-950 text-[#CBD5E1]'
+                      }`}
+                    >
+                      {sponsorBar.enabled ? 'Ativa' : 'Oculta'}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={sponsorBar.logos.length >= 5}
+                      onClick={() => sponsorLogoInputRef.current?.click()}
+                      className="flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-600 bg-zinc-950 px-3 text-xs font-semibold text-white hover:border-[#DC2626] disabled:opacity-40 transition whitespace-nowrap"
+                    >
+                      <ImagePlus className="h-4 w-4 shrink-0 text-[#DC2626]" />
+                      <span>
+                        {sponsorBar.logos.length >= 5
+                          ? 'Limite de 5 logos atingido'
+                          : `Adicionar Logos (${sponsorBar.logos.length}/5)`}
+                      </span>
+                    </button>
+                  </div>
+
+                  {sponsorBar.logos.length > 0 && (
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {sponsorBar.logos.map((logo) => {
+                        const processedCanvas = sponsorCanvases?.get(logo.id);
+                        const previewSrc = processedCanvas
+                          ? processedCanvas.toDataURL()
+                          : logo.src;
+                        return (
+                          <div
+                            key={logo.id}
+                            className="studio-checkerboard relative flex aspect-square items-center justify-center overflow-hidden rounded-xl border border-white/15 p-1"
+                          >
+                            <img
+                              src={previewSrc}
+                              alt={logo.name}
+                              className="max-h-full max-w-full object-contain"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => onRemoveSponsorLogo?.(logo.id)}
+                              aria-label={`Remover ${logo.name}`}
+                              className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/80 text-white hover:bg-[#DC2626] transition"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSponsorBar?.({ position: 'bottom' })}
+                      className={`min-h-[38px] rounded-xl border px-2 text-xs font-semibold transition ${
+                        sponsorBar.position === 'bottom'
+                          ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                          : 'border-white/12 bg-zinc-950 text-[#CBD5E1] hover:text-white'
+                      }`}
+                    >
+                      Rodapé
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSponsorBar?.({ position: 'top' })}
+                      className={`min-h-[38px] rounded-xl border px-2 text-xs font-semibold transition ${
+                        sponsorBar.position === 'top'
+                          ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                          : 'border-white/12 bg-zinc-950 text-[#CBD5E1] hover:text-white'
+                      }`}
+                    >
+                      Topo
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSponsorBar?.({ mode: 'cutout' })}
+                      className={`min-h-[38px] rounded-xl border px-2 text-xs font-semibold transition ${
+                        sponsorBar.mode === 'cutout'
+                          ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                          : 'border-white/12 bg-zinc-950 text-[#CBD5E1] hover:text-white'
+                      }`}
+                    >
+                      Fundo Limpo (Branco)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSponsorBar?.({ mode: 'original' })}
+                      className={`min-h-[38px] rounded-xl border px-2 text-xs font-semibold transition ${
+                        sponsorBar.mode === 'original'
+                          ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
+                          : 'border-white/12 bg-zinc-950 text-[#CBD5E1] hover:text-white'
+                      }`}
+                    >
+                      Colorido Original
+                    </button>
+                  </div>
+
+                  <label className="flex min-h-[42px] items-center justify-between gap-3 rounded-xl border border-white/10 bg-zinc-950 px-3 py-2 cursor-pointer">
+                    <span className="text-xs text-zinc-200">
+                      Faixa escura translúcida atrás dos logos
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={sponsorBar.showBackdrop}
+                      onChange={(e) =>
+                        onUpdateSponsorBar?.({ showBackdrop: e.target.checked })
+                      }
+                      className="h-4 w-4 shrink-0 accent-[#DC2626] rounded"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex items-center justify-between text-xs mb-1">
+                        <span className="text-white font-semibold">Tamanho</span>
+                        <span className="font-mono-tabular font-semibold text-white">
+                          {Math.round((sponsorBar.size ?? 1) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.7}
+                        max={1.4}
+                        step={0.05}
+                        value={sponsorBar.size ?? 1}
+                        onChange={(e) =>
+                          onUpdateSponsorBar?.(
+                            { size: Number.parseFloat(e.target.value) },
+                            'sponsor-size'
+                          )
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between text-xs mb-1">
+                        <span className="text-white font-semibold">Opacidade</span>
+                        <span className="font-mono-tabular font-semibold text-white">
+                          {Math.round((sponsorBar.opacity ?? 0.9) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.2}
+                        max={1}
+                        step={0.05}
+                        value={sponsorBar.opacity ?? 0.9}
+                        onChange={(e) =>
+                          onUpdateSponsorBar?.(
+                            { opacity: Number.parseFloat(e.target.value) },
+                            'sponsor-opacity'
+                          )
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                  </div>
+                </div>
               </>
             )}
           </div>
@@ -2790,6 +3729,10 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
     'podiumSeal',
     'elevationChart',
     'eventWatermark',
+    'hudFooter',
+    'hudSpeedometer',
+    'hudGForce',
+    'hudTimeDelta',
     'interviewHeadline',
     'gpsLocation',
     'stageSchedule',
@@ -3321,7 +4264,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                   </div>
                   <div className="font-mono-tabular text-[10px] text-[#CBD5E1]">
                     {(ov.startTime ?? 0).toFixed(1)}s – {effEnd.toFixed(1)}s ·{' '}
-                    {ov.bgStyle === 'card' ? 'Card Escuro' : 'Fundo Limpo'}
+                    {ov.bgStyle === 'card' ? 'Card Escuro' : 'Transparente'}
                   </div>
                 </button>
 

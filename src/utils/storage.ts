@@ -3,7 +3,11 @@ import type {
   CrewFlagId,
   EventWatermarkConfig,
   SavedCrewProfile,
+  SponsorBarConfig,
+  SplitScreenConfig,
   StudioState,
+  TelemetrySyncConfig,
+  TelemetryTrack,
   TimelineClip,
 } from '../types/studio';
 
@@ -35,6 +39,33 @@ export const DEFAULT_EVENT_WATERMARK: EventWatermarkConfig = {
   src: null,
   mode: 'cutout',
   opacity: 0.45,
+};
+
+export const DEFAULT_SPONSOR_BAR: SponsorBarConfig = {
+  enabled: false,
+  logos: [],
+  position: 'bottom',
+  mode: 'cutout',
+  size: 1,
+  opacity: 0.9,
+  showBackdrop: true,
+};
+
+export const DEFAULT_SPLIT_SCREEN: SplitScreenConfig = {
+  mode: 'none',
+  dividerGap: 6,
+  secondaryMedia: null,
+};
+
+export const DEFAULT_TELEMETRY_SYNC: TelemetrySyncConfig = {
+  appName: 'PitStop-Sports',
+  fileName: '',
+  tracks: [],
+  activeTrackId: null,
+  videoAnchorSec: 0,
+  telemetryAnchorSec: 0,
+  isLocked: false,
+  previewTelemetrySec: 0,
 };
 
 export const CREW_FLAG_OPTIONS: Array<{ id: CrewFlagId; label: string }> = [
@@ -183,7 +214,25 @@ export function saveStudioSessionCache(state: StudioState): void {
       .filter((c) => !c.src.startsWith('blob:'))
       .map((c) => ({ ...c }));
 
+    const safeSplitSecondary =
+      state.splitScreen?.secondaryMedia &&
+      !state.splitScreen.secondaryMedia.src.startsWith('blob:')
+        ? state.splitScreen.secondaryMedia
+        : null;
+
+    const compactTracks: TelemetryTrack[] = (state.telemetrySync?.tracks || [])
+      .slice(0, 6)
+      .map((tr) => {
+        if (tr.baseTrace.length <= 900) return tr;
+        const step = Math.ceil(tr.baseTrace.length / 900);
+        const sampled = tr.baseTrace.filter((_, idx) => idx % step === 0);
+        const last = tr.baseTrace[tr.baseTrace.length - 1];
+        if (sampled[sampled.length - 1] !== last) sampled.push(last);
+        return { ...tr, baseTrace: sampled };
+      });
+
     const payload = {
+      aspectRatio: state.aspectRatio || '9:16',
       stages: state.stages,
       activeStageId: state.activeStageId,
       ignoreTransit: state.ignoreTransit,
@@ -191,6 +240,12 @@ export function saveStudioSessionCache(state: StudioState): void {
       clips: safeClips,
       activeClipId: safeClips[0]?.id || '',
       media: state.media,
+      splitScreen: state.splitScreen
+        ? {
+            ...state.splitScreen,
+            secondaryMedia: safeSplitSecondary,
+          }
+        : DEFAULT_SPLIT_SCREEN,
       overlays: state.overlays,
       minimap: state.minimap,
       stageStats: state.stageStats,
@@ -203,6 +258,12 @@ export function saveStudioSessionCache(state: StudioState): void {
         ...state.eventWatermark,
         src: safeWatermarkSrc,
       },
+      sponsorBar: state.sponsorBar
+        ? {
+            ...state.sponsorBar,
+            logos: state.sponsorBar.logos.filter((l) => !l.src.startsWith('blob:')),
+          }
+        : DEFAULT_SPONSOR_BAR,
       gpsLocation: state.gpsLocation,
       stageSchedule: state.stageSchedule,
       stageIntro: state.stageIntro,
@@ -214,6 +275,12 @@ export function saveStudioSessionCache(state: StudioState): void {
         state.soundtrack && !state.soundtrack.src?.startsWith('blob:')
           ? state.soundtrack
           : undefined,
+      telemetrySync: state.telemetrySync
+        ? {
+            ...state.telemetrySync,
+            tracks: compactTracks,
+          }
+        : DEFAULT_TELEMETRY_SYNC,
     };
     localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(payload));
   } catch {

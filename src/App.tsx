@@ -8,12 +8,12 @@ import {
   Film,
   Grid,
   Home,
-  LayoutTemplate,
   Map as MapIcon,
   Maximize2,
   Minimize2,
   Pause,
   Play,
+  Plus,
   Redo2,
   RotateCcw,
   Route,
@@ -35,6 +35,7 @@ import {
 import { HomeScreen } from './components/HomeScreen';
 import { TimelineStudio } from './components/TimelineStudio';
 import type {
+  AspectRatioId,
   BroadcastBarConfig,
   CrewBadgeConfig,
   EnterAnimationType,
@@ -55,12 +56,22 @@ import type {
   SavedCrewProfile,
   SelectedElement,
   SoundtrackConfig,
+  SplitMediaConfig,
+  SplitScreenConfig,
+  SponsorBarConfig,
+  SponsorLogoItem,
   StageIntroConfig,
   StageScheduleConfig,
   StageStatsConfig,
   StudioState,
+  TelemetrySyncConfig,
   TimelineClip,
 } from './types/studio';
+import {
+  ASPECT_RATIO_OPTIONS,
+  clampStudioElementsToAspectRatio,
+  getCanvasDimensions,
+} from './utils/canvasRenderer';
 import {
   deleteOfflineDraft,
   duplicateOfflineDraft,
@@ -79,17 +90,17 @@ import {
   type ExportedMediaAsset,
 } from './utils/exporter';
 import {
-  RALLY_INTEGRACAO_TEST_KML,
   SAMPLE_RALLY_KML,
-  SUGGESTED_TEST_TRACKS,
+  buildEventSummaryFromStages,
   parseKmlDocument,
-  type SuggestedTestTrack,
 } from './utils/kmlParser';
 import { applyLayoutPreset } from './utils/layoutPresets';
 import {
   DEFAULT_CREW_BADGE,
   DEFAULT_EVENT_WATERMARK,
-  hasSavedStudioSession,
+  DEFAULT_SPLIT_SCREEN,
+  DEFAULT_SPONSOR_BAR,
+  DEFAULT_TELEMETRY_SYNC,
   loadActiveCrewProfileId,
   loadCrewProfileCache,
   loadCrewProfiles,
@@ -102,6 +113,12 @@ import {
   saveEventWatermarkCache,
   saveStudioSessionCache,
 } from './utils/storage';
+import {
+  isPitstopTelemetryJson,
+  parsePitstopTelemetryJson,
+  resolveActiveTelemetryTrack,
+  resolveTelemetryTimeSec,
+} from './utils/telemetryParser';
 import { getTotalTimelineDuration, resolveClipAtTime } from './utils/timeline';
 import { fileToCompactDataUrl, generateProcessedWatermarkCanvas } from './utils/watermarkProcessor';
 
@@ -221,12 +238,14 @@ function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
   const cachedWatermark = loadEventWatermarkCache();
 
   return {
+    aspectRatio: '9:16',
     stages: initialStages,
     activeStageId: firstVisible?.id || '',
     ignoreTransit: true,
     durationSec: 15,
     clips: [defaultClip],
     activeClipId: defaultClip.id,
+    splitScreen: { ...DEFAULT_SPLIT_SCREEN },
     media: {
       brightness: 1,
       contrast: 1,
@@ -237,19 +256,23 @@ function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
       transparentVideoBg: 'chroma-green',
     },
     overlays: {
-      eventHeader: makeBaseOverlay(0.5, 0.095, 0.96, true, 'card'),
-      minimap: makeBaseOverlay(0.74, 0.31, 0.95, true, 'clean'),
-      stageStats: makeBaseOverlay(0.32, 0.59, 0.95, true, 'card'),
-      crewBadge: makeBaseOverlay(0.35, 0.735, 0.96, true, 'card'),
-      podiumSeal: makeBaseOverlay(0.83, 0.735, 0.96, true, 'card'),
-      elevationChart: makeBaseOverlay(0.5, 0.875, 0.96, true, 'card'),
+      eventHeader: makeBaseOverlay(0.5, 0.095, 0.96, false, 'card'),
+      minimap: makeBaseOverlay(0.74, 0.31, 0.95, false, 'clean'),
+      stageStats: makeBaseOverlay(0.32, 0.59, 0.95, false, 'card'),
+      crewBadge: makeBaseOverlay(0.35, 0.735, 0.96, false, 'card'),
+      podiumSeal: makeBaseOverlay(0.83, 0.735, 0.96, false, 'card'),
+      elevationChart: makeBaseOverlay(0.5, 0.875, 0.96, false, 'card'),
       gpsLocation: makeBaseOverlay(0.42, 0.22, 0.95, false, 'clean', 'slide'),
       stageSchedule: makeBaseOverlay(0.5, 0.49, 0.96, false, 'card', 'slide'),
       stageIntro: makeBaseOverlay(0.5, 0.46, 0.94, false, 'card', 'zoom-in'),
       broadcastBar: makeBaseOverlay(0.5, 0.88, 0.98, false, 'card', 'slide', 'none', 'slide-out'),
       interviewHeadline: makeBaseOverlay(0.5, 0.78, 0.96, false, 'card', 'typewriter', 'none', 'fade-out'),
-      eventWatermark: makeBaseOverlay(0.8, 0.78, 0.9, true, 'clean'),
+      eventWatermark: makeBaseOverlay(0.8, 0.78, 0.9, false, 'clean'),
       eventSummary: makeBaseOverlay(0.5, 0.48, 0.94, false, 'card', 'slide'),
+      hudFooter: makeBaseOverlay(0.5, 0.875, 0.96, true, 'clean'),
+      hudSpeedometer: makeBaseOverlay(0.22, 0.72, 0.92, false, 'clean'),
+      hudGForce: makeBaseOverlay(0.78, 0.72, 0.92, false, 'clean'),
+      hudTimeDelta: makeBaseOverlay(0.5, 0.22, 0.95, false, 'card'),
     },
     minimap: {
       color: '#DC2626',
@@ -303,6 +326,8 @@ function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
       volume: 0.65,
       offsetSec: 0,
     },
+    sponsorBar: { ...DEFAULT_SPONSOR_BAR, logos: [] },
+    telemetrySync: { ...DEFAULT_TELEMETRY_SYNC },
   };
 }
 
@@ -395,9 +420,19 @@ function buildInitialState(): StudioState {
     return {
       ...baseState,
       ...cachedSession,
+      aspectRatio:
+        cachedSession.aspectRatio === '4:5' || cachedSession.aspectRatio === '1:1'
+          ? cachedSession.aspectRatio
+          : '9:16',
       stages: mergedStages,
       clips: mergedClips,
       activeClipId: cachedSession.activeClipId || mergedClips[0]?.id || fallbackClip.id,
+      splitScreen: cachedSession.splitScreen
+        ? {
+            ...DEFAULT_SPLIT_SCREEN,
+            ...cachedSession.splitScreen,
+          }
+        : baseState.splitScreen,
       media: {
         ...baseState.media,
         ...(cachedSession.media || {}),
@@ -433,6 +468,24 @@ function buildInitialState(): StudioState {
       soundtrack: cachedSession.soundtrack
         ? { ...baseState.soundtrack!, ...cachedSession.soundtrack }
         : baseState.soundtrack,
+      sponsorBar: cachedSession.sponsorBar
+        ? {
+            ...DEFAULT_SPONSOR_BAR,
+            ...cachedSession.sponsorBar,
+            logos: Array.isArray(cachedSession.sponsorBar.logos)
+              ? cachedSession.sponsorBar.logos.slice(0, 5)
+              : [],
+          }
+        : baseState.sponsorBar,
+      telemetrySync: cachedSession.telemetrySync
+        ? {
+            ...DEFAULT_TELEMETRY_SYNC,
+            ...cachedSession.telemetrySync,
+            tracks: Array.isArray(cachedSession.telemetrySync.tracks)
+              ? cachedSession.telemetrySync.tracks
+              : [],
+          }
+        : baseState.telemetrySync,
     };
   }
 
@@ -511,9 +564,7 @@ export default function App() {
   }, []);
 
   const [mainStep, setMainStep] = useState<MainMenuStep>('home');
-  const [savedSessionExists, setSavedSessionExists] = useState<boolean>(() =>
-    hasSavedStudioSession()
-  );
+  const [hasEnteredStudio, setHasEnteredStudio] = useState(false);
   const [crewProfiles, setCrewProfiles] = useState<SavedCrewProfile[]>(() => loadCrewProfiles());
   const [activeCrewProfileId, setActiveCrewProfileId] = useState<string>(() =>
     loadActiveCrewProfileId()
@@ -531,12 +582,15 @@ export default function App() {
     setSelectedElement(null);
     if (step === 'home') {
       setIsPlaying(false);
-    } else if (step === 'video') {
-      setTimelineCollapsed(false);
-      setMobileStep('edit');
-    } else if (step === 'dados') {
-      setActiveTab((cur) => (cur === 'midia' ? 'pista' : cur));
-      setMobileSubTab((cur) => (cur === 'midia' ? 'pista' : cur));
+    } else {
+      setHasEnteredStudio(true);
+      if (step === 'video') {
+        setTimelineCollapsed(false);
+        setMobileStep('edit');
+      } else if (step === 'dados') {
+        setActiveTab((cur) => (cur === 'midia' ? 'pista' : cur));
+        setMobileSubTab((cur) => (cur === 'midia' ? 'pista' : cur));
+      }
     }
     setMainStep(step);
   }, []);
@@ -548,6 +602,7 @@ export default function App() {
   // Playback (imperative playheadRef drives 60 FPS canvas/needle; React state throttled to 250ms)
   const [currentTime, setCurrentTime] = useState<number>(3.5);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isTelemetryPlaying, setIsTelemetryPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const playheadRef = useRef<number>(3.5);
   const isPlayingRef = useRef<boolean>(false);
@@ -574,10 +629,10 @@ export default function App() {
     setCurrentTime(tSec);
   }, []);
 
-  // Fullscreen Studio Mode + Quick Text Edit overlay + Montar Vídeo overlay toggle
+  // Fullscreen Studio Mode + Quick Text Edit overlay + quick add media ref
   const [isFullscreenPreview, setIsFullscreenPreview] = useState(false);
-  const [showVideoOverlays, setShowVideoOverlays] = useState(false);
   const [editingFullscreenEl, setEditingFullscreenEl] = useState<SelectedElement>(null);
+  const quickAddMediaInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!isFullscreenPreview) {
@@ -603,6 +658,9 @@ export default function App() {
   const [mediaVersion, setMediaVersion] = useState(0);
   const [logoEl, setLogoEl] = useState<HTMLImageElement | null>(null);
   const [watermarkEl, setWatermarkEl] = useState<HTMLCanvasElement | null>(null);
+  const [sponsorCanvases, setSponsorCanvases] = useState<Map<string, HTMLCanvasElement>>(
+    () => new Map()
+  );
   const objectUrlsRef = useRef<string[]>([]);
   const soundtrackAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -723,7 +781,6 @@ export default function App() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       saveStudioSessionCache(state);
-      setSavedSessionExists(true);
     }, 350);
     return () => window.clearTimeout(timer);
   }, [state]);
@@ -742,6 +799,9 @@ export default function App() {
   // Sync loaded media elements for every clip in state.clips
   useEffect(() => {
     const validIds = new Set(state.clips.map((c) => c.id));
+    if (state.splitScreen?.secondaryMedia) {
+      validIds.add('split-secondary');
+    }
 
     // Dispose removed clips
     for (const [id, el] of mediaMapRef.current.entries()) {
@@ -841,6 +901,108 @@ export default function App() {
     }
   }, [state.clips, showToast]);
 
+  // Sync loaded secondary media element for Split Screen ('split-secondary')
+  useEffect(() => {
+    const sec = state.splitScreen?.secondaryMedia;
+    if (!sec) {
+      const oldEl = mediaMapRef.current.get('split-secondary');
+      if (oldEl instanceof HTMLVideoElement) {
+        oldEl.pause();
+        oldEl.removeAttribute('src');
+        oldEl.load();
+      }
+      if (mediaMapRef.current.has('split-secondary')) {
+        mediaMapRef.current.delete('split-secondary');
+        loadedSrcRef.current.delete('split-secondary');
+        setMediaVersion((v) => v + 1);
+      }
+      return;
+    }
+
+    const prevSrc = loadedSrcRef.current.get('split-secondary');
+    if (prevSrc === sec.src && mediaMapRef.current.has('split-secondary')) {
+      return;
+    }
+
+    const oldEl = mediaMapRef.current.get('split-secondary');
+    if (oldEl instanceof HTMLVideoElement) {
+      oldEl.pause();
+      oldEl.removeAttribute('src');
+      oldEl.load();
+    }
+
+    loadedSrcRef.current.set('split-secondary', sec.src);
+
+    if (sec.type === 'image') {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (loadedSrcRef.current.get('split-secondary') === sec.src) {
+          mediaMapRef.current.set('split-secondary', img);
+          setMediaVersion((v) => v + 1);
+        }
+      };
+      img.onerror = () => {
+        if (loadedSrcRef.current.get('split-secondary') === sec.src) {
+          showToast(`Não foi possível carregar a 2ª imagem "${sec.fileName}".`, 'error');
+        }
+      };
+      img.src = sec.src;
+    } else {
+      const vid = document.createElement('video');
+      vid.crossOrigin = 'anonymous';
+      vid.playsInline = true;
+      vid.muted = true;
+      vid.loop = true;
+      vid.preload = 'auto';
+
+      vid.onloadedmetadata = () => {
+        if (loadedSrcRef.current.get('split-secondary') !== sec.src) return;
+        const origDur =
+          Number.isFinite(vid.duration) && vid.duration > 0
+            ? Number(vid.duration.toFixed(2))
+            : null;
+        if (origDur) {
+          setState((prev) => {
+            const cur = prev.splitScreen;
+            if (!cur?.secondaryMedia) return prev;
+            return {
+              ...prev,
+              splitScreen: {
+                ...cur,
+                secondaryMedia: {
+                  ...cur.secondaryMedia,
+                  rawDuration: origDur,
+                },
+              },
+            };
+          });
+        }
+      };
+
+      vid.onloadeddata = () => {
+        if (loadedSrcRef.current.get('split-secondary') !== sec.src) return;
+        mediaMapRef.current.set('split-secondary', vid);
+        vid.currentTime = 0;
+        setMediaVersion((v) => v + 1);
+      };
+
+      vid.onseeked = () => {
+        if (loadedSrcRef.current.get('split-secondary') === sec.src && !isPlayingRef.current) {
+          setMediaVersion((v) => v + 1);
+        }
+      };
+
+      vid.onerror = () => {
+        if (loadedSrcRef.current.get('split-secondary') === sec.src) {
+          showToast(`Formato da 2ª mídia "${sec.fileName}" não suportado.`, 'error');
+        }
+      };
+
+      vid.src = sec.src;
+    }
+  }, [state.splitScreen?.secondaryMedia?.src, state.splitScreen?.secondaryMedia?.type, showToast]);
+
   // Load header logo image whenever logoSrc changes
   useEffect(() => {
     if (!state.eventHeader.logoSrc) {
@@ -883,6 +1045,42 @@ export default function App() {
     };
   }, [state.eventWatermark.src, state.eventWatermark.mode]);
 
+  // Process Sponsor Bar logos whenever logos list or cutout mode changes
+  useEffect(() => {
+    const logos = state.sponsorBar?.logos || [];
+    const mode = state.sponsorBar?.mode || 'cutout';
+    if (logos.length === 0) {
+      setSponsorCanvases(new Map());
+      return;
+    }
+    let cancelled = false;
+    Promise.all(
+      logos.map(
+        (logo) =>
+          new Promise<[string, HTMLCanvasElement | null]>((resolve) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => {
+              resolve([logo.id, generateProcessedWatermarkCanvas(img, mode)]);
+            };
+            img.onerror = () => resolve([logo.id, null]);
+            img.src = logo.src;
+          })
+      )
+    ).then((entries) => {
+      if (cancelled) return;
+      const nextMap = new Map<string, HTMLCanvasElement>();
+      for (const [id, canvas] of entries) {
+        if (canvas) nextMap.set(id, canvas);
+      }
+      setSponsorCanvases(nextMap);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [state.sponsorBar?.logos, state.sponsorBar?.mode]);
+
   // Fetch real elevation for active stage if not yet loaded
   const fetchingElevationIdsRef = useRef<Set<string>>(new Set());
   const fetchElevationForStage = useCallback((stage: RallyStage, force = false) => {
@@ -910,6 +1108,8 @@ export default function App() {
   // Sync multi-clip video elements during playback & scrubbing
   const clipsRef = useRef(state.clips);
   clipsRef.current = state.clips;
+  const splitScreenRef = useRef(state.splitScreen);
+  splitScreenRef.current = state.splitScreen;
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
   const bgModeRef = useRef(state.media.backgroundMode);
@@ -951,8 +1151,32 @@ export default function App() {
           }
         }
       }
+
+      if (
+        state.splitScreen?.mode !== 'none' &&
+        state.splitScreen?.secondaryMedia?.type === 'video'
+      ) {
+        const secEl = mediaMapRef.current.get('split-secondary');
+        if (secEl instanceof HTMLVideoElement && secEl.readyState >= 1 && secEl.duration > 0) {
+          const secTarget = Math.max(
+            0,
+            Math.min(currentTime % secEl.duration, secEl.duration - 0.02)
+          );
+          if (Math.abs(secEl.currentTime - secTarget) > 0.05) {
+            secEl.currentTime = secTarget;
+          }
+        }
+      }
     }
-  }, [isPlaying, currentTime, state.clips, state.media.backgroundMode, mediaVersion]);
+  }, [
+    isPlaying,
+    currentTime,
+    state.clips,
+    state.media.backgroundMode,
+    state.splitScreen?.mode,
+    state.splitScreen?.secondaryMedia?.src,
+    mediaVersion,
+  ]);
 
   // Effect B: Active 60 FPS playback loop — native video.play() with ZERO forced seeking and 250ms React state throttling
   useEffect(() => {
@@ -962,6 +1186,7 @@ export default function App() {
     let lastTs = performance.now();
     let lastUiSyncTs = lastTs;
     let activeClipId: string | null = null;
+    let secSynced = false;
 
     const step = (now: number) => {
       const dt = Math.min(0.1, (now - lastTs) / 1000);
@@ -970,14 +1195,52 @@ export default function App() {
       const dur = Math.max(0.1, totalDuration);
       let next = playheadRef.current;
 
+      const secCfg = splitScreenRef.current;
+      const hasActiveSecVideo = Boolean(
+        bgModeRef.current !== 'transparent' &&
+          secCfg &&
+          secCfg.mode !== 'none' &&
+          secCfg.secondaryMedia?.type === 'video'
+      );
+
       if (bgModeRef.current !== 'transparent') {
         const resolved = resolveClipAtTime(clipsRef.current, playheadRef.current);
         const curClip = resolved?.segment.clip;
         const activeId = curClip?.id ?? null;
 
         for (const [id, el] of mediaMapRef.current.entries()) {
-          if (el instanceof HTMLVideoElement && id !== activeId && !el.paused) {
+          if (
+            el instanceof HTMLVideoElement &&
+            id !== activeId &&
+            !(hasActiveSecVideo && id === 'split-secondary') &&
+            !el.paused
+          ) {
             el.pause();
+          }
+        }
+
+        if (hasActiveSecVideo && secCfg?.secondaryMedia) {
+          const secEl = mediaMapRef.current.get('split-secondary');
+          if (secEl instanceof HTMLVideoElement) {
+            const secVol = secCfg.secondaryMedia.volume ?? 0.5;
+            if (Math.abs(secEl.volume - secVol) > 0.01) {
+              secEl.volume = secVol;
+            }
+            const shouldMuteSec = isMutedRef.current || secVol <= 0.005;
+            if (secEl.muted !== shouldMuteSec) {
+              secEl.muted = shouldMuteSec;
+            }
+            secEl.loop = true;
+            if (!secSynced && secEl.readyState >= 1 && secEl.duration > 0) {
+              secSynced = true;
+              const secTarget = playheadRef.current % secEl.duration;
+              if (Math.abs(secEl.currentTime - secTarget) > 0.14) {
+                secEl.currentTime = Math.max(0, Math.min(secTarget, secEl.duration - 0.02));
+              }
+            }
+            if (secEl.paused && secEl.readyState >= 2) {
+              secEl.play().catch(() => undefined);
+            }
           }
         }
 
@@ -1138,16 +1401,276 @@ export default function App() {
     state.soundtrack?.offsetSec,
   ]);
 
+  // Independent Telemetry Playback Loop (active only when not locked and user clicks Telemetry Play)
+  useEffect(() => {
+    if (!isTelemetryPlaying) return;
+    if (state.telemetrySync?.isLocked) {
+      setIsTelemetryPlaying(false);
+      return;
+    }
+
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const step = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+
+      setState((prev) => {
+        const curSync = prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+        if (curSync.isLocked) return prev;
+        const activeTrack = resolveActiveTelemetryTrack(curSync, prev.activeStageId);
+        const maxDur =
+          activeTrack && activeTrack.durationMs > 0
+            ? activeTrack.durationMs / 1000
+            : Math.max(10, totalDuration);
+        const nextSec = curSync.previewTelemetrySec + dt;
+        const wrapped = nextSec >= maxDur ? 0 : Number(nextSec.toFixed(2));
+        return {
+          ...prev,
+          telemetrySync: {
+            ...curSync,
+            previewTelemetrySec: wrapped,
+          },
+        };
+      });
+
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [isTelemetryPlaying, state.telemetrySync?.isLocked, totalDuration]);
+
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((p) => {
-      if (!p && playheadRef.current >= totalDuration - 0.05) {
-        seekPlayhead(0);
+      if (!p) {
+        setIsTelemetryPlaying(false);
+        if (playheadRef.current >= totalDuration - 0.05) {
+          seekPlayhead(0);
+        }
       }
       return !p;
     });
   }, [totalDuration, seekPlayhead]);
 
-  // === KML HANDLERS ===
+  const handleToggleTelemetryPlay = useCallback(() => {
+    setIsTelemetryPlaying((p) => {
+      if (!p) setIsPlaying(false);
+      return !p;
+    });
+  }, []);
+
+  const handleStepVideo = useCallback(
+    (deltaSec: number) => {
+      setIsPlaying(false);
+      const next = Math.max(
+        0,
+        Math.min(totalDuration, Number((playheadRef.current + deltaSec).toFixed(2)))
+      );
+      seekPlayhead(next);
+    },
+    [totalDuration, seekPlayhead]
+  );
+
+  // === TELEMETRY (.JSON) & KML HANDLERS ===
+  const handleImportTelemetryJson = useCallback(
+    (rawText: string, fileName: string, enterEditor = false) => {
+      const parsed = parsePitstopTelemetryJson(rawText, fileName);
+      const firstTrack = parsed.tracks[0];
+      const firstStage = parsed.stages[0];
+
+      setIsTelemetryPlaying(false);
+      commitState((prev) => {
+        const existingTracks = prev.telemetrySync?.tracks || [];
+        const hasSameStages = existingTracks.length === 0 && prev.stages.length > 0;
+        const mergedStages = parsed.stages;
+        return {
+          ...prev,
+          stages: mergedStages,
+          activeStageId: firstStage?.id || prev.activeStageId,
+          eventHeader: {
+            ...prev.eventHeader,
+            title: parsed.appName || prev.eventHeader.title,
+            subtitle: firstTrack?.name || prev.eventHeader.subtitle,
+          },
+          eventSummary: parsed.eventSummary,
+          telemetrySync: {
+            appName: parsed.appName,
+            fileName,
+            tracks: parsed.tracks,
+            activeTrackId: firstTrack?.id || null,
+            videoAnchorSec: 0,
+            telemetryAnchorSec: 0,
+            isLocked: false,
+            previewTelemetrySec: 0,
+          },
+          overlays: {
+            ...prev.overlays,
+            hudFooter: { ...prev.overlays.hudFooter, visible: true },
+            // Keep existing card layout intact unless user only had placeholder track
+            stageStats: hasSameStages
+              ? { ...prev.overlays.stageStats, visible: false }
+              : prev.overlays.stageStats,
+            elevationChart: { ...prev.overlays.elevationChart, visible: false },
+          },
+        };
+      });
+
+      if (enterEditor) {
+        setHasEnteredStudio(true);
+        setActiveTab('pista');
+        setMobileSubTab('pista');
+        setFocusedSection({ tab: 'pista', sectionId: 'sync', nonce: Date.now() });
+        setMobileStep('preview');
+        setMainStep('dados');
+      }
+
+      showToast(
+        `Telemetria "${fileName}" carregada (${parsed.tracks.length} ${
+          parsed.tracks.length === 1 ? 'pista' : 'pistas'
+        })! Alinhe vídeo e GPS em "Alinhar Vídeo e Telemetria".`
+      );
+    },
+    [commitState, showToast]
+  );
+
+  const handleUpdateTelemetrySync = useCallback(
+    (patch: Partial<TelemetrySyncConfig>, coalesceKey?: string) => {
+      commitState(
+        (prev) => ({
+          ...prev,
+          telemetrySync: {
+            ...(prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC),
+            ...patch,
+          },
+        }),
+        coalesceKey
+      );
+    },
+    [commitState]
+  );
+
+  const handleSelectTelemetryTrack = useCallback(
+    (trackId: string) => {
+      setIsTelemetryPlaying(false);
+      commitState((prev) => {
+        const curSync = prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+        const found = curSync.tracks.find((t) => t.id === trackId);
+        if (!found) return prev;
+        const matchingStage = prev.stages.find((s) => s.id === found.stageId);
+        return {
+          ...prev,
+          activeStageId: matchingStage ? matchingStage.id : prev.activeStageId,
+          telemetrySync: {
+            ...curSync,
+            activeTrackId: found.id,
+            previewTelemetrySec: 0,
+            telemetryAnchorSec: 0,
+            isLocked: false,
+          },
+        };
+      });
+      showToast('Pista de telemetria selecionada.');
+    },
+    [commitState, showToast]
+  );
+
+  const handleDeleteTelemetryTrack = useCallback(
+    (trackId: string) => {
+      setIsTelemetryPlaying(false);
+      commitState((prev) => {
+        const curSync = prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+        const nextTracks = curSync.tracks.filter((t) => t.id !== trackId);
+        const removedWasActive = curSync.activeTrackId === trackId;
+        const nextActiveTrack = removedWasActive
+          ? nextTracks[0] || null
+          : nextTracks.find((t) => t.id === curSync.activeTrackId) || nextTracks[0] || null;
+        return {
+          ...prev,
+          telemetrySync: {
+            ...curSync,
+            tracks: nextTracks,
+            fileName: nextTracks.length > 0 ? curSync.fileName : '',
+            appName: nextTracks.length > 0 ? curSync.appName : '',
+            activeTrackId: nextActiveTrack ? nextActiveTrack.id : '',
+            previewTelemetrySec: removedWasActive ? 0 : curSync.previewTelemetrySec,
+            telemetryAnchorSec: removedWasActive ? 0 : curSync.telemetryAnchorSec,
+            isLocked: removedWasActive ? false : curSync.isLocked,
+          },
+        };
+      });
+      showToast('Pista de telemetria excluída.');
+    },
+    [commitState, showToast]
+  );
+
+  const handleDeleteStage = useCallback(
+    (stageId: string) => {
+      commitState((prev) => {
+        const nextStages = prev.stages.filter((s) => s.id !== stageId);
+        const visible = prev.ignoreTransit
+          ? nextStages.filter((s) => !s.isIgnoredByDefault)
+          : nextStages;
+        const nextActiveId =
+          prev.activeStageId === stageId
+            ? (visible[0] || nextStages[0])?.id || ''
+            : prev.activeStageId;
+        return {
+          ...prev,
+          stages: nextStages,
+          activeStageId: nextActiveId,
+          eventSummary: buildEventSummaryFromStages(
+            prev.eventHeader.title || prev.eventSummary.eventName,
+            nextStages
+          ),
+        };
+      });
+      showToast('Pista removida da lista.');
+    },
+    [commitState, showToast]
+  );
+
+  const handleLockTelemetrySyncHere = useCallback(() => {
+    setIsPlaying(false);
+    setIsTelemetryPlaying(false);
+    const curVideoSec = Number(playheadRef.current.toFixed(2));
+    commitState((prev) => {
+      const curSync = prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+      const anchorTelem = Number(curSync.previewTelemetrySec.toFixed(2));
+      return {
+        ...prev,
+        telemetrySync: {
+          ...curSync,
+          videoAnchorSec: curVideoSec,
+          telemetryAnchorSec: anchorTelem,
+          isLocked: true,
+        },
+      };
+    });
+    showToast('Sincronia travada! Vídeo e telemetria agora avançam juntos.');
+  }, [commitState, showToast]);
+
+  const handleUnlockTelemetrySync = useCallback(() => {
+    setIsPlaying(false);
+    commitState((prev) => {
+      const curSync = prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+      const curTelem = Number(
+        resolveTelemetryTimeSec(playheadRef.current, curSync).toFixed(2)
+      );
+      return {
+        ...prev,
+        telemetrySync: {
+          ...curSync,
+          isLocked: false,
+          previewTelemetrySec: curTelem,
+        },
+      };
+    });
+    showToast('Sincronia destravada para ajuste fino.');
+  }, [commitState, showToast]);
+
+  // === KML & UNIFIED TELEMETRY UPLOAD ===
   const handleUploadKml = async (file: File, enterEditor = false) => {
     try {
       const rawText = await file.text();
@@ -1155,13 +1678,17 @@ export default function App() {
       if (!text) {
         throw new Error('O arquivo selecionado está vazio.');
       }
+      if (isPitstopTelemetryJson(text)) {
+        handleImportTelemetryJson(text, file.name, enterEditor);
+        return;
+      }
       if (text.startsWith('PK')) {
         throw new Error(
           'Arquivo .KMZ compactado detectado. Exporte como .KML (não compactado) para importar.'
         );
       }
       if (!/<(?:kml|Placemark|Document|coordinates)\b/i.test(text)) {
-        throw new Error('O arquivo selecionado não contém traçado .KML válido.');
+        throw new Error('O arquivo selecionado não contém traçado .KML nem telemetria .JSON válidos.');
       }
       const {
         documentName,
@@ -1211,6 +1738,7 @@ export default function App() {
       });
 
       if (enterEditor) {
+        setHasEnteredStudio(true);
         setActiveTab('pista');
         setMobileStep('edit');
         setMobileSubTab('pista');
@@ -1260,41 +1788,6 @@ export default function App() {
       };
     });
     showToast('KML de exemplo restaurado.');
-  };
-
-  const handleLoadSuggestedTrack = (trackId: SuggestedTestTrack['id']) => {
-    const meta = SUGGESTED_TEST_TRACKS.find((t) => t.id === trackId);
-    if (!meta) return;
-    const {
-      documentName,
-      supportLocationCoordsDms,
-      stages: parsed,
-      eventSummary: parsedEventSummary,
-    } = parseKmlDocument(RALLY_INTEGRACAO_TEST_KML);
-    const chosen =
-      parsed.find((s) => s.name === meta.stageName) || parsed[0];
-
-    commitState((prev) => ({
-      ...prev,
-      stages: parsed,
-      activeStageId: chosen?.id || prev.activeStageId,
-      eventHeader: {
-        ...prev.eventHeader,
-        title: documentName || meta.eventTitle,
-        subtitle: meta.eventSubtitle,
-      },
-      gpsLocation: {
-        ...prev.gpsLocation,
-        title: meta.eventTitle,
-        coordsOrCity: supportLocationCoordsDms || prev.gpsLocation.coordsOrCity,
-      },
-      stageIntro: {
-        ...prev.stageIntro,
-        topBannerText: documentName || meta.eventTitle,
-      },
-      eventSummary: parsedEventSummary,
-    }));
-    showToast(`Pista "${meta.shortTitle}" carregada!`);
   };
 
   const handleToggleIgnoreTransit = (ignore: boolean) => {
@@ -1655,6 +2148,182 @@ export default function App() {
     [commitState]
   );
 
+  // === INSTAGRAM ASPECT RATIO, SPONSOR BAR & SPLIT SCREEN HANDLERS ===
+  const handleChangeAspectRatio = useCallback(
+    (ratio: AspectRatioId) => {
+      setSelectedElement(null);
+      commitState((prev) => clampStudioElementsToAspectRatio(prev, ratio));
+      const dims = getCanvasDimensions(ratio);
+      showToast(`Formato alterado para ${dims.label} (${dims.width}×${dims.height}).`);
+    },
+    [commitState, showToast]
+  );
+
+  const handleAddSponsorLogos = async (files: FileList | File[]) => {
+    const arr = Array.from(files).filter((f) => f.type.startsWith('image/'));
+    if (arr.length === 0) return;
+
+    const currentCount = state.sponsorBar?.logos.length ?? 0;
+    const remainingSlots = Math.max(0, 5 - currentCount);
+    if (remainingSlots === 0) {
+      showToast('Limite máximo de 5 logos na Barra de Patrocinadores.', 'error');
+      return;
+    }
+
+    const toProcess = arr.slice(0, remainingSlots);
+    const created: SponsorLogoItem[] = [];
+    for (const file of toProcess) {
+      try {
+        const dataUrl = await fileToCompactDataUrl(file, 420);
+        created.push({
+          id: `sp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name,
+          src: dataUrl,
+        });
+      } catch {
+        // Skip unreadable image file
+      }
+    }
+
+    if (created.length === 0) {
+      showToast('Não foi possível ler as imagens dos patrocinadores.', 'error');
+      return;
+    }
+
+    commitState((prev) => {
+      const curBar = prev.sponsorBar ?? DEFAULT_SPONSOR_BAR;
+      return {
+        ...prev,
+        sponsorBar: {
+          ...curBar,
+          enabled: true,
+          logos: [...curBar.logos, ...created].slice(0, 5),
+        },
+      };
+    });
+    showToast(`${created.length} logo(s) adicionado(s) à Barra de Patrocinadores!`);
+  };
+
+  const handleRemoveSponsorLogo = useCallback(
+    (logoId: string) => {
+      commitState((prev) => {
+        const curBar = prev.sponsorBar ?? DEFAULT_SPONSOR_BAR;
+        const nextLogos = curBar.logos.filter((l) => l.id !== logoId);
+        return {
+          ...prev,
+          sponsorBar: {
+            ...curBar,
+            logos: nextLogos,
+            enabled: nextLogos.length > 0 ? curBar.enabled : false,
+          },
+        };
+      });
+    },
+    [commitState]
+  );
+
+  const handleUpdateSponsorBar = useCallback(
+    (patch: Partial<SponsorBarConfig>, coalesceKey?: string) => {
+      commitState(
+        (prev) => ({
+          ...prev,
+          sponsorBar: {
+            ...(prev.sponsorBar ?? DEFAULT_SPONSOR_BAR),
+            ...patch,
+          },
+        }),
+        coalesceKey
+      );
+    },
+    [commitState]
+  );
+
+  const handleUpdateSplitScreen = useCallback(
+    (patch: Partial<SplitScreenConfig>, coalesceKey?: string) => {
+      commitState(
+        (prev) => ({
+          ...prev,
+          splitScreen: {
+            ...(prev.splitScreen ?? DEFAULT_SPLIT_SCREEN),
+            ...patch,
+          },
+        }),
+        coalesceKey
+      );
+    },
+    [commitState]
+  );
+
+  const handleUploadSplitSecondary = useCallback(
+    (file: File) => {
+      const isVideo = file.type.startsWith('video/');
+      const isImage = file.type.startsWith('image/');
+      if (!isVideo && !isImage) {
+        showToast('Envie uma foto (JPG/PNG) ou vídeo (MP4/MOV) para a 2ª metade.', 'error');
+        return;
+      }
+      const url = URL.createObjectURL(file);
+      objectUrlsRef.current.push(url);
+      commitState((prev) => {
+        const curSplit = prev.splitScreen ?? DEFAULT_SPLIT_SCREEN;
+        return {
+          ...prev,
+          media: { ...prev.media, backgroundMode: 'media' },
+          splitScreen: {
+            ...curSplit,
+            mode: curSplit.mode === 'none' ? 'top-bottom' : curSplit.mode,
+            secondaryMedia: {
+              type: isVideo ? 'video' : 'image',
+              src: url,
+              fileName: file.name,
+              rawDuration: isVideo ? 10 : 5,
+              panX: 0,
+              panY: 0,
+              zoom: 1,
+              volume: 0.5,
+            },
+          },
+        };
+      });
+      showToast(`2ª mídia "${file.name}" carregada na Tela Dividida!`);
+    },
+    [commitState, showToast]
+  );
+
+  const handleUpdateSplitSecondaryMedia = useCallback(
+    (patch: Partial<SplitMediaConfig>, coalesceKey?: string) => {
+      commitState((prev) => {
+        const curSplit = prev.splitScreen ?? DEFAULT_SPLIT_SCREEN;
+        if (!curSplit.secondaryMedia) return prev;
+        return {
+          ...prev,
+          splitScreen: {
+            ...curSplit,
+            secondaryMedia: {
+              ...curSplit.secondaryMedia,
+              ...patch,
+            },
+          },
+        };
+      }, coalesceKey);
+    },
+    [commitState]
+  );
+
+  const handleRemoveSplitSecondary = useCallback(() => {
+    commitState((prev) => ({
+      ...prev,
+      splitScreen: {
+        ...(prev.splitScreen ?? DEFAULT_SPLIT_SCREEN),
+        secondaryMedia: null,
+      },
+    }));
+  }, [commitState]);
+
+  const handleCenterSplitSecondary = useCallback(() => {
+    handleUpdateSplitSecondaryMedia({ panX: 0, panY: 0, zoom: 1 });
+  }, [handleUpdateSplitSecondaryMedia]);
+
   // === MULTI-PROFILE CREW HANDLERS ===
   const handleSelectCrewProfile = useCallback(
     (profileId: string) => {
@@ -1729,12 +2398,67 @@ export default function App() {
     const fresh = buildBaseTemplateState(state.crewBadge);
     setState(fresh);
     setCurrentTime(0);
+    setHasEnteredStudio(true);
     setActiveTab('pista');
     setMobileStep('edit');
     setMobileSubTab('pista');
     setTimelineCollapsed(false);
     setMainStep('video');
     showToast('Novo projeto pronto! Adicione seus clipes ou avance para Dados & Mapa.');
+  };
+
+  const handleCreateProjectWithFiles = (files: FileList | File[]) => {
+    const valid = Array.from(files).filter(
+      (f) =>
+        f.type.startsWith('video/') ||
+        f.type.startsWith('image/') ||
+        /\.(mp4|mov|webm|jpe?g|png|webp)$/i.test(f.name)
+    );
+    if (valid.length === 0) {
+      showToast('Selecione ou arraste arquivos de vídeo (MP4/MOV) ou foto (JPG/PNG).', 'error');
+      return;
+    }
+
+    setIsPlaying(false);
+    setSelectedElement(null);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    setActiveDraftId(null);
+
+    const newClips: TimelineClip[] = valid.map((file) => {
+      const url = URL.createObjectURL(file);
+      objectUrlsRef.current.push(url);
+      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(file.name);
+      return makeClip({
+        type: isVideo ? 'video' : 'image',
+        src: url,
+        fileName: file.name,
+        rawDuration: isVideo ? 15 : 5,
+        trimStart: 0,
+        trimEnd: isVideo ? 15 : 5,
+        kenBurns: !isVideo,
+      });
+    });
+
+    const fresh = buildBaseTemplateState(state.crewBadge);
+    setState({
+      ...fresh,
+      clips: newClips,
+      activeClipId: newClips[0].id,
+      media: { ...fresh.media, backgroundMode: 'media' },
+    });
+    setCurrentTime(0);
+    setHasEnteredStudio(true);
+    setActiveTab('pista');
+    setMobileStep('edit');
+    setMobileSubTab('pista');
+    setTimelineCollapsed(false);
+    setMainStep('video');
+    showToast(
+      newClips.length === 1
+        ? `Projeto criado com "${newClips[0].fileName}"!`
+        : `Projeto criado com ${newClips.length} mídias!`
+    );
   };
 
   const handleSaveCurrentDraft = async () => {
@@ -1759,6 +2483,7 @@ export default function App() {
     setState(hydrated);
     setActiveDraftId(draft.id);
     setCurrentTime(0);
+    setHasEnteredStudio(true);
     setActiveTab('pista');
     setMobileSubTab('pista');
     setMobileStep('preview');
@@ -1803,6 +2528,7 @@ export default function App() {
       setDrafts(list);
       setActiveDraftId(draft.id);
       setCurrentTime(0);
+      setHasEnteredStudio(true);
       setActiveTab('pista');
       setMobileSubTab('pista');
       setMobileStep('preview');
@@ -1811,6 +2537,26 @@ export default function App() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao importar arquivo .pitstop.', 'error');
     }
+  };
+
+  const handleImportBackupOrTelemetryFile = async (file: File) => {
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.kml') || lowerName.endsWith('.xml')) {
+      await handleUploadKml(file, true);
+      return;
+    }
+    if (lowerName.endsWith('.json')) {
+      try {
+        const text = (await file.text()).replace(/^\uFEFF/, '').trim();
+        if (isPitstopTelemetryJson(text)) {
+          handleImportTelemetryJson(text, file.name, true);
+          return;
+        }
+      } catch {
+        // Fallback to backup parser if JSON is a backup
+      }
+    }
+    await handleImportBackupFile(file);
   };
 
   // === UNIFIED OVERLAY & FREE TEXT SELECTION HANDLERS ===
@@ -1961,10 +2707,6 @@ export default function App() {
         setActiveTab('cards');
         setMobileSubTab('cards');
         setFocusedSection({ tab: 'cards', sectionId: 'watermark', nonce: Date.now() });
-      } else if (sel.id === 'minimap') {
-        setActiveTab('pista');
-        setMobileSubTab('pista');
-        setFocusedSection({ tab: 'pista', sectionId: 'minimapa', nonce: Date.now() });
       } else {
         setActiveTab('cards');
         setMobileSubTab('cards');
@@ -2035,13 +2777,10 @@ export default function App() {
   );
 
   const handleApplyLayoutPreset = useCallback(
-    (presetId: LayoutPresetId, enableVideoPreview = false) => {
+    (presetId: LayoutPresetId) => {
       setSelectedElement(null);
       setActiveLayoutPreset(presetId);
       commitState((prev) => applyLayoutPreset(prev, presetId));
-      if (enableVideoPreview) {
-        setShowVideoOverlays(true);
-      }
     },
     [commitState]
   );
@@ -2159,7 +2898,8 @@ export default function App() {
         playheadRef.current,
         mediaMapRef.current,
         logoEl,
-        watermarkEl
+        watermarkEl,
+        sponsorCanvases
       );
       openReadyMediaModal(asset);
     } catch (err) {
@@ -2181,7 +2921,8 @@ export default function App() {
         logoEl,
         (percent, label) => setExportProgress({ active: true, percent, label }),
         abort.signal,
-        watermarkEl
+        watermarkEl,
+        sponsorCanvases
       );
       setExportProgress({ active: false, percent: 100, label: '' });
       openReadyMediaModal(asset);
@@ -2201,10 +2942,17 @@ export default function App() {
     { id: 'camadas', label: 'Textos', icon: <Type className="h-4 w-4 shrink-0" /> },
   ];
 
+  const activeAspectRatio = state.aspectRatio ?? '9:16';
+  const activeDims = getCanvasDimensions(activeAspectRatio);
+
   const activeSegAtTime = resolveClipAtTime(state.clips, currentTime)?.segment;
   const hasVideoAudio =
     (state.media.backgroundMode !== 'transparent' &&
-      Boolean(activeSegAtTime?.clip.type === 'video' || state.clips.some((c) => c.type === 'video'))) ||
+      (Boolean(activeSegAtTime?.clip.type === 'video' || state.clips.some((c) => c.type === 'video')) ||
+        Boolean(
+          state.splitScreen?.mode !== 'none' &&
+            state.splitScreen?.secondaryMedia?.type === 'video'
+        ))) ||
     Boolean(state.soundtrack?.enabled && state.soundtrack?.src);
 
   const renderPanels = (tab: StudioTab, videoMenuMode = false) => (
@@ -2214,16 +2962,17 @@ export default function App() {
       focusedSection={focusedSection}
       state={state}
       watermarkPreviewEl={watermarkEl}
+      sponsorCanvases={sponsorCanvases}
       activeLayoutPreset={activeLayoutPreset}
       onSelectElement={handleSelectElementFromPanel}
       onNavigateHome={() => handleNavigateMenuStep('home')}
       onApplyLayoutPreset={handleApplyLayoutPreset}
       onUploadKml={handleUploadKml}
       onResetSampleKml={handleResetSampleKml}
-      onLoadSuggestedTrack={handleLoadSuggestedTrack}
       onSelectStage={(stageId) =>
         commitState((prev) => ({ ...prev, activeStageId: stageId }))
       }
+      onDeleteStage={handleDeleteStage}
       onRenameStage={(stageId, customName) =>
         commitState(
           (prev) => ({
@@ -2338,6 +3087,30 @@ export default function App() {
       onRemoveSoundtrack={handleRemoveSoundtrack}
       onUploadEventWatermark={(file) => void handleUploadEventWatermark(file)}
       onUpdateEventWatermark={handleUpdateEventWatermark}
+      onAddSponsorLogos={(files) => void handleAddSponsorLogos(files)}
+      onRemoveSponsorLogo={handleRemoveSponsorLogo}
+      onUpdateSponsorBar={handleUpdateSponsorBar}
+      onUpdateSplitScreen={handleUpdateSplitScreen}
+      onUploadSplitSecondary={handleUploadSplitSecondary}
+      onUpdateSplitSecondaryMedia={handleUpdateSplitSecondaryMedia}
+      onRemoveSplitSecondary={handleRemoveSplitSecondary}
+      onCenterSplitSecondary={handleCenterSplitSecondary}
+      currentTime={currentTime}
+      totalDuration={totalDuration}
+      isPlaying={isPlaying}
+      onTogglePlay={handleTogglePlay}
+      onSeekVideo={(t) => {
+        setIsPlaying(false);
+        seekPlayhead(t);
+      }}
+      onStepVideo={handleStepVideo}
+      isTelemetryPlaying={isTelemetryPlaying}
+      onToggleTelemetryPlay={handleToggleTelemetryPlay}
+      onUpdateTelemetrySync={handleUpdateTelemetrySync}
+      onSelectTelemetryTrack={handleSelectTelemetryTrack}
+      onDeleteTelemetryTrack={handleDeleteTelemetryTrack}
+      onLockTelemetrySyncHere={handleLockTelemetrySyncHere}
+      onUnlockTelemetrySync={handleUnlockTelemetrySync}
     />
   );
 
@@ -2407,35 +3180,8 @@ export default function App() {
 
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-[#09090B] text-zinc-100">
-      {/* CLEAN FIXED TOP NAVIGATION BAR (hidden only in clean fullscreen preview) */}
-      {!isFullscreenPreview &&
-        (mainStep === 'home' ? (
-          <header className="shrink-0 border-b border-white/10 bg-[#111114] px-3 py-2 md:flex md:h-14 md:items-center md:justify-center md:px-4 md:py-0">
-            <nav
-              aria-label="Navegação principal"
-              className="mx-auto grid w-full max-w-md grid-cols-3 gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1 md:flex md:w-auto md:max-w-none md:items-center"
-            >
-              {topMenuItems.map((item) => {
-                const active = mainStep === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleNavigateMenuStep(item.id)}
-                    className={`flex h-10 items-center justify-center gap-1.5 rounded-lg px-2 md:px-4 text-[11px] sm:text-xs font-bold transition whitespace-nowrap shrink-0 ${
-                      active
-                        ? 'bg-[#DC2626] text-white shadow-sm'
-                        : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
-                    }`}
-                  >
-                    {item.icon}
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          </header>
-        ) : (
+      {/* CLEAN FIXED TOP NAVIGATION BAR (shown ONLY inside the Editing Studio, never on HomeScreen or Fullscreen) */}
+      {!isFullscreenPreview && mainStep !== 'home' && (
           <>
             <header className="flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-white/10 bg-[#111114] px-3 sm:px-4">
               {/* Zone 1: Brand + Undo / Redo */}
@@ -2505,16 +3251,41 @@ export default function App() {
                 })}
               </nav>
 
-              {/* Zone 3: Delivery Actions (Baixar PNG & Exportar MP4) */}
+              {/* Zone 3: Format Switcher + Delivery Actions (Baixar PNG & Exportar MP4) */}
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <div
+                  role="group"
+                  aria-label="Proporção do Instagram"
+                  className="hidden sm:inline-flex items-center rounded-lg border border-white/12 bg-zinc-950 p-0.5"
+                >
+                  {ASPECT_RATIO_OPTIONS.map((opt) => {
+                    const active = opt.id === activeAspectRatio;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleChangeAspectRatio(opt.id)}
+                        title={`${opt.label} (${opt.width}×${opt.height})`}
+                        className={`h-8 rounded-md px-2 font-mono-tabular text-[11px] font-bold transition whitespace-nowrap ${
+                          active
+                            ? 'bg-[#DC2626] text-white shadow-sm'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+
                 <button
                   type="button"
                   onClick={handleExportPng}
                   disabled={exportProgress.active}
                   title={
                     state.media.backgroundMode === 'transparent'
-                      ? 'Baixar PNG Transparente 1080×1920'
-                      : 'Baixar PNG 1080×1920'
+                      ? `Baixar PNG Transparente ${activeDims.width}×${activeDims.height}`
+                      : `Baixar PNG ${activeDims.width}×${activeDims.height}`
                   }
                   className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 px-2.5 sm:px-3.5 text-xs font-bold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 disabled:opacity-50 transition whitespace-nowrap shrink-0"
                 >
@@ -2527,7 +3298,7 @@ export default function App() {
                   type="button"
                   onClick={handleExportVideo}
                   disabled={exportProgress.active}
-                  title="Exportar Vídeo Reels MP4 9:16"
+                  title={`Exportar Vídeo MP4 ${activeDims.shortLabel} (${activeDims.width}×${activeDims.height})`}
                   className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#DC2626] px-2.5 sm:px-4 text-xs font-bold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
                 >
                   <Film className="h-4 w-4 shrink-0" />
@@ -2537,10 +3308,10 @@ export default function App() {
               </div>
             </header>
 
-            {/* Mobile 3-Menu Segmented Bar (< md) */}
+            {/* Mobile 3-Menu Segmented Bar + Format Switcher (< md) */}
             <nav
               aria-label="Navegação principal mobile"
-              className="md:hidden shrink-0 border-b border-white/10 bg-[#111114] px-3 py-2"
+              className="md:hidden shrink-0 border-b border-white/10 bg-[#111114] px-3 py-2 space-y-1.5"
             >
               <div className="grid grid-cols-3 gap-1 rounded-xl bg-zinc-950 p-1 border border-white/10">
                 {topMenuItems.map((item) => {
@@ -2562,9 +3333,34 @@ export default function App() {
                   );
                 })}
               </div>
+
+              <div className="sm:hidden flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-zinc-950 px-2 py-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 pl-1">
+                  Formato
+                </span>
+                <div className="grid grid-cols-3 gap-1 flex-1 max-w-[230px]">
+                  {ASPECT_RATIO_OPTIONS.map((opt) => {
+                    const active = opt.id === activeAspectRatio;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleChangeAspectRatio(opt.id)}
+                        className={`h-7 rounded-lg font-mono-tabular text-[11px] font-bold transition ${
+                          active
+                            ? 'bg-[#DC2626] text-white'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </nav>
           </>
-        ))}
+      )}
 
       {/* === MENU 1: INÍCIO (CENTRAL DE PROJETOS E PERFIL) === */}
       {mainStep === 'home' ? (
@@ -2573,36 +3369,15 @@ export default function App() {
             crewBadge={state.crewBadge}
             crewProfiles={crewProfiles}
             activeCrewProfileId={activeCrewProfileId}
-            hasSavedSession={savedSessionExists}
-            activeStageName={activeStage?.customName || ''}
+            hasActiveProject={
+              hasEnteredStudio ||
+              activeDraftId !== null ||
+              historyPast.length > 0 ||
+              state.clips.some((c) => c.src !== DEFAULT_RALLY_IMAGE)
+            }
             drafts={drafts}
-            onCreateFullVideo={() => {
-              commitState((prev) =>
-                prev.media.backgroundMode === 'transparent'
-                  ? { ...prev, media: { ...prev.media, backgroundMode: 'media' } }
-                  : prev
-              );
-              setTimelineCollapsed(false);
-              setMobileStep('edit');
-              setMainStep('video');
-            }}
-            onOpenStravaOverlay={() => {
-              commitState((prev) => ({
-                ...prev,
-                media: { ...prev.media, backgroundMode: 'transparent' },
-              }));
-              setActiveTab('pista');
-              setMobileSubTab('pista');
-              setMobileStep('preview');
-              setMainStep('dados');
-            }}
-            onResumeCurrentSession={() => {
-              setActiveTab('pista');
-              setMobileSubTab('pista');
-              setMobileStep('preview');
-              setMainStep('dados');
-            }}
             onStartNewProject={handleStartNewProject}
+            onCreateProjectWithFiles={handleCreateProjectWithFiles}
             onSelectCrewProfile={handleSelectCrewProfile}
             onSaveCrewProfileChanges={handleSaveCrewProfileChanges}
             onDeleteCrewProfile={handleDeleteCrewProfile}
@@ -2611,7 +3386,7 @@ export default function App() {
             onDownloadDraftBackup={(draft) => void handleDownloadDraftBackup(draft)}
             onDuplicateDraft={(id) => void handleDuplicateDraft(id)}
             onDeleteDraft={(id) => void handleDeleteDraft(id)}
-            onImportBackupFile={(file) => void handleImportBackupFile(file)}
+            onImportBackupOrTelemetryFile={(file) => void handleImportBackupOrTelemetryFile(file)}
           />
         </div>
       ) : (
@@ -2656,7 +3431,7 @@ export default function App() {
                   }`}
                 >
                   <Eye className="h-4 w-4 shrink-0" />
-                  <span>2. Preview 9:16</span>
+                  <span>2. Preview {activeDims.shortLabel}</span>
                 </button>
               </div>
             </div>
@@ -2664,18 +3439,6 @@ export default function App() {
 
           {/* WORKSPACE BODY */}
           <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
-            {/* DESKTOP TOP VIDEO-ONLY TIMELINE DOCK (CLEAN AT TOP IN MENU 2: MONTAR VÍDEO) */}
-            {!isFullscreenPreview && isVideoStep && (
-              <section className="hidden lg:block shrink-0 border-b border-white/10 bg-[#111114]">
-                <TimelineStudio
-                  {...timelineProps}
-                  videoOnlyMode
-                  isCollapsed={timelineCollapsed}
-                  onToggleCollapse={() => setTimelineCollapsed((c) => !c)}
-                />
-              </section>
-            )}
-
             <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
               {/* DESKTOP LEFT SIDEBAR (hidden on < lg and hidden in fullscreen) */}
               {!isFullscreenPreview && (
@@ -2759,10 +3522,10 @@ export default function App() {
                   <div className="studio-scroll flex-1 overflow-y-auto px-4 py-4 space-y-4">
                     {isVideoStep ? (
                       <>
+                        {renderPanels('midia', true)}
                         <div className="rounded-2xl border border-white/10 overflow-hidden">
                           <TimelineStudio {...timelineProps} compactMode videoOnlyMode />
                         </div>
-                        {renderPanels('midia', true)}
                       </>
                     ) : (
                       renderPanels(mobileSubTab === 'midia' ? 'pista' : mobileSubTab, false)
@@ -2776,8 +3539,8 @@ export default function App() {
                       <Eye className="h-4 w-4 shrink-0" />
                       <span>
                         {isVideoStep
-                          ? 'Visualizar Vídeo & Posicionar Cards (9:16)'
-                          : 'Visualizar & Ajustar no Preview 9:16'}
+                          ? `Visualizar Vídeo & Posicionar Cards (${activeDims.shortLabel})`
+                          : `Visualizar & Ajustar no Preview ${activeDims.shortLabel}`}
                       </span>
                     </button>
 
@@ -2788,7 +3551,7 @@ export default function App() {
                 </section>
               )}
 
-              {/* 9:16 INTERACTIVE STAGE */}
+              {/* INTERACTIVE STAGE */}
               <main
                 className={`${
                   isFullscreenPreview
@@ -2811,18 +3574,15 @@ export default function App() {
                     isPlaying={isPlaying}
                     playheadRef={playheadRef}
                     subscribePlaybackFrame={subscribePlaybackFrame}
-                    selectedElement={
-                      isVideoStep && !isFullscreenPreview && !showVideoOverlays
-                        ? null
-                        : selectedElement
-                    }
+                    selectedElement={selectedElement}
                     showInstagramGuides={showInstagramGuides}
                     isFullscreen={isFullscreenPreview}
-                    hideOverlays={isVideoStep && !isFullscreenPreview && !showVideoOverlays}
+                    hideOverlays={false}
                     mediaMap={mediaMapRef.current}
                     mediaVersion={mediaVersion}
                     logoEl={logoEl}
                     watermarkEl={watermarkEl}
+                    sponsorCanvases={sponsorCanvases}
                     onSelectElement={setSelectedElement}
                     onMoveElement={handleMoveElement}
                     onResizeElement={handleResizeElement}
@@ -2836,6 +3596,12 @@ export default function App() {
                     }
                     onZoomClip={(clipId, zoom) =>
                       handleUpdateClip(clipId, { zoom }, `zoom-${clipId}`)
+                    }
+                    onPanSplitSecondary={(panX, panY) =>
+                      handleUpdateSplitSecondaryMedia({ panX, panY }, 'pan-split-sec')
+                    }
+                    onZoomSplitSecondary={(zoom) =>
+                      handleUpdateSplitSecondaryMedia({ zoom }, 'zoom-split-sec')
                     }
                     onFullscreenTap={handleTogglePlay}
                   />
@@ -3440,14 +4206,28 @@ export default function App() {
                     )}
                   </>
                 ) : (
-                  <div className="w-full max-w-[540px] shrink-0 space-y-2 pt-2">
-                    {/* PLAYBACK, GUIDES & VER LIMPO BAR */}
-                    <div className="flex w-full items-center gap-2 rounded-xl border border-white/10 bg-[#111114] px-2.5 py-1.5">
+                  <div className="w-full max-w-[680px] shrink-0 pt-2">
+                    <input
+                      ref={quickAddMediaInputRef}
+                      type="file"
+                      multiple
+                      accept="video/*,image/*,.mp4,.mov,.webm,.jpg,.jpeg,.png,.webp"
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files && e.target.files.length > 0) {
+                          handleAddClips(e.target.files);
+                        }
+                        e.target.value = '';
+                      }}
+                    />
+
+                    {/* CLEAN SINGLE-ROW PLAYBACK & QUICK STUDIO BAR */}
+                    <div className="flex w-full items-center gap-1.5 sm:gap-2 rounded-xl border border-white/10 bg-[#111114] px-2.5 py-1.5">
                       <button
                         type="button"
                         onClick={handleTogglePlay}
                         aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
-                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
                       >
                         {isPlaying ? (
                           <Pause className="h-4 w-4" />
@@ -3481,7 +4261,7 @@ export default function App() {
                           onClick={() => setIsMuted((m) => !m)}
                           title={isMuted ? 'Ativar áudio do vídeo' : 'Silenciar vídeo'}
                           aria-label="Alternar áudio do vídeo"
-                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-white border border-white/10 transition"
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-white border border-white/10 transition"
                         >
                           {isMuted ? (
                             <VolumeX className="h-4 w-4" />
@@ -3491,110 +4271,82 @@ export default function App() {
                         </button>
                       )}
 
+                      {isVideoStep && (
+                        <button
+                          type="button"
+                          onClick={handleSplitClipAtPlayhead}
+                          title="Dividir clipe na agulha"
+                          className="flex h-9 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 text-xs font-semibold text-white border border-white/10 hover:border-[#DC2626] transition shrink-0 whitespace-nowrap"
+                        >
+                          <Scissors className="h-3.5 w-3.5 text-[#DC2626] shrink-0" />
+                          <span className="hidden sm:inline">Dividir</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => quickAddMediaInputRef.current?.click()}
+                        title="Adicionar vídeo ou foto à linha do tempo"
+                        className="flex h-9 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 text-xs font-semibold text-white border border-white/10 hover:border-[#DC2626] transition shrink-0 whitespace-nowrap"
+                      >
+                        <Plus className="h-3.5 w-3.5 text-[#DC2626] shrink-0" />
+                        <span className="hidden sm:inline">Mídia</span>
+                      </button>
+
                       {state.media.backgroundMode !== 'transparent' && activeSegAtTime && (
                         <button
                           type="button"
                           onClick={() => handleCenterClip(activeSegAtTime.clip.id)}
                           title="Centralizar clipe atual"
                           aria-label="Centralizar clipe atual"
-                          className="hidden sm:flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-semibold text-white border border-white/10 transition shrink-0 whitespace-nowrap"
+                          className="hidden md:flex h-9 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 text-xs font-semibold text-white border border-white/10 hover:border-white/25 transition shrink-0 whitespace-nowrap"
                         >
-                          <RotateCcw className="h-4 w-4" />
+                          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
                           <span>Centralizar</span>
-                        </button>
-                      )}
-
-                      {isVideoStep && (
-                        <button
-                          type="button"
-                          onClick={() => setShowVideoOverlays((v) => !v)}
-                          title="Mostrar/ocultar cards no preview"
-                          className={`flex h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition shrink-0 whitespace-nowrap ${
-                            showVideoOverlays
-                              ? 'bg-[#DC2626]/20 text-white border border-[#DC2626]/60'
-                              : 'bg-zinc-900 text-[#CBD5E1] border border-white/10 hover:text-white'
-                          }`}
-                        >
-                          <Eye className="h-4 w-4 shrink-0" />
-                          <span className="hidden sm:inline">Cards</span>
                         </button>
                       )}
 
                       <button
                         type="button"
                         onClick={() => setShowInstagramGuides((g) => !g)}
-                        title="Grid & Área Segura Reels"
-                        className={`flex h-10 items-center gap-1.5 rounded-lg px-2.5 sm:px-3 text-xs font-semibold transition shrink-0 whitespace-nowrap ${
+                        title="Grid & Área Segura"
+                        className={`flex h-9 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition shrink-0 whitespace-nowrap ${
                           showInstagramGuides
                             ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
                             : 'bg-zinc-900 text-[#CBD5E1] border border-white/10 hover:text-white'
                         }`}
                       >
-                        <Grid className="h-4 w-4 shrink-0" />
-                        <span className="hidden sm:inline">Grid Reels</span>
+                        <Grid className="h-3.5 w-3.5 shrink-0" />
+                        <span className="hidden sm:inline">Grid</span>
                       </button>
 
-                      {!isVideoStep && (
-                        <button
-                          type="button"
-                          onClick={() => setIsFullscreenPreview(true)}
-                          title="Modo Estúdio Tela Cheia (9:16)"
-                          aria-label="Modo Estúdio Tela Cheia (9:16)"
-                          className="flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-bold text-white border border-white/15 hover:border-[#DC2626] transition shrink-0 whitespace-nowrap"
-                        >
-                          <Maximize2 className="h-4 w-4 text-[#DC2626] shrink-0" />
-                          <span>Tela Cheia</span>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => setIsFullscreenPreview(true)}
+                        title={`Tela Cheia (${activeDims.shortLabel})`}
+                        aria-label={`Tela Cheia (${activeDims.shortLabel})`}
+                        className="flex h-9 items-center gap-1.5 rounded-lg bg-zinc-900 px-2.5 sm:px-3 text-xs font-bold text-white border border-white/15 hover:border-[#DC2626] transition shrink-0 whitespace-nowrap"
+                      >
+                        <Maximize2 className="h-3.5 w-3.5 text-[#DC2626] shrink-0" />
+                        <span className="hidden sm:inline">Tela Cheia</span>
+                      </button>
                     </div>
-
-                    {/* MONTAR VÍDEO: HIGHLIGHT FULLSCREEN CTA + 3 ONE-TAP QUICK LAYOUT PRESETS */}
-                    {isVideoStep && (
-                      <div className="space-y-2 rounded-2xl border border-white/10 bg-[#111114] p-2.5">
-                        <button
-                          type="button"
-                          onClick={() => setIsFullscreenPreview(true)}
-                          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-xs sm:text-sm font-extrabold text-white shadow-lg shadow-[#DC2626]/20 hover:bg-[#B91C1C] transition"
-                        >
-                          <Maximize2 className="h-4 w-4 shrink-0" />
-                          <span>Ajustar Elementos em Tela Cheia (9:16)</span>
-                        </button>
-
-                        <div className="grid grid-cols-3 gap-2">
-                          {(
-                            [
-                              { id: 'reels-seguro', label: 'Reels Seguro' },
-                              { id: 'transmissao', label: 'TV WRC' },
-                              { id: 'minimalista', label: 'Minimalista' },
-                            ] as Array<{ id: LayoutPresetId; label: string }>
-                          ).map((preset) => {
-                            const active = activeLayoutPreset === preset.id;
-                            return (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                onClick={() => {
-                                  handleApplyLayoutPreset(preset.id, true);
-                                  showToast(`Layout "${preset.label}" aplicado!`);
-                                }}
-                                className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border px-2 text-xs font-bold transition whitespace-nowrap ${
-                                  active
-                                    ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
-                                    : 'border-white/12 bg-zinc-950 text-white hover:border-white/30'
-                                }`}
-                              >
-                                <LayoutTemplate className="h-3.5 w-3.5 text-[#DC2626] shrink-0" />
-                                <span className="truncate">{preset.label}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
                   </div>
                 )}
               </main>
             </div>
+
+            {/* DESKTOP BOTTOM CAPCUT-STYLE TIMELINE DOCK (MONTAR VÍDEO) */}
+            {!isFullscreenPreview && isVideoStep && (
+              <section className="hidden lg:block shrink-0 border-t border-white/10 bg-[#111114]">
+                <TimelineStudio
+                  {...timelineProps}
+                  videoOnlyMode
+                  isCollapsed={timelineCollapsed}
+                  onToggleCollapse={() => setTimelineCollapsed((c) => !c)}
+                />
+              </section>
+            )}
           </div>
         </>
       )}
@@ -3605,7 +4357,7 @@ export default function App() {
           <div className="w-full max-w-sm rounded-2xl border border-white/15 bg-[#111114] p-5 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-display text-xl font-bold text-white">
-                Exportando Vídeo Reels (9:16)
+                Exportando Vídeo ({activeDims.shortLabel})
               </h3>
               <span className="font-mono-tabular text-sm font-bold text-[#DC2626]">
                 {exportProgress.percent}%
@@ -3644,11 +4396,11 @@ export default function App() {
                 <p className="mt-0.5 font-mono-tabular text-[11px] font-semibold text-zinc-400 truncate">
                   {readyMediaAsset.kind === 'image'
                     ? readyMediaAsset.isTransparent
-                      ? 'PNG Transparente (Alfa) · 1080×1920'
-                      : 'PNG Alta Resolução · 1080×1920'
+                      ? `PNG Transparente (Alfa) · ${readyMediaAsset.width}×${readyMediaAsset.height}`
+                      : `PNG Alta Resolução · ${readyMediaAsset.width}×${readyMediaAsset.height}`
                     : readyMediaAsset.format === 'mp4'
-                    ? 'Vídeo MP4 (H.264/AAC) · 1080×1920'
-                    : 'Vídeo Vertical (WebM) · 1080×1920'}{' '}
+                    ? `Vídeo MP4 (H.264/AAC) · ${readyMediaAsset.width}×${readyMediaAsset.height}`
+                    : `Vídeo WebM · ${readyMediaAsset.width}×${readyMediaAsset.height}`}{' '}
                   ·{' '}
                   {readyMediaAsset.sizeBytes >= 1024 * 1024
                     ? `${(readyMediaAsset.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
@@ -3667,14 +4419,15 @@ export default function App() {
 
             <div className="flex flex-1 min-h-0 items-center justify-center bg-[#09090B] p-4">
               <div
-                className={`relative aspect-[9/16] h-[44dvh] max-h-[420px] w-auto overflow-hidden rounded-xl border border-white/12 shadow-xl ${
+                style={{ aspectRatio: `${readyMediaAsset.width} / ${readyMediaAsset.height}` }}
+                className={`relative h-[44dvh] max-h-[420px] max-w-full w-auto overflow-hidden rounded-xl border border-white/12 shadow-xl ${
                   readyMediaAsset.isTransparent ? 'studio-checkerboard' : 'bg-black'
                 }`}
               >
                 {readyMediaAsset.kind === 'image' ? (
                   <img
                     src={readyMediaAsset.previewUrl}
-                    alt="Preview exportado 1080x1920"
+                    alt={`Preview exportado ${readyMediaAsset.width}x${readyMediaAsset.height}`}
                     className="h-full w-full object-contain"
                   />
                 ) : (

@@ -11,11 +11,16 @@ export type OverlayId =
   | 'broadcastBar'
   | 'interviewHeadline'
   | 'eventWatermark'
-  | 'eventSummary';
+  | 'eventSummary'
+  | 'hudFooter'
+  | 'hudSpeedometer'
+  | 'hudGForce'
+  | 'hudTimeDelta';
 
 export type EditorMode = 'quick' | 'timeline';
 export type MainMenuStep = 'home' | 'video' | 'dados';
 export type OverlayStyle = 'clean' | 'card';
+export type AspectRatioId = '9:16' | '4:5' | '1:1';
 
 export type EnterAnimationType =
   | 'none'
@@ -106,6 +111,75 @@ export interface TrackPoint {
   lon: number;
   ele?: number;
   distKm: number;
+}
+
+export interface TelemetryTrap {
+  id: string;
+  name: string;
+  kind: 'start' | 'split' | 'finish';
+  stageElapsedMs: number;
+  distKm: number;
+  lat: number;
+  lon: number;
+  speedKmh: number;
+}
+
+export interface TelemetryPoint {
+  lat: number;
+  lon: number;
+  speedKmh: number;
+  headingDeg: number;
+  altitudeM: number;
+  stageElapsedMs: number;
+  distKm: number;
+  gLat: number;
+  gLon: number;
+  gTotal: number;
+}
+
+export interface TelemetryTrack {
+  id: string;
+  stageId: string;
+  name: string;
+  referenceDistanceKm: number;
+  durationMs: number;
+  maxSpeedKmh: number;
+  maxGLat: number;
+  maxGLon: number;
+  baseTrace: TelemetryPoint[];
+  traps: TelemetryTrap[];
+}
+
+export interface TelemetrySample {
+  hasRealTelemetry: boolean;
+  telemetryTimeSec: number;
+  durationSec: number;
+  progress: number;
+  speedKmh: number;
+  gLat: number;
+  gLon: number;
+  gTotal: number;
+  headingDeg: number;
+  altitudeM: number;
+  distKm: number;
+  totalDistKm: number;
+  lat: number;
+  lon: number;
+  elapsedMs: number;
+  currentTrapLabel: string;
+  deltaSec: number | null;
+  deltaText: string;
+}
+
+export interface TelemetrySyncConfig {
+  appName: string;
+  fileName: string;
+  tracks: TelemetryTrack[];
+  activeTrackId: string | null;
+  videoAnchorSec: number;
+  telemetryAnchorSec: number;
+  isLocked: boolean;
+  previewTelemetrySec: number;
 }
 
 export interface RallyStage {
@@ -227,6 +301,41 @@ export interface EventWatermarkConfig {
   opacity: number; // 0.15..1.0
 }
 
+export interface SponsorLogoItem {
+  id: string;
+  src: string;
+  name: string;
+}
+
+export interface SponsorBarConfig {
+  enabled: boolean;
+  logos: SponsorLogoItem[];
+  position: 'bottom' | 'top';
+  mode: 'cutout' | 'original';
+  size: number; // 0.7..1.4
+  opacity: number; // 0.2..1.0
+  showBackdrop: boolean;
+}
+
+export type SplitScreenMode = 'none' | 'top-bottom' | 'left-right';
+
+export interface SplitMediaConfig {
+  type: 'image' | 'video';
+  src: string;
+  fileName: string;
+  rawDuration: number;
+  panX: number;
+  panY: number;
+  zoom: number;
+  volume: number;
+}
+
+export interface SplitScreenConfig {
+  mode: SplitScreenMode;
+  dividerGap: number; // px in 1080px space
+  secondaryMedia: SplitMediaConfig | null;
+}
+
 export interface EventHeaderConfig {
   title: string;
   subtitle: string;
@@ -315,6 +424,7 @@ export type SelectedElement =
   | null;
 
 export interface StudioState {
+  aspectRatio?: AspectRatioId;
   stages: RallyStage[];
   activeStageId: string;
   ignoreTransit: boolean;
@@ -322,12 +432,14 @@ export interface StudioState {
   clips: TimelineClip[];
   activeClipId: string;
   media: MediaState;
+  splitScreen?: SplitScreenConfig;
   overlays: OverlayMap;
   minimap: MinimapConfig;
   stageStats: StageStatsConfig;
   crewBadge: CrewBadgeConfig;
   eventHeader: EventHeaderConfig;
   eventWatermark: EventWatermarkConfig;
+  sponsorBar?: SponsorBarConfig;
   gpsLocation: GpsLocationConfig;
   stageSchedule: StageScheduleConfig;
   stageIntro: StageIntroConfig;
@@ -336,13 +448,14 @@ export interface StudioState {
   eventSummary: EventSummaryConfig;
   freeTexts: FreeTextItem[];
   soundtrack?: SoundtrackConfig;
+  telemetrySync?: TelemetrySyncConfig;
 }
 
 export interface OverlayRect {
   kind: 'overlay' | 'text';
   id: string;
   x: number; // 1080px space
-  y: number; // 1920px space
+  y: number; // dynamic canvas height space
   width: number;
   height: number;
 }
