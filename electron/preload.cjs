@@ -1,17 +1,20 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
-contextBridge.exposeInMainWorld('pitstopElectron', {
+const electronBridge = {
   isElectron: true,
   getFilePath(file) {
     if (!file) return null;
     try {
-      const p = webUtils.getPathForFile(file);
-      if (p) return p;
+      const resolved = webUtils.getPathForFile(file);
+      if (resolved) return resolved;
     } catch {
-      // ignore and try legacy fallback
+      // fallback to legacy file.path if available
     }
     if (typeof file.path === 'string' && file.path.length > 0) {
       return file.path;
+    }
+    if (typeof file.localFilePath === 'string' && file.localFilePath.length > 0) {
+      return file.localFilePath;
     }
     return null;
   },
@@ -24,8 +27,11 @@ contextBridge.exposeInMainWorld('pitstopElectron', {
   probeVideoInfo(filePath) {
     return ipcRenderer.invoke('pitstop:probe-video', filePath);
   },
+  exportVideoNative(config) {
+    return ipcRenderer.invoke('export-video-native', config);
+  },
   startFfmpegExport(config) {
-    return ipcRenderer.invoke('pitstop:ffmpeg-start', config);
+    return ipcRenderer.invoke('export-video-native', config);
   },
   writeFfmpegFrame(rgbaBytes) {
     return ipcRenderer.invoke('pitstop:ffmpeg-frame', rgbaBytes);
@@ -36,4 +42,7 @@ contextBridge.exposeInMainWorld('pitstopElectron', {
   abortFfmpegExport() {
     return ipcRenderer.invoke('pitstop:ffmpeg-abort');
   },
-});
+};
+
+contextBridge.exposeInMainWorld('electronAPI', electronBridge);
+contextBridge.exposeInMainWorld('pitstopElectron', electronBridge);

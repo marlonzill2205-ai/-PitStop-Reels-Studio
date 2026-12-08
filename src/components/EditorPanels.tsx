@@ -51,6 +51,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AudioVoiceFilterId,
   BroadcastBarConfig,
   CrewBadgeConfig,
   CrewBadgeVisualStyle,
@@ -2240,6 +2241,48 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
               Envie um arquivo de áudio do seu celular ou computador para tocar em sincronia no preview e entrar na exportação MP4.
             </p>
           )}
+
+          {/* FILTRO DE VOZ & MOTOR (PROCESSADO NATIVAMENTE NO FFMPEG) */}
+          <div className="space-y-2 border-t border-white/10 pt-3">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+              <Mic className="h-3.5 w-3.5 text-[#DC2626]" />
+              <span>Filtro de Voz da Cabine / Motor</span>
+            </div>
+            <div className="grid grid-cols-1 gap-1.5">
+              {(
+                [
+                  { id: 'original', label: 'Original', desc: 'Áudio original intacto sem alteração' },
+                  {
+                    id: 'balanced',
+                    label: 'Voz Nítida + Motor Equilibrado',
+                    desc: 'Destaca intercom/piloto mantendo ronco limpo',
+                  },
+                  {
+                    id: 'voice-focus',
+                    label: 'Foco Máximo na Voz',
+                    desc: 'Reduz ruído grave de motor e vento para máxima clareza',
+                  },
+                ] as Array<{ id: AudioVoiceFilterId; label: string; desc: string }>
+              ).map((opt) => {
+                const active = (state.media.voiceFilter || 'original') === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onUpdateMedia({ voiceFilter: opt.id })}
+                    className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
+                      active
+                        ? 'border-[#DC2626] bg-[#DC2626]/15 text-white'
+                        : 'border-white/10 bg-zinc-950 text-zinc-300 hover:border-white/25 hover:text-white'
+                    }`}
+                  >
+                    <span className="text-xs font-bold">{opt.label}</span>
+                    <span className="text-[10px] text-zinc-400">{opt.desc}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </AccordionSection>
       </div>
     );

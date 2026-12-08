@@ -75,7 +75,17 @@ const MAX_VIDEO_EXPORT_SEC = 1800; // 30 minutes
 const DEFAULT_AUDIO_SAMPLE_RATE = 48000;
 const DEFAULT_AUDIO_CHANNELS = 2;
 const DEFAULT_AUDIO_BITRATE = 192_000;
-const MAX_ARRAYBUFFER_DECODE_BYTES = 750 * 1024 * 1024; // 750 MB safety threshold before streaming video audio fallback
+const MAX_ARRAYBUFFER_DECODE_BYTES = 250 * 1024 * 1024; // 250 MB safety threshold before streaming video audio fallback
+const WEB_AUDIO_EXTRACT_TIMEOUT_MS = 5000; // 5-second hard cap so Web audio extraction never hangs at 4%
+
+function getElectronBridge() {
+  if (typeof window === 'undefined') return null;
+  return window.electronAPI || window.pitstopElectron || null;
+}
+
+function isElectronRuntime(): boolean {
+  return Boolean(getElectronBridge()?.isElectron);
+}
 
 export function buildExportVideoFilename(
   state: StudioState,
@@ -739,7 +749,7 @@ async function captureVideoAudioViaTrackProcessor(
     let capturedSampleRate = DEFAULT_AUDIO_SAMPLE_RATE;
     let totalCapturedFrames = 0;
 
-    const readDeadlineMs = performance.now() + spanSec * 1000 + 2500;
+    const readDeadlineMs = performance.now() + Math.min(spanSec * 1000 + 1500, 4200);
 
     while (!abortSignal?.aborted && performance.now() < readDeadlineMs) {
       if (vid.ended || vid.currentTime >= safeEnd - 0.02) {
@@ -843,6 +853,11 @@ async function extractMultiClipAudioBuffer(
   secondarySplit?: SplitMediaConfig | null,
   abortSignal?: AbortSignal
 ): Promise<AudioBuffer | null> {
+  // Strictly forbidden inside Electron desktop (.exe): never run arrayBuffer() or decodeAudioData() on video files
+  if (isElectronRuntime()) {
+    return null;
+  }
+
   const segments = getClipSegments(clips);
   const videoSegs = segments.filter(
     (seg) => seg.clip.type === 'video' && seg.clip.volume > 0.005 && Boolean(seg.clip.src)
@@ -860,154 +875,174 @@ async function extractMultiClipAudioBuffer(
     return null;
   }
 
-  const decodedBySrc = new Map<string, { buffer: AudioBuffer; trimAdjusted: boolean } | null>();
-  let soundtrackBuffer: AudioBuffer | null = null;
-  let secondaryBuffer: AudioBuffer | null = null;
-  let tempCtx: AudioContext | null = null;
+  const runExtraction = async (): Promise<AudioBuffer | null> => {
+    const decodedBySrc = new Map<string, { buffer: AudioBuffer; trimAdjusted: boolean } | null>();
+    let soundtrackBuffer: AudioBuffer | null = null;
+    let secondaryBuffer: AudioBuffer | null = null;
+    let tempCtx: AudioContext | null = null;
 
-  const decodeAudioFromUrl = async (src: string, ctx: AudioContext): Promise<AudioBuffer | null> => {
-    const res = await fetch(src);
-    const blob = await res.blob();
-    if (blob.size > MAX_ARRAYBUFFER_DECODE_BYTES) {
-      return null; // Trigger MediaStreamTrackProcessor fallback without exhausting RAM
+    const decodeAudioFromUrl = async (src: string, ctx: AudioContext): Promise<AudioBuffer | null> => {
+      if (isElectronRuntime()) return null;
+      const res = await fetch(src);
+      const blob = await res.blob();
+      if (blob.size > MAX_ARRAYBUFFER_DECODE_BYTES) {
+        return null; // Trigger MediaStreamTrackProcessor fallback without exhausting RAM
+      }
+      const raw = await blob.arrayBuffer();
+      return await ctx.decodeAudioData(raw);
+    };
+
+    try {
+      tempCtx = new AudioContext({ sampleRate: DEFAULT_AUDIO_SAMPLE_RATE });
+      for (const seg of videoSegs) {
+        if (abortSignal?.aborted) throw new Error('Exportação cancelada.');
+        if (decodedBySrc.has(seg.clip.src)) continue;
+
+        let decoded: AudioBuffer | null = null;
+        let trimAdjusted = false;
+        try {
+          decoded = await decodeAudioFromUrl(seg.clip.src, tempCtx);
+        } catch {
+          decoded = null;
+        }
+
+        if (!decoded) {
+          decoded = await captureVideoAudioViaTrackProcessor(
+            seg.clip.src,
+            seg.clip.trimStart,
+            seg.clip.trimEnd,
+            abortSignal
+          );
+          trimAdjusted = Boolean(decoded);
+        }
+
+        decodedBySrc.set(seg.clip.src, decoded ? { buffer: decoded, trimAdjusted } : null);
+      }
+
+      if (hasSecondaryAudio && secondarySplit?.src) {
+        try {
+          secondaryBuffer = await decodeAudioFromUrl(secondarySplit.src, tempCtx);
+        } catch {
+          secondaryBuffer = null;
+        }
+        if (!secondaryBuffer) {
+          secondaryBuffer = await captureVideoAudioViaTrackProcessor(
+            secondarySplit.src,
+            0,
+            totalDurationSec,
+            abortSignal
+          );
+        }
+      }
+
+      if (hasSoundtrack && soundtrack?.src) {
+        try {
+          soundtrackBuffer = await decodeAudioFromUrl(soundtrack.src, tempCtx);
+        } catch {
+          soundtrackBuffer = null;
+        }
+      }
+    } finally {
+      if (tempCtx) {
+        await tempCtx.close().catch(() => undefined);
+      }
     }
-    const raw = await blob.arrayBuffer();
-    return await ctx.decodeAudioData(raw);
+
+    const hasAnyDecoded =
+      Array.from(decodedBySrc.values()).some(Boolean) ||
+      Boolean(soundtrackBuffer) ||
+      Boolean(secondaryBuffer);
+    if (!hasAnyDecoded) return null;
+
+    // Resample & mix strictly to 48000 Hz Stereo via OfflineAudioContext
+    const sampleRate = DEFAULT_AUDIO_SAMPLE_RATE;
+    const totalSamples = Math.max(1, Math.ceil(totalDurationSec * sampleRate));
+    const offline = new OfflineAudioContext(DEFAULT_AUDIO_CHANNELS, totalSamples, sampleRate);
+
+    for (const seg of videoSegs) {
+      const entry = decodedBySrc.get(seg.clip.src);
+      if (!entry) continue;
+
+      const { buffer: decoded, trimAdjusted } = entry;
+      const srcNode = offline.createBufferSource();
+      srcNode.buffer = decoded;
+      srcNode.playbackRate.setValueAtTime(seg.clip.speed || 1, seg.startSec);
+
+      const gain = offline.createGain();
+      gain.gain.setValueAtTime(Math.max(0, Math.min(1, seg.clip.volume)), seg.startSec);
+
+      srcNode.connect(gain);
+      gain.connect(offline.destination);
+
+      if (trimAdjusted) {
+        const span = Math.max(0.05, Math.min(seg.durationSec * (seg.clip.speed || 1), decoded.duration));
+        srcNode.start(seg.startSec, 0, span);
+      } else {
+        const trimOffset = Math.max(
+          0,
+          Math.min(seg.clip.trimStart, Math.max(0, decoded.duration - 0.05))
+        );
+        const sourceSpan = Math.max(
+          0.05,
+          Math.min(seg.clip.trimEnd - trimOffset, decoded.duration - trimOffset)
+        );
+        srcNode.start(seg.startSec, trimOffset, sourceSpan);
+      }
+    }
+
+    decodedBySrc.clear();
+
+    if (secondaryBuffer && secondarySplit) {
+      const secNode = offline.createBufferSource();
+      secNode.buffer = secondaryBuffer;
+      secNode.loop = true;
+
+      const secGain = offline.createGain();
+      secGain.gain.setValueAtTime(Math.max(0, Math.min(1, secondarySplit.volume ?? 0.5)), 0);
+
+      secNode.connect(secGain);
+      secGain.connect(offline.destination);
+      secNode.start(0, 0, totalDurationSec);
+    }
+
+    if (soundtrackBuffer && soundtrack) {
+      const stNode = offline.createBufferSource();
+      stNode.buffer = soundtrackBuffer;
+      stNode.loop = true;
+
+      const stGain = offline.createGain();
+      stGain.gain.setValueAtTime(Math.max(0, Math.min(1, soundtrack.volume)), 0);
+
+      stNode.connect(stGain);
+      stGain.connect(offline.destination);
+
+      const offset = Math.max(
+        0,
+        Math.min(soundtrack.offsetSec || 0, Math.max(0, soundtrackBuffer.duration - 0.1))
+      );
+      stNode.start(0, offset, totalDurationSec);
+    }
+
+    return await offline.startRendering();
   };
 
+  let timeoutId = 0;
   try {
-    tempCtx = new AudioContext({ sampleRate: DEFAULT_AUDIO_SAMPLE_RATE });
-    for (const seg of videoSegs) {
-      if (abortSignal?.aborted) throw new Error('Exportação cancelada.');
-      if (decodedBySrc.has(seg.clip.src)) continue;
-
-      let decoded: AudioBuffer | null = null;
-      let trimAdjusted = false;
-      try {
-        decoded = await decodeAudioFromUrl(seg.clip.src, tempCtx);
-      } catch {
-        decoded = null;
-      }
-
-      if (!decoded) {
-        decoded = await captureVideoAudioViaTrackProcessor(
-          seg.clip.src,
-          seg.clip.trimStart,
-          seg.clip.trimEnd,
-          abortSignal
-        );
-        trimAdjusted = Boolean(decoded);
-      }
-
-      decodedBySrc.set(seg.clip.src, decoded ? { buffer: decoded, trimAdjusted } : null);
-    }
-
-    if (hasSecondaryAudio && secondarySplit?.src) {
-      try {
-        secondaryBuffer = await decodeAudioFromUrl(secondarySplit.src, tempCtx);
-      } catch {
-        secondaryBuffer = null;
-      }
-      if (!secondaryBuffer) {
-        secondaryBuffer = await captureVideoAudioViaTrackProcessor(
-          secondarySplit.src,
-          0,
-          totalDurationSec,
-          abortSignal
-        );
-      }
-    }
-
-    if (hasSoundtrack && soundtrack?.src) {
-      try {
-        soundtrackBuffer = await decodeAudioFromUrl(soundtrack.src, tempCtx);
-      } catch {
-        soundtrackBuffer = null;
-      }
-    }
+    return await Promise.race([
+      runExtraction(),
+      new Promise<null>((resolve) => {
+        timeoutId = window.setTimeout(() => resolve(null), WEB_AUDIO_EXTRACT_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (err) {
+    if (abortSignal?.aborted) throw err;
+    return null;
   } finally {
-    if (tempCtx) {
-      await tempCtx.close().catch(() => undefined);
-    }
+    window.clearTimeout(timeoutId);
   }
-
-  const hasAnyDecoded =
-    Array.from(decodedBySrc.values()).some(Boolean) ||
-    Boolean(soundtrackBuffer) ||
-    Boolean(secondaryBuffer);
-  if (!hasAnyDecoded) return null;
-
-  // Resample & mix strictly to 48000 Hz Stereo via OfflineAudioContext
-  const sampleRate = DEFAULT_AUDIO_SAMPLE_RATE;
-  const totalSamples = Math.max(1, Math.ceil(totalDurationSec * sampleRate));
-  const offline = new OfflineAudioContext(DEFAULT_AUDIO_CHANNELS, totalSamples, sampleRate);
-
-  for (const seg of videoSegs) {
-    const entry = decodedBySrc.get(seg.clip.src);
-    if (!entry) continue;
-
-    const { buffer: decoded, trimAdjusted } = entry;
-    const srcNode = offline.createBufferSource();
-    srcNode.buffer = decoded;
-    srcNode.playbackRate.setValueAtTime(seg.clip.speed || 1, seg.startSec);
-
-    const gain = offline.createGain();
-    gain.gain.setValueAtTime(Math.max(0, Math.min(1, seg.clip.volume)), seg.startSec);
-
-    srcNode.connect(gain);
-    gain.connect(offline.destination);
-
-    if (trimAdjusted) {
-      const span = Math.max(0.05, Math.min(seg.durationSec * (seg.clip.speed || 1), decoded.duration));
-      srcNode.start(seg.startSec, 0, span);
-    } else {
-      const trimOffset = Math.max(
-        0,
-        Math.min(seg.clip.trimStart, Math.max(0, decoded.duration - 0.05))
-      );
-      const sourceSpan = Math.max(
-        0.05,
-        Math.min(seg.clip.trimEnd - trimOffset, decoded.duration - trimOffset)
-      );
-      srcNode.start(seg.startSec, trimOffset, sourceSpan);
-    }
-  }
-
-  decodedBySrc.clear();
-
-  if (secondaryBuffer && secondarySplit) {
-    const secNode = offline.createBufferSource();
-    secNode.buffer = secondaryBuffer;
-    secNode.loop = true;
-
-    const secGain = offline.createGain();
-    secGain.gain.setValueAtTime(Math.max(0, Math.min(1, secondarySplit.volume ?? 0.5)), 0);
-
-    secNode.connect(secGain);
-    secGain.connect(offline.destination);
-    secNode.start(0, 0, totalDurationSec);
-  }
-
-  if (soundtrackBuffer && soundtrack) {
-    const stNode = offline.createBufferSource();
-    stNode.buffer = soundtrackBuffer;
-    stNode.loop = true;
-
-    const stGain = offline.createGain();
-    stGain.gain.setValueAtTime(Math.max(0, Math.min(1, soundtrack.volume)), 0);
-
-    stNode.connect(stGain);
-    stGain.connect(offline.destination);
-
-    const offset = Math.max(
-      0,
-      Math.min(soundtrack.offsetSec || 0, Math.max(0, soundtrackBuffer.duration - 0.1))
-    );
-    stNode.start(0, offset, totalDurationSec);
-  }
-
-  return await offline.startRendering();
 }
+
+  // (Resampling block moved inside runExtraction with 5s Web safety timeout)
 
 async function pickSupportedMuxerAudioCodec(
   sampleRate = DEFAULT_AUDIO_SAMPLE_RATE,
@@ -1123,7 +1158,8 @@ export type VideoExportResult = ExportedMediaAsset;
  * (reads original 4K file directly from disk + composites transparent 1080p HUD + GPU H.264 + intact audio).
  */
 export function canUseElectronFfmpegPipe(state: StudioState): boolean {
-  if (typeof window === 'undefined' || !window.pitstopElectron?.isElectron) {
+  const bridge = getElectronBridge();
+  if (!bridge?.isElectron) {
     return false;
   }
   if (state.media.backgroundMode === 'transparent') {
@@ -1137,29 +1173,6 @@ export function canUseElectronFfmpegPipe(state: StudioState): boolean {
   }
   const clip = state.clips[0];
   if (clip.type !== 'video' || !clip.localFilePath) {
-    return false;
-  }
-  if (Math.abs((clip.speed ?? 1) - 1) >= 0.01) {
-    return false;
-  }
-  if (
-    Math.abs(clip.panX ?? 0) >= 0.01 ||
-    Math.abs(clip.panY ?? 0) >= 0.01 ||
-    Math.abs((clip.zoom ?? 1) - 1) >= 0.01
-  ) {
-    return false;
-  }
-  if ((state.media.visualFilter || 'original') !== 'original') {
-    return false;
-  }
-  if (
-    Math.abs((state.media.brightness ?? 1) - 1) >= 0.01 ||
-    Math.abs((state.media.contrast ?? 1) - 1) >= 0.01 ||
-    (state.media.vignette ?? 0) >= 0.01
-  ) {
-    return false;
-  }
-  if (state.soundtrack?.enabled && state.soundtrack.src && !state.soundtrack.localFilePath) {
     return false;
   }
   return true;
@@ -1190,7 +1203,7 @@ async function exportViaElectronFfmpegPipe(
   sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>,
   qualityMode: VideoQualityMode = 'original'
 ): Promise<ExportedMediaAsset | null> {
-  const bridge = window.pitstopElectron;
+  const bridge = getElectronBridge();
   if (!bridge || !canUseElectronFfmpegPipe(state)) return null;
 
   const ready = await bridge.checkFfmpegReady();
@@ -1242,9 +1255,10 @@ async function exportViaElectronFfmpegPipe(
 
   const is4K = outW >= 3840 || outH >= 2160;
   const hudFps = 30;
+  const clipSpeed = clip.speed || 1;
   const durationSec = Math.max(
     0.5,
-    Math.min(MAX_VIDEO_EXPORT_SEC, Math.max(0.2, clip.trimEnd - clip.trimStart))
+    Math.min(MAX_VIDEO_EXPORT_SEC, Math.max(0.2, (clip.trimEnd - clip.trimStart) / clipSpeed))
   );
   const totalFrames = Math.max(1, Math.ceil(durationSec * hudFps));
 
@@ -1253,17 +1267,23 @@ async function exportViaElectronFfmpegPipe(
       state.soundtrack.localFilePath &&
       (state.soundtrack.volume ?? 0) > 0.005
   );
+  const voiceFilter = state.media.voiceFilter || 'original';
   const useClipAudio = hasAudio && clip.volume >= 0.01;
   const audioActive = useSoundtrack || useClipAudio;
   const audioCodecLabel = useSoundtrack
     ? 'Áudio AAC Mix Ativo'
-    : useClipAudio && clip.volume >= 0.97
+    : voiceFilter === 'voice-focus'
+    ? 'Foco Máximo na Voz (FFmpeg)'
+    : voiceFilter === 'balanced'
+    ? 'Voz Nítida + Motor Equilibrado'
+    : useClipAudio && clip.volume >= 0.97 && Math.abs(clipSpeed - 1) < 0.01
     ? 'Áudio Original Intacto (Copy)'
     : useClipAudio
     ? 'Áudio AAC Ajustado'
     : undefined;
 
-  const startRes = await bridge.startFfmpegExport({
+  const startFn = bridge.exportVideoNative || bridge.startFfmpegExport;
+  const startRes = await startFn({
     inputPath,
     outputPath,
     trimStartSec: Math.max(0, clip.trimStart || 0),
@@ -1277,7 +1297,13 @@ async function exportViaElectronFfmpegPipe(
     sourceWidth: srcW,
     sourceHeight: srcH,
     clipVolume: clip.volume,
-    clipSpeed: clip.speed || 1,
+    clipSpeed,
+    zoom: clip.zoom ?? 1,
+    panX: clip.panX ?? 0,
+    panY: clip.panY ?? 0,
+    brightness: state.media.brightness ?? 1,
+    contrast: state.media.contrast ?? 1,
+    voiceFilter,
     hasAudio,
     soundtrackPath: useSoundtrack ? state.soundtrack?.localFilePath : null,
     soundtrackVolume: state.soundtrack?.volume ?? 0.65,
@@ -1317,6 +1343,7 @@ async function exportViaElectronFfmpegPipe(
   }
 
   let staticExportCache: StaticExportLayerCache | null = null;
+  const vignetteStrength = state.media.vignette ?? 0;
 
   try {
     const cacheScale = Math.max(1, hudScale);
@@ -1352,6 +1379,24 @@ async function exportViaElectronFfmpegPipe(
 
       renderStudioFrame(hudCtx, state, tSec, null, logoEl, renderOpts);
 
+      if (vignetteStrength > 0.01) {
+        hudCtx.save();
+        hudCtx.globalCompositeOperation = 'destination-over';
+        const vigGrad = hudCtx.createRadialGradient(
+          dims.width / 2,
+          dims.height / 2,
+          dims.width * 0.26,
+          dims.width / 2,
+          dims.height / 2,
+          Math.max(dims.width, dims.height) * 0.72
+        );
+        vigGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+        vigGrad.addColorStop(1, `rgba(0, 0, 0, ${(vignetteStrength * 0.88).toFixed(3)})`);
+        hudCtx.fillStyle = vigGrad;
+        hudCtx.fillRect(0, 0, dims.width, dims.height);
+        hudCtx.restore();
+      }
+
       const imgData = hudCtx.getImageData(0, 0, hudW, hudH);
       const bytes = new Uint8Array(
         imgData.data.buffer,
@@ -1363,18 +1408,20 @@ async function exportViaElectronFfmpegPipe(
         break;
       }
 
-      if (i % 4 === 0 || i === totalFrames) {
-        const frac = Math.min(1, i / totalFrames);
-        const loopElapsed = (performance.now() - loopStartMs) / 1000;
-        const etaSec = frac > 0.01 ? Math.max(0, (loopElapsed / frac) * (1 - frac)) : null;
-        const pct = Math.max(4, Math.min(96, Math.round(4 + frac * 92)));
-        const resTag = is4K ? `4K Nativo · ${startRes.encoderLabel}` : `${outW}×${outH} · ${startRes.encoderLabel}`;
+      const processed = Math.min(i + 1, totalFrames);
+      const frac = Math.min(1, processed / totalFrames);
+      const loopElapsed = (performance.now() - loopStartMs) / 1000;
+      const etaSec = frac > 0.01 ? Math.max(0, (loopElapsed / frac) * (1 - frac)) : null;
+      const pct = Math.max(4, Math.min(96, Math.round(4 + frac * 92)));
+      const resTag = is4K ? `4K Nativo · ${startRes.encoderLabel}` : `${outW}×${outH} · ${startRes.encoderLabel}`;
 
-        onProgress(
-          pct,
-          `Compondo HUD 1080p sobre vídeo original · Quadro ${Math.min(i + 1, totalFrames)}/${totalFrames} (${resTag})`,
-          buildMeta(etaSec, Math.min(i + 1, totalFrames), totalFrames)
-        );
+      onProgress(
+        pct,
+        `Compondo HUD 1080p sobre vídeo original · Quadro ${processed}/${totalFrames} (${resTag})`,
+        buildMeta(etaSec, processed, totalFrames)
+      );
+
+      if (i % 4 === 0 || i === totalFrames) {
         await new Promise((r) => window.setTimeout(r, 0));
       }
     }

@@ -238,6 +238,8 @@ export interface OverlayTransform {
 
 export type OverlayMap = Record<OverlayId, OverlayTransform>;
 
+export type AudioVoiceFilterId = 'original' | 'balanced' | 'voice-focus';
+
 export interface MediaState {
   brightness: number; // 0.5..1.5
   contrast: number; // 0.5..1.5
@@ -246,6 +248,7 @@ export interface MediaState {
   filterIntensity: number; // 0..1
   backgroundMode: BackgroundMode;
   transparentVideoBg: TransparentVideoBg;
+  voiceFilter?: AudioVoiceFilterId;
 }
 
 export interface MinimapConfig {

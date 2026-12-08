@@ -122,6 +122,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showCrewModal, showIOSGuide]);
 
+  const attachElectronPathsAndCreate = (files: File[]) => {
+    const api = typeof window !== 'undefined' ? window.electronAPI || window.pitstopElectron : undefined;
+    for (const f of files) {
+      const target = f as File & { path?: string; localFilePath?: string };
+      const resolved = api?.getFilePath?.(f) || target.path;
+      if (resolved) {
+        target.localFilePath = resolved;
+      }
+    }
+    onCreateProjectWithFiles(files);
+  };
+
   const handleDroppedFiles = (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const allFiles = Array.from(files);
@@ -132,7 +144,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         /\.(mp4|mov|webm|jpe?g|png|webp)$/i.test(f.name)
     );
     if (mediaFiles.length > 0) {
-      onCreateProjectWithFiles(mediaFiles);
+      attachElectronPathsAndCreate(mediaFiles);
       return;
     }
     const projectOrTrack = allFiles.find((f) => /\.(pitstop|json|kml|xml)$/i.test(f.name));
@@ -167,7 +179,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            onCreateProjectWithFiles(e.target.files);
+            attachElectronPathsAndCreate(Array.from(e.target.files));
           }
           e.target.value = '';
         }}
@@ -180,7 +192,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            onCreateProjectWithFiles(e.target.files);
+            attachElectronPathsAndCreate(Array.from(e.target.files));
           }
           e.target.value = '';
         }}
@@ -193,7 +205,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            onCreateProjectWithFiles(e.target.files);
+            attachElectronPathsAndCreate(Array.from(e.target.files));
           }
           e.target.value = '';
         }}

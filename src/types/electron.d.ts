@@ -21,6 +21,12 @@ export interface ElectronFfmpegStartConfig {
   sourceHeight: number;
   clipVolume: number;
   clipSpeed: number;
+  zoom?: number;
+  panX?: number;
+  panY?: number;
+  brightness?: number;
+  contrast?: number;
+  voiceFilter?: 'original' | 'balanced' | 'voice-focus';
   hasAudio: boolean;
   soundtrackPath?: string | null;
   soundtrackVolume?: number;
@@ -47,6 +53,7 @@ export interface PitstopElectronBridge {
   checkFfmpegReady: () => Promise<{ available: boolean; ffmpegPath: string | null }>;
   chooseSaveVideoPath: (defaultName: string) => Promise<string | null>;
   probeVideoInfo: (filePath: string) => Promise<ElectronVideoProbeInfo | null>;
+  exportVideoNative: (config: ElectronFfmpegStartConfig) => Promise<ElectronFfmpegStartResult>;
   startFfmpegExport: (config: ElectronFfmpegStartConfig) => Promise<ElectronFfmpegStartResult>;
   writeFfmpegFrame: (rgbaBytes: Uint8Array) => Promise<boolean>;
   finishFfmpegExport: () => Promise<ElectronFfmpegFinishResult>;
@@ -55,6 +62,7 @@ export interface PitstopElectronBridge {
 
 declare global {
   interface Window {
+    electronAPI?: PitstopElectronBridge;
     pitstopElectron?: PitstopElectronBridge;
   }
 }

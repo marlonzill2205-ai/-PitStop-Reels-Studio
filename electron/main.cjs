@@ -262,6 +262,16 @@ function cleanupActiveJob(unlinkOutput) {
   }
 }
 
+function buildVoiceAudioFilterChain(voiceFilter) {
+  if (voiceFilter === 'balanced') {
+    return 'highpass=f=180,equalizer=f=320:t=q:w=1.2:g=-4,equalizer=f=2400:t=q:w=1.1:g=5,acompressor=threshold=-20dB:ratio=3:attack=10:release=120,alimiter=limit=0.95';
+  }
+  if (voiceFilter === 'voice-focus') {
+    return 'highpass=f=300,lowpass=f=4800,equalizer=f=450:t=q:w=1.0:g=-8,equalizer=f=2200:t=q:w=1.0:g=8,afftdn=nf=-22,acompressor=threshold=-24dB:ratio=4:attack=5:release=100,alimiter=limit=0.95';
+  }
+  return '';
+}
+
 ipcMain.handle('pitstop:check-ffmpeg', async () => {
   const ffmpegPath = resolveFfmpegPath();
   return {
@@ -290,7 +300,7 @@ ipcMain.handle('pitstop:probe-video', async (_event, filePath) => {
   return await probeVideoWithFfmpeg(ffmpegPath, filePath);
 });
 
-ipcMain.handle('pitstop:ffmpeg-start', async (_event, config) => {
+async function handleExportVideoNative(_event, config) {
   cleanupActiveJob(false);
 
   const ffmpegPath = resolveFfmpegPath();
@@ -330,6 +340,14 @@ ipcMain.handle('pitstop:ffmpeg-start', async (_event, config) => {
   const trimStartSec = Math.max(0, Number(config.trimStartSec || 0));
   const durationSec = Math.max(0.2, Number(config.durationSec || 1));
   const clipVolume = Math.max(0, Math.min(1, Number(config.clipVolume ?? 1)));
+  const clipSpeed = Math.max(0.5, Math.min(2, Number(config.clipSpeed ?? 1)));
+  const hasSpeedChange = Math.abs(clipSpeed - 1) >= 0.01;
+  const zoom = Math.max(1, Math.min(3, Number(config.zoom ?? 1)));
+  const panX = Math.max(-1.25, Math.min(1.25, Number(config.panX ?? 0)));
+  const panY = Math.max(-1.25, Math.min(1.25, Number(config.panY ?? 0)));
+  const brightness = Math.max(0.5, Math.min(1.5, Number(config.brightness ?? 1)));
+  const contrast = Math.max(0.5, Math.min(1.5, Number(config.contrast ?? 1)));
+  const voiceFilter = config.voiceFilter || 'original';
   const hasAudio = Boolean(config.hasAudio);
   const soundtrackPath =
     typeof config.soundtrackPath === 'string' &&
@@ -367,23 +385,71 @@ ipcMain.handle('pitstop:ffmpeg-start', async (_event, config) => {
     args.push('-stream_loop', '-1', '-i', soundtrackPath);
   }
 
+  // Build [0:v] filter chain cleanly (cover crop / zoom / pan / brightness-contrast / speed)
+  const srcW = Math.round(config.sourceWidth || outW);
+  const srcH = Math.round(config.sourceHeight || outH);
+  const hasZoomOrPan = zoom > 1.005 || Math.abs(panX) > 0.01 || Math.abs(panY) > 0.01;
+  const needsRescale =
+    config.needsCoverCrop ||
+    hasZoomOrPan ||
+    (srcW > 0 && srcH > 0 && (srcW !== outW || srcH !== outH));
+
+  const bgSteps = [];
+  if (hasZoomOrPan) {
+    const baseScale = Math.max(outW / Math.max(1, srcW), outH / Math.max(1, srcH));
+    const drawW = Math.max(outW, Math.round((srcW * baseScale * zoom) / 2) * 2);
+    const drawH = Math.max(outH, Math.round((srcH * baseScale * zoom) / 2) * 2);
+    const extraW = Math.max(0, (drawW - outW) / 2);
+    const extraH = Math.max(0, (drawH - outH) / 2);
+    const maxPanX = Math.max(extraW, outW * 0.25 * (zoom - 1 + 0.25));
+    const maxPanY = Math.max(extraH, outH * 0.25 * (zoom - 1 + 0.25));
+    const rawCropX = Math.round((drawW - outW) / 2 - panX * maxPanX);
+    const rawCropY = Math.round((drawH - outH) / 2 - panY * maxPanY);
+    const cropX = Math.max(0, Math.min(drawW - outW, rawCropX));
+    const cropY = Math.max(0, Math.min(drawH - outH, rawCropY));
+    bgSteps.push(`scale=${drawW}:${drawH}:flags=lanczos`);
+    bgSteps.push(`crop=${outW}:${outH}:${cropX}:${cropY}`);
+  } else if (needsRescale) {
+    bgSteps.push(`scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos`);
+    bgSteps.push(`crop=${outW}:${outH}`);
+  }
+
+  if (Math.abs(brightness - 1) >= 0.01 || Math.abs(contrast - 1) >= 0.01) {
+    const bVal = ((brightness - 1) * 0.35).toFixed(3);
+    bgSteps.push(`eq=brightness=${bVal}:contrast=${contrast.toFixed(3)}`);
+  }
+
+  if (hasSpeedChange) {
+    bgSteps.push(`setpts=${(1 / clipSpeed).toFixed(5)}*PTS`);
+  }
+
   let videoFilter = '';
-  const srcW = Math.round(config.sourceWidth || 0);
-  const srcH = Math.round(config.sourceHeight || 0);
-  const needsRescale = config.needsCoverCrop || (srcW > 0 && srcH > 0 && (srcW !== outW || srcH !== outH));
-  if (needsRescale) {
-    videoFilter = `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH}[bg];[1:v]scale=${outW}:${outH}:flags=lanczos[hud];[bg][hud]overlay=0:0:shortest=1:format=auto[vout]`;
+  if (bgSteps.length > 0) {
+    videoFilter = `[0:v]${bgSteps.join(',')}[bg];[1:v]scale=${outW}:${outH}:flags=lanczos[hud];[bg][hud]overlay=0:0:shortest=1:format=auto[vout]`;
   } else {
     videoFilter = `[1:v]scale=${outW}:${outH}:flags=lanczos[hud];[0:v][hud]overlay=0:0:shortest=1:format=auto[vout]`;
   }
 
   const useSoundtrack = Boolean(soundtrackPath && soundtrackVol > 0.005);
   const useClipAudio = hasAudio && clipVolume >= 0.01;
+  const voiceAf = buildVoiceAudioFilterChain(voiceFilter);
+
+  const clipAudioSteps = [];
+  if (hasSpeedChange) {
+    clipAudioSteps.push(`atempo=${clipSpeed.toFixed(3)}`);
+  }
+  if (voiceAf) {
+    clipAudioSteps.push(voiceAf);
+  }
+  if (clipVolume < 0.97) {
+    clipAudioSteps.push(`volume=${clipVolume.toFixed(3)}`);
+  }
 
   if (useSoundtrack && useClipAudio) {
+    const a0Chain = clipAudioSteps.length > 0 ? clipAudioSteps.join(',') : 'anull';
     args.push(
       '-filter_complex',
-      `${videoFilter};[0:a]volume=${clipVolume.toFixed(3)}[a0];[2:a]volume=${soundtrackVol.toFixed(
+      `${videoFilter};[0:a]${a0Chain}[a0];[2:a]volume=${soundtrackVol.toFixed(
         3
       )}[a2];[a0][a2]amix=inputs=2:duration=first:dropout_transition=0[aout]`,
       '-map',
@@ -420,7 +486,7 @@ ipcMain.handle('pitstop:ffmpeg-start', async (_event, config) => {
       '-shortest'
     );
   } else if (useClipAudio) {
-    if (clipVolume >= 0.97) {
+    if (clipAudioSteps.length === 0) {
       args.push('-filter_complex', videoFilter, '-map', '[vout]', '-map', '0:a?', '-c:a', 'copy');
     } else {
       args.push(
@@ -431,7 +497,7 @@ ipcMain.handle('pitstop:ffmpeg-start', async (_event, config) => {
         '-map',
         '0:a?',
         '-af',
-        `volume=${clipVolume.toFixed(3)}`,
+        clipAudioSteps.join(','),
         '-c:a',
         'aac',
         '-b:a',
@@ -500,7 +566,10 @@ ipcMain.handle('pitstop:ffmpeg-start', async (_event, config) => {
       error: err instanceof Error ? err.message : String(err),
     };
   }
-});
+}
+
+ipcMain.handle('export-video-native', handleExportVideoNative);
+ipcMain.handle('pitstop:ffmpeg-start', handleExportVideoNative);
 
 ipcMain.handle('pitstop:ffmpeg-frame', async (_event, rgbaBytes) => {
   const job = activeFfmpegJob;

@@ -149,12 +149,18 @@ function formatClock(sec: number): string {
 }
 
 function extractLocalFilePath(file: File): string | undefined {
-  if (typeof window !== 'undefined' && window.pitstopElectron?.getFilePath) {
-    const resolved = window.pitstopElectron.getFilePath(file);
-    if (resolved) return resolved;
+  if (typeof window !== 'undefined') {
+    const api = window.electronAPI || window.pitstopElectron;
+    if (api?.getFilePath) {
+      const resolved = api.getFilePath(file);
+      if (resolved) return resolved;
+    }
   }
-  const legacyPath = (file as File & { path?: string }).path;
-  return typeof legacyPath === 'string' && legacyPath.length > 0 ? legacyPath : undefined;
+  const extra = file as File & { path?: string; localFilePath?: string };
+  if (typeof extra.localFilePath === 'string' && extra.localFilePath.length > 0) {
+    return extra.localFilePath;
+  }
+  return typeof extra.path === 'string' && extra.path.length > 0 ? extra.path : undefined;
 }
 
 function makeClip(
@@ -282,6 +288,7 @@ function buildBaseTemplateState(crewOverride?: CrewBadgeConfig): StudioState {
       filterIntensity: 1,
       backgroundMode: 'media',
       transparentVideoBg: 'chroma-green',
+      voiceFilter: 'original',
     },
     overlays: {
       eventHeader: makeBaseOverlay(0.5, 0.095, 0.96, false, 'card'),
@@ -3241,10 +3248,13 @@ export default function App() {
     let diskStream: DiskVideoStreamHandle | null = null;
     let electronOutputPath: string | null = null;
 
-    if (canUseElectronFfmpegPipe(state) && window.pitstopElectron) {
-      const ffmpegCheck = await window.pitstopElectron.checkFfmpegReady();
+    const electronBridge =
+      typeof window !== 'undefined' ? window.electronAPI || window.pitstopElectron : undefined;
+
+    if (canUseElectronFfmpegPipe(state) && electronBridge) {
+      const ffmpegCheck = await electronBridge.checkFfmpegReady();
       if (ffmpegCheck?.available) {
-        const pickedPath = await window.pitstopElectron.chooseSaveVideoPath(suggested);
+        const pickedPath = await electronBridge.chooseSaveVideoPath(suggested);
         if (!pickedPath) {
           return;
         }
