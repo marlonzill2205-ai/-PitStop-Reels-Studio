@@ -15,7 +15,103 @@ const CREW_CACHE_KEY = 'pitstop_reels_crew_profile_v1';
 const CREW_PROFILES_KEY = 'pitstop_reels_crew_profiles_v2';
 const ACTIVE_CREW_PROFILE_ID_KEY = 'pitstop_reels_active_crew_id_v2';
 const SESSION_CACHE_KEY = 'pitstop_reels_session_v1';
+const RECOVERABLE_SESSION_CACHE_KEY = 'pitstop_reels_recoverable_session_v1';
 const EVENT_WATERMARK_CACHE_KEY = 'pitstop_reels_event_watermark_v1';
+
+function buildCompactSessionPayload(state: StudioState) {
+  const safeLogoSrc =
+    state.eventHeader.logoSrc && state.eventHeader.logoSrc.startsWith('blob:')
+      ? null
+      : state.eventHeader.logoSrc;
+  const safeWatermarkSrc =
+    state.eventWatermark.src && state.eventWatermark.src.startsWith('blob:')
+      ? null
+      : state.eventWatermark.src;
+
+  // Keep only persistent (non-blob) clips in localStorage
+  const safeClips: TimelineClip[] = state.clips
+    .filter((c) => !c.src.startsWith('blob:'))
+    .map((c) => ({ ...c }));
+
+  const safeSplitSecondary =
+    state.splitScreen?.secondaryMedia &&
+    !state.splitScreen.secondaryMedia.src.startsWith('blob:')
+      ? state.splitScreen.secondaryMedia
+      : null;
+
+  const downsampleTrace = <T,>(arr: T[], maxPts = 900): T[] => {
+    if (arr.length <= maxPts) return arr;
+    const step = Math.ceil(arr.length / maxPts);
+    const sampled = arr.filter((_, idx) => idx % step === 0);
+    const last = arr[arr.length - 1];
+    if (sampled[sampled.length - 1] !== last) sampled.push(last);
+    return sampled;
+  };
+
+  const compactTracks: TelemetryTrack[] = (state.telemetrySync?.tracks || [])
+    .slice(0, 6)
+    .map((tr) => ({
+      ...tr,
+      baseTrace: downsampleTrace(tr.baseTrace, 900),
+      passes: tr.passes?.slice(0, 12).map((p) => ({
+        ...p,
+        trace: downsampleTrace(p.trace, 600),
+      })),
+    }));
+
+  return {
+    savedAt: Date.now(),
+    aspectRatio: state.aspectRatio || '9:16',
+    stages: state.stages,
+    activeStageId: state.activeStageId,
+    ignoreTransit: state.ignoreTransit,
+    durationSec: state.durationSec,
+    clips: safeClips,
+    activeClipId: safeClips[0]?.id || '',
+    media: state.media,
+    splitScreen: state.splitScreen
+      ? {
+          ...state.splitScreen,
+          secondaryMedia: safeSplitSecondary,
+        }
+      : DEFAULT_SPLIT_SCREEN,
+    overlays: state.overlays,
+    minimap: state.minimap,
+    stageStats: state.stageStats,
+    crewBadge: state.crewBadge,
+    eventHeader: {
+      ...state.eventHeader,
+      logoSrc: safeLogoSrc,
+    },
+    eventWatermark: {
+      ...state.eventWatermark,
+      src: safeWatermarkSrc,
+    },
+    sponsorBar: state.sponsorBar
+      ? {
+          ...state.sponsorBar,
+          logos: state.sponsorBar.logos.filter((l) => !l.src.startsWith('blob:')),
+        }
+      : DEFAULT_SPONSOR_BAR,
+    gpsLocation: state.gpsLocation,
+    stageSchedule: state.stageSchedule,
+    stageIntro: state.stageIntro,
+    broadcastBar: state.broadcastBar,
+    interviewHeadline: state.interviewHeadline,
+    eventSummary: state.eventSummary,
+    freeTexts: state.freeTexts,
+    soundtrack:
+      state.soundtrack && !state.soundtrack.src?.startsWith('blob:')
+        ? state.soundtrack
+        : undefined,
+    telemetrySync: state.telemetrySync
+      ? {
+          ...state.telemetrySync,
+          tracks: compactTracks,
+        }
+      : DEFAULT_TELEMETRY_SYNC,
+  };
+}
 
 export const DEFAULT_CREW_BADGE: CrewBadgeConfig = {
   carNumber: '46',
@@ -200,98 +296,19 @@ export function loadEventWatermarkCache(): EventWatermarkConfig | null {
 
 export function saveStudioSessionCache(state: StudioState): void {
   try {
-    const safeLogoSrc =
-      state.eventHeader.logoSrc && state.eventHeader.logoSrc.startsWith('blob:')
-        ? null
-        : state.eventHeader.logoSrc;
-    const safeWatermarkSrc =
-      state.eventWatermark.src && state.eventWatermark.src.startsWith('blob:')
-        ? null
-        : state.eventWatermark.src;
-
-    // Keep only persistent (non-blob) clips in localStorage
-    const safeClips: TimelineClip[] = state.clips
-      .filter((c) => !c.src.startsWith('blob:'))
-      .map((c) => ({ ...c }));
-
-    const safeSplitSecondary =
-      state.splitScreen?.secondaryMedia &&
-      !state.splitScreen.secondaryMedia.src.startsWith('blob:')
-        ? state.splitScreen.secondaryMedia
-        : null;
-
-    const downsampleTrace = <T,>(arr: T[], maxPts = 900): T[] => {
-      if (arr.length <= maxPts) return arr;
-      const step = Math.ceil(arr.length / maxPts);
-      const sampled = arr.filter((_, idx) => idx % step === 0);
-      const last = arr[arr.length - 1];
-      if (sampled[sampled.length - 1] !== last) sampled.push(last);
-      return sampled;
-    };
-
-    const compactTracks: TelemetryTrack[] = (state.telemetrySync?.tracks || [])
-      .slice(0, 6)
-      .map((tr) => ({
-        ...tr,
-        baseTrace: downsampleTrace(tr.baseTrace, 900),
-        passes: tr.passes?.slice(0, 12).map((p) => ({
-          ...p,
-          trace: downsampleTrace(p.trace, 600),
-        })),
-      }));
-
-    const payload = {
-      aspectRatio: state.aspectRatio || '9:16',
-      stages: state.stages,
-      activeStageId: state.activeStageId,
-      ignoreTransit: state.ignoreTransit,
-      durationSec: state.durationSec,
-      clips: safeClips,
-      activeClipId: safeClips[0]?.id || '',
-      media: state.media,
-      splitScreen: state.splitScreen
-        ? {
-            ...state.splitScreen,
-            secondaryMedia: safeSplitSecondary,
-          }
-        : DEFAULT_SPLIT_SCREEN,
-      overlays: state.overlays,
-      minimap: state.minimap,
-      stageStats: state.stageStats,
-      crewBadge: state.crewBadge,
-      eventHeader: {
-        ...state.eventHeader,
-        logoSrc: safeLogoSrc,
-      },
-      eventWatermark: {
-        ...state.eventWatermark,
-        src: safeWatermarkSrc,
-      },
-      sponsorBar: state.sponsorBar
-        ? {
-            ...state.sponsorBar,
-            logos: state.sponsorBar.logos.filter((l) => !l.src.startsWith('blob:')),
-          }
-        : DEFAULT_SPONSOR_BAR,
-      gpsLocation: state.gpsLocation,
-      stageSchedule: state.stageSchedule,
-      stageIntro: state.stageIntro,
-      broadcastBar: state.broadcastBar,
-      interviewHeadline: state.interviewHeadline,
-      eventSummary: state.eventSummary,
-      freeTexts: state.freeTexts,
-      soundtrack:
-        state.soundtrack && !state.soundtrack.src?.startsWith('blob:')
-          ? state.soundtrack
-          : undefined,
-      telemetrySync: state.telemetrySync
-        ? {
-            ...state.telemetrySync,
-            tracks: compactTracks,
-          }
-        : DEFAULT_TELEMETRY_SYNC,
-    };
+    const payload = buildCompactSessionPayload(state);
     localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function saveRecoverableSessionCache(state: StudioState): void {
+  try {
+    const payload = buildCompactSessionPayload(state);
+    const json = JSON.stringify(payload);
+    localStorage.setItem(SESSION_CACHE_KEY, json);
+    localStorage.setItem(RECOVERABLE_SESSION_CACHE_KEY, json);
   } catch {
     // Ignore quota errors
   }
@@ -299,7 +316,10 @@ export function saveStudioSessionCache(state: StudioState): void {
 
 export function hasSavedStudioSession(): boolean {
   try {
-    return Boolean(localStorage.getItem(SESSION_CACHE_KEY));
+    return Boolean(
+      localStorage.getItem(SESSION_CACHE_KEY) ||
+        localStorage.getItem(RECOVERABLE_SESSION_CACHE_KEY)
+    );
   } catch {
     return false;
   }
@@ -307,10 +327,16 @@ export function hasSavedStudioSession(): boolean {
 
 export function loadStudioSessionCache(): Partial<StudioState> | null {
   try {
-    const raw = localStorage.getItem(SESSION_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StudioState>;
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    const rawMain = localStorage.getItem(SESSION_CACHE_KEY);
+    const rawRec = localStorage.getItem(RECOVERABLE_SESSION_CACHE_KEY);
+    const main = rawMain ? (JSON.parse(rawMain) as Partial<StudioState> & { savedAt?: number }) : null;
+    const rec = rawRec ? (JSON.parse(rawRec) as Partial<StudioState> & { savedAt?: number }) : null;
+
+    if (main && rec) {
+      return (rec.savedAt ?? 0) > (main.savedAt ?? 0) ? rec : main;
+    }
+    const chosen = main || rec;
+    return chosen && typeof chosen === 'object' ? chosen : null;
   } catch {
     return null;
   }

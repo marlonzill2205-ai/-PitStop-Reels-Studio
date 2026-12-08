@@ -1,10 +1,11 @@
 import type { OverlayId, OverlayTransform, StudioState, TimelineClip } from '../types/studio';
-import { normalizeCrewBadge } from './storage';
+import { DEFAULT_TELEMETRY_SYNC, normalizeCrewBadge } from './storage';
 
 const DB_NAME = 'pitstop_reels_offline_v1';
 const STORE_NAME = 'drafts';
 const FALLBACK_STORAGE_KEY = 'pitstop_reels_drafts_fallback_v1';
 const MAX_DRAFTS = 10;
+export const RECOVERABLE_SESSION_DRAFT_ID = 'recoverable-last-session';
 
 export interface OfflineDraftItem {
   id: string;
@@ -244,6 +245,12 @@ export function hydrateStudioStateFromOffline(
       }
       return merged;
     })(),
+    telemetrySync: rawState.telemetrySync
+      ? {
+          ...(baseFallback.telemetrySync || DEFAULT_TELEMETRY_SYNC),
+          ...rawState.telemetrySync,
+        }
+      : baseFallback.telemetrySync,
   };
 
   return { state, createdUrls };
@@ -341,6 +348,49 @@ export async function saveOfflineDraft(
     const trimmed = [draft, ...current.filter((d) => d.id !== id)].slice(0, MAX_DRAFTS);
     writeFallbackList(trimmed);
     return { draft, list: trimmed };
+  }
+}
+
+export async function saveRecoverableSessionDraft(
+  state: StudioState
+): Promise<OfflineDraftItem[]> {
+  const serialized = await serializeStudioStateForOffline(state);
+  const meta = buildDraftMetadata(serialized);
+  const recoverableDraft: OfflineDraftItem = {
+    id: RECOVERABLE_SESSION_DRAFT_ID,
+    title: `Última Sessão Recuperável · ${meta.stageName}`,
+    stageName: meta.stageName,
+    crewSummary: meta.crewSummary,
+    savedAt: Date.now(),
+    state: serialized,
+  };
+
+  try {
+    const current = await listOfflineDrafts();
+    const others = current.filter((d) => d.id !== RECOVERABLE_SESSION_DRAFT_ID);
+    const trimmed = [recoverableDraft, ...others].slice(0, MAX_DRAFTS);
+
+    const db = await openDraftsDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.clear();
+      for (const item of trimmed) {
+        store.put(item);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return trimmed;
+  } catch {
+    const current = await readFallbackList();
+    const trimmed = [
+      recoverableDraft,
+      ...current.filter((d) => d.id !== RECOVERABLE_SESSION_DRAFT_ID),
+    ].slice(0, MAX_DRAFTS);
+    writeFallbackList(trimmed);
+    return trimmed;
   }
 }
 

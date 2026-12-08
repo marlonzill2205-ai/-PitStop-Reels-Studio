@@ -35,6 +35,9 @@ export interface VideoExportProgressMeta {
   elapsedSec: number;
   etaSec: number | null;
   diskStreaming?: boolean;
+  is4K?: boolean;
+  exportWidth?: number;
+  exportHeight?: number;
 }
 
 export interface DiskVideoStreamHandle {
@@ -56,18 +59,16 @@ interface SaveFilePickerFn {
 
 const STREAMING_DURATION_THRESHOLD_SEC = 45;
 const MAX_VIDEO_EXPORT_SEC = 1800; // 30 minutes
+const MAX_AUDIO_DECODE_BLOB_BYTES = 250 * 1024 * 1024; // Avoid reading multi-GB GoPro files into RAM
 
+// Safe codec order tested via MediaRecorder.isTypeSupported (never forces crashing avc1 at 4K)
 const MEDIA_RECORDER_MIME_CANDIDATES = [
-  'video/mp4;codecs=avc1.640033,mp4a.40.2',
-  'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-  'video/mp4;codecs=h264,aac',
-  'video/mp4;codecs=avc1.42E01E',
-  'video/mp4;codecs=h264',
-  'video/mp4',
   'video/webm;codecs=vp9,opus',
+  'video/webm;codecs=vp9',
   'video/webm;codecs=vp8,opus',
   'video/webm;codecs=vp8',
   'video/webm',
+  'video/mp4',
 ];
 
 export function pickPreferredRecorderMime(): {
@@ -78,7 +79,7 @@ export function pickPreferredRecorderMime(): {
     typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function'
       ? MEDIA_RECORDER_MIME_CANDIDATES.find((m) => MediaRecorder.isTypeSupported(m)) || ''
       : '';
-  const isMp4 = chosenMime.includes('mp4') || chosenMime === '';
+  const isMp4 = chosenMime.includes('mp4');
   return {
     mimeType: chosenMime,
     ext: isMp4 ? 'mp4' : 'webm',
@@ -107,7 +108,7 @@ export function buildExportVideoFilename(
 }
 
 /**
- * Computes native export resolution & target bitrate without downscaling 4K GoPro footage.
+ * Computes native export resolution & safe stable bitrate without downscaling 4K GoPro footage.
  */
 export function resolveVideoExportQuality(
   state: StudioState,
@@ -126,11 +127,9 @@ export function resolveVideoExportQuality(
   const dims = getCanvasDimensions(state.aspectRatio);
   let maxSourceW = 0;
   let maxSourceH = 0;
-  let hasVideoClip = false;
 
   if (state.media.backgroundMode !== 'transparent') {
     for (const clip of state.clips) {
-      if (clip.type === 'video') hasVideoClip = true;
       if (clip.sourceWidth && clip.sourceHeight) {
         maxSourceW = Math.max(maxSourceW, clip.sourceWidth);
         maxSourceH = Math.max(maxSourceH, clip.sourceHeight);
@@ -150,22 +149,22 @@ export function resolveVideoExportQuality(
   const minSide = Math.min(maxSourceW, maxSourceH);
 
   let exportScale = 1;
-  let videoBitsPerSecond = 20_000_000;
+  let videoBitsPerSecond = 15_000_000; // 15 Mbps for 1080p
   let is4K = false;
-  let targetFps = hasVideoClip ? 60 : 30;
+  // Stable 30fps prioritizes clean completion without saturating GPU drivers at 4K
+  const targetFps = 30;
 
   if (qualityMode === 'fast') {
     exportScale = 1; // 1920x1080 for 16:9, 1080x... for vertical/square
-    videoBitsPerSecond = 20_000_000;
-    targetFps = 30;
+    videoBitsPerSecond = 15_000_000;
     is4K = false;
   } else if (dims.id === '16:9' || maxSide >= 3840 || minSide >= 2160) {
-    exportScale = 2; // 3840x2160 (4K UHD) in 16:9 or 2160x3840 for 4K 9:16
-    videoBitsPerSecond = 50_000_000; // 50 Mbps (within 45-60 Mbps)
+    exportScale = 2; // 3840x2160 (4K UHD) in 16:9 or 2160x3840 for 4K 9:16 — never reduced to 1080p
+    videoBitsPerSecond = 35_000_000; // Safe 35 Mbps for 4K
     is4K = true;
   } else if (maxSide >= 2560 || minSide >= 1440) {
     exportScale = 1.5; // Preserves 2.7K / 1440p detail
-    videoBitsPerSecond = 32_000_000;
+    videoBitsPerSecond = 24_000_000;
   }
 
   // Video encoders require even pixel dimensions
@@ -398,50 +397,85 @@ function seekVideoElement(video: HTMLVideoElement, targetSec: number): Promise<v
   });
 }
 
-async function pickSupportedAvcCodec(
+interface SafeVideoEncoderSpec {
+  codec: string;
+  muxerCodec: 'vp9' | 'avc';
+}
+
+/**
+ * Selects a crash-free WebCodecs configuration with hardwareAcceleration: 'no-preference'
+ * so the CPU cleanly handles encoding if the GPU saturates (eliminating STATUS_ILLEGAL_INSTRUCTION).
+ * Never uses avc1 at 4K resolution.
+ */
+async function pickSafeVideoEncoderSpec(
   width: number,
   height: number,
   bitrate: number,
-  framerate: number
-): Promise<string | null> {
+  framerate: number,
+  is4K: boolean
+): Promise<SafeVideoEncoderSpec | null> {
   if (typeof VideoEncoder === 'undefined') return null;
-  const highRes = width * height > 2_500_000 || framerate > 45;
-  const candidates = highRes
+
+  const highRes = is4K || width * height > 2_500_000;
+  const candidates: SafeVideoEncoderSpec[] = highRes
     ? [
-        'avc1.640034', // High Profile Level 5.2 (4K 60fps)
-        'avc1.640033', // High Profile Level 5.1 (4K 30fps)
-        'avc1.4d0033', // Main Profile Level 5.1
-        'avc1.420033', // Baseline Level 5.1
-        'avc1.640032', // High Profile Level 5.0
-        'avc1.64002a', // High Profile Level 4.2
-        'avc1.4d002a',
-        'avc1.42E028',
+        // 4K: strictly VP9 with no-preference (CPU/safe fallback, zero forced avc1 hardware crash)
+        { codec: 'vp09.00.51.08', muxerCodec: 'vp9' },
+        { codec: 'vp09.00.50.08', muxerCodec: 'vp9' },
+        { codec: 'vp09.00.41.08', muxerCodec: 'vp9' },
+        { codec: 'vp09.00.10.08', muxerCodec: 'vp9' },
       ]
     : [
-        'avc1.64002a',
-        'avc1.42E028',
-        'avc1.4d002a',
-        'avc1.42002a',
-        'avc1.42E01E',
+        { codec: 'vp09.00.41.08', muxerCodec: 'vp9' },
+        { codec: 'vp09.00.10.08', muxerCodec: 'vp9' },
+        { codec: 'avc1.64002a', muxerCodec: 'avc' },
+        { codec: 'avc1.42E028', muxerCodec: 'avc' },
+        { codec: 'avc1.4d002a', muxerCodec: 'avc' },
+        { codec: 'avc1.42E01E', muxerCodec: 'avc' },
       ];
-  for (const hw of ['prefer-hardware', 'no-preference'] as const) {
-    for (const codec of candidates) {
-      try {
-        const support = await VideoEncoder.isConfigSupported({
-          codec,
-          width,
-          height,
-          bitrate,
-          framerate,
-          hardwareAcceleration: hw,
-        });
-        if (support.supported) return codec;
-      } catch {
-        // try next
-      }
+
+  for (const spec of candidates) {
+    try {
+      const support = await VideoEncoder.isConfigSupported({
+        codec: spec.codec,
+        width,
+        height,
+        bitrate,
+        framerate,
+        hardwareAcceleration: 'no-preference',
+      });
+      if (support.supported) return spec;
+    } catch {
+      // try next
     }
   }
   return null;
+}
+
+async function waitForEncoderDrain(
+  encoder: VideoEncoder,
+  maxAllowedQueue: number,
+  abortSignal: AbortSignal | undefined,
+  getError: () => Error | null
+): Promise<void> {
+  while (encoder.encodeQueueSize > maxAllowedQueue) {
+    if (abortSignal?.aborted) {
+      throw new Error('Exportação cancelada.');
+    }
+    const err = getError();
+    if (err) throw err;
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        encoder.removeEventListener('dequeue', finish);
+        resolve();
+      };
+      encoder.addEventListener('dequeue', finish, { once: true });
+      window.setTimeout(finish, 8);
+    });
+  }
 }
 
 async function preloadClipMediaElements(
@@ -510,7 +544,7 @@ async function extractMultiClipAudioBuffer(
   totalDurationSec: number,
   soundtrack?: SoundtrackConfig,
   secondarySplit?: SplitMediaConfig | null
-): Promise<AudioBuffer | null> {
+): Promise<{ audioBuffer: AudioBuffer | null; skippedLargeBlob: boolean }> {
   const segments = getClipSegments(clips);
   const videoSegs = segments.filter(
     (seg) => seg.clip.type === 'video' && seg.clip.volume > 0.005 && Boolean(seg.clip.src)
@@ -524,42 +558,51 @@ async function extractMultiClipAudioBuffer(
   const hasSoundtrack = Boolean(
     soundtrack?.enabled && soundtrack.src && soundtrack.volume > 0.005
   );
-  if (videoSegs.length === 0 && !hasSoundtrack && !hasSecondaryAudio) return null;
+  if (videoSegs.length === 0 && !hasSoundtrack && !hasSecondaryAudio) {
+    return { audioBuffer: null, skippedLargeBlob: false };
+  }
 
   const decodedBySrc = new Map<string, AudioBuffer | null>();
   let soundtrackBuffer: AudioBuffer | null = null;
   let secondaryBuffer: AudioBuffer | null = null;
   let tempCtx: AudioContext | null = null;
+  let skippedLargeBlob = false;
+
+  const decodeSafe = async (src: string, ctx: AudioContext): Promise<AudioBuffer | null> => {
+    const res = await fetch(src);
+    const blob = await res.blob();
+    if (blob.size > MAX_AUDIO_DECODE_BLOB_BYTES) {
+      skippedLargeBlob = true;
+      return null;
+    }
+    const raw = await blob.arrayBuffer();
+    return await ctx.decodeAudioData(raw);
+  };
 
   try {
     tempCtx = new AudioContext();
     for (const seg of videoSegs) {
       if (decodedBySrc.has(seg.clip.src)) continue;
       try {
-        const res = await fetch(seg.clip.src);
-        const raw = await res.arrayBuffer();
-        const decoded = await tempCtx.decodeAudioData(raw);
+        const decoded = await decodeSafe(seg.clip.src, tempCtx);
         decodedBySrc.set(seg.clip.src, decoded);
+        if (skippedLargeBlob) break;
       } catch {
         decodedBySrc.set(seg.clip.src, null);
       }
     }
 
-    if (hasSecondaryAudio && secondarySplit?.src) {
+    if (!skippedLargeBlob && hasSecondaryAudio && secondarySplit?.src) {
       try {
-        const res = await fetch(secondarySplit.src);
-        const raw = await res.arrayBuffer();
-        secondaryBuffer = await tempCtx.decodeAudioData(raw);
+        secondaryBuffer = await decodeSafe(secondarySplit.src, tempCtx);
       } catch {
         secondaryBuffer = null;
       }
     }
 
-    if (hasSoundtrack && soundtrack?.src) {
+    if (!skippedLargeBlob && hasSoundtrack && soundtrack?.src) {
       try {
-        const res = await fetch(soundtrack.src);
-        const raw = await res.arrayBuffer();
-        soundtrackBuffer = await tempCtx.decodeAudioData(raw);
+        soundtrackBuffer = await decodeSafe(soundtrack.src, tempCtx);
       } catch {
         soundtrackBuffer = null;
       }
@@ -570,13 +613,18 @@ async function extractMultiClipAudioBuffer(
     }
   }
 
+  if (skippedLargeBlob) {
+    return { audioBuffer: null, skippedLargeBlob: true };
+  }
+
   const hasAnyDecoded =
     Array.from(decodedBySrc.values()).some(Boolean) ||
     Boolean(soundtrackBuffer) ||
     Boolean(secondaryBuffer);
-  if (!hasAnyDecoded) return null;
+  if (!hasAnyDecoded) return { audioBuffer: null, skippedLargeBlob: false };
 
-  const sampleRate = 44100;
+  // 48 kHz supports both Opus and AAC cleanly
+  const sampleRate = 48000;
   const totalSamples = Math.max(1, Math.ceil(totalDurationSec * sampleRate));
   const offline = new OfflineAudioContext(2, totalSamples, sampleRate);
 
@@ -636,12 +684,47 @@ async function extractMultiClipAudioBuffer(
     stNode.start(0, offset, totalDurationSec);
   }
 
-  return await offline.startRendering();
+  const audioBuffer = await offline.startRendering();
+  return { audioBuffer, skippedLargeBlob: false };
 }
 
-async function encodeAudioBufferToAac(
+async function pickSupportedMuxerAudioCodec(
+  sampleRate: number,
+  numberOfChannels: number,
+  bitrate: number,
+  preferOpus: boolean
+): Promise<{ webCodec: 'opus' | 'mp4a.40.2'; muxerCodec: 'opus' | 'aac' } | null> {
+  if (typeof AudioEncoder === 'undefined') return null;
+  const order: Array<{ webCodec: 'opus' | 'mp4a.40.2'; muxerCodec: 'opus' | 'aac' }> = preferOpus
+    ? [
+        { webCodec: 'opus', muxerCodec: 'opus' },
+        { webCodec: 'mp4a.40.2', muxerCodec: 'aac' },
+      ]
+    : [
+        { webCodec: 'mp4a.40.2', muxerCodec: 'aac' },
+        { webCodec: 'opus', muxerCodec: 'opus' },
+      ];
+
+  for (const cand of order) {
+    try {
+      const sup = await AudioEncoder.isConfigSupported({
+        codec: cand.webCodec,
+        sampleRate,
+        numberOfChannels,
+        bitrate,
+      });
+      if (sup.supported) return cand;
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+async function encodeAudioBufferToMuxer(
   audioBuffer: AudioBuffer,
   muxer: Muxer<ArrayBufferTarget>,
+  codec: 'opus' | 'mp4a.40.2',
   bitrate = 192_000
 ): Promise<boolean> {
   if (typeof AudioEncoder === 'undefined') return false;
@@ -649,7 +732,7 @@ async function encodeAudioBufferToAac(
     const sampleRate = audioBuffer.sampleRate;
     const numberOfChannels = Math.min(2, audioBuffer.numberOfChannels);
     const support = await AudioEncoder.isConfigSupported({
-      codec: 'mp4a.40.2',
+      codec,
       sampleRate,
       numberOfChannels,
       bitrate,
@@ -665,14 +748,14 @@ async function encodeAudioBufferToAac(
     });
 
     encoder.configure({
-      codec: 'mp4a.40.2',
+      codec,
       sampleRate,
       numberOfChannels,
       bitrate,
     });
 
     const totalFrames = audioBuffer.length;
-    const chunkSize = 4096;
+    const chunkSize = codec === 'opus' ? 960 : 4096;
 
     for (let offset = 0; offset < totalFrames; offset += chunkSize) {
       if (encodeError) break;
@@ -769,83 +852,92 @@ export async function exportVerticalVideo(
   } = quality;
 
   const resLabel = is4K
-    ? '4K Ultra HD'
+    ? '4K Original (3840×2160)'
     : exportScale > 1
     ? '2.7K HD'
     : `${exportWidth}×${exportHeight}`;
 
+  const buildMeta = (
+    etaSec: number | null,
+    isStreaming: boolean
+  ): VideoExportProgressMeta => ({
+    elapsedSec: getElapsedSec(),
+    etaSec,
+    diskStreaming: isStreaming,
+    is4K,
+    exportWidth,
+    exportHeight,
+  });
+
+  const fourKWaitNotice =
+    'Renderizando em 4K Original... Isso pode levar alguns minutos conforme o tamanho do vídeo. Não feche esta janela.';
+
   try {
-    // Only use Path A (in-memory WebCodecs MP4 + decoded AudioBuffer) for short clips <= 45s without disk stream
+    // Path A (in-memory WebCodecs MP4 + decoded AudioBuffer) for short clips <= 45s without disk stream
     const canUseInMemoryWebCodecs =
       durationSec <= STREAMING_DURATION_THRESHOLD_SEC &&
       !diskStream &&
       typeof VideoFrame !== 'undefined';
 
     if (canUseInMemoryWebCodecs) {
-      let chosenFps = targetFps;
-      let avcCodec = await pickSupportedAvcCodec(
+      const chosenFps = targetFps;
+      const encoderSpec = await pickSafeVideoEncoderSpec(
         exportWidth,
         exportHeight,
         videoBitsPerSecond,
-        chosenFps
+        chosenFps,
+        is4K
       );
-      if (!avcCodec && chosenFps > 30) {
-        chosenFps = 30;
-        avcCodec = await pickSupportedAvcCodec(
-          exportWidth,
-          exportHeight,
-          videoBitsPerSecond,
-          chosenFps
-        );
-      }
 
-      if (avcCodec) {
+      if (encoderSpec) {
+        let offscreen: HTMLCanvasElement | null = null;
+        let videoEncoder: VideoEncoder | null = null;
         try {
           const totalFrames = Math.round(durationSec * chosenFps);
           let multiAudioBuffer: AudioBuffer | null = null;
-          let aacSupported = false;
+          let audioCodecChoice: {
+            webCodec: 'opus' | 'mp4a.40.2';
+            muxerCodec: 'opus' | 'aac';
+          } | null = null;
 
           if (typeof AudioEncoder !== 'undefined') {
-            onProgress(4, 'Mixando áudio dos clipes e trilha sonora...', {
-              elapsedSec: getElapsedSec(),
-              etaSec: null,
-            });
-            multiAudioBuffer = await extractMultiClipAudioBuffer(
+            onProgress(4, 'Mixando áudio dos clipes e trilha sonora...', buildMeta(null, false));
+            const audioRes = await extractMultiClipAudioBuffer(
               isTransparentMode ? [] : state.clips,
               durationSec,
               state.soundtrack,
               activeSecondarySplit
             );
+            if (audioRes.skippedLargeBlob) {
+              // Giant source video trimmed short: skip in-memory ArrayBuffer audio read and stream cleanly via Path B
+              throw new Error('LARGE_BLOB_STREAM_FALLBACK');
+            }
+            multiAudioBuffer = audioRes.audioBuffer;
 
             if (multiAudioBuffer) {
-              try {
-                const aSup = await AudioEncoder.isConfigSupported({
-                  codec: 'mp4a.40.2',
-                  sampleRate: multiAudioBuffer.sampleRate,
-                  numberOfChannels: Math.min(2, multiAudioBuffer.numberOfChannels),
-                  bitrate: audioBitsPerSecond,
-                });
-                aacSupported = Boolean(aSup.supported);
-              } catch {
-                aacSupported = false;
-              }
+              audioCodecChoice = await pickSupportedMuxerAudioCodec(
+                multiAudioBuffer.sampleRate,
+                Math.min(2, multiAudioBuffer.numberOfChannels),
+                audioBitsPerSecond,
+                encoderSpec.muxerCodec === 'vp9'
+              );
             }
           }
 
-          const includeAudio = Boolean(multiAudioBuffer && aacSupported);
+          const includeAudio = Boolean(multiAudioBuffer && audioCodecChoice);
 
           const target = new ArrayBufferTarget();
           const muxer = new Muxer({
             target,
             video: {
-              codec: 'avc',
+              codec: encoderSpec.muxerCodec,
               width: exportWidth,
               height: exportHeight,
             },
-            ...(includeAudio && multiAudioBuffer
+            ...(includeAudio && multiAudioBuffer && audioCodecChoice
               ? {
                   audio: {
-                    codec: 'aac',
+                    codec: audioCodecChoice.muxerCodec,
                     sampleRate: multiAudioBuffer.sampleRate,
                     numberOfChannels: Math.min(2, multiAudioBuffer.numberOfChannels),
                   },
@@ -855,7 +947,7 @@ export async function exportVerticalVideo(
             firstTimestampBehavior: 'offset',
           });
 
-          const offscreen = document.createElement('canvas');
+          offscreen = document.createElement('canvas');
           offscreen.width = exportWidth;
           offscreen.height = exportHeight;
           const ctx = offscreen.getContext('2d');
@@ -863,19 +955,21 @@ export async function exportVerticalVideo(
           ctx.setTransform(exportScale, 0, 0, exportScale, 0, 0);
 
           let encoderErr: Error | null = null;
-          const videoEncoder = new VideoEncoder({
+          videoEncoder = new VideoEncoder({
             output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
             error: (err) => {
               encoderErr = err instanceof Error ? err : new Error(String(err));
             },
           });
 
+          // Explicit hardwareAcceleration: 'no-preference' allows CPU takeover without GPU crash
           videoEncoder.configure({
-            codec: avcCodec,
+            codec: encoderSpec.codec,
             width: exportWidth,
             height: exportHeight,
             bitrate: videoBitsPerSecond,
             framerate: chosenFps,
+            hardwareAcceleration: 'no-preference',
           });
 
           const audioWeight = includeAudio ? 10 : 0;
@@ -894,12 +988,14 @@ export async function exportVerticalVideo(
 
           for (let frame = 0; frame < totalFrames; frame++) {
             if (abortSignal?.aborted) {
-              videoEncoder.close();
               throw new Error('Exportação cancelada.');
             }
             if (encoderErr) {
               throw encoderErr;
             }
+
+            // Cadenced backpressure: wait for previous frame(s) to clear encoder buffer before creating next VideoFrame
+            await waitForEncoderDrain(videoEncoder, 0, abortSignal, () => encoderErr);
 
             const tSec = frame / chosenFps;
             if (!isTransparentMode) {
@@ -941,15 +1037,17 @@ export async function exportVerticalVideo(
               duration: Math.round(1_000_000 / chosenFps),
             });
 
-            const keyFrame = frame % (chosenFps * 2) === 0;
-            videoEncoder.encode(vf, { keyFrame });
-            vf.close();
-
-            while (videoEncoder.encodeQueueSize > 8) {
-              await new Promise((r) => window.setTimeout(r, 4));
+            try {
+              const keyFrame = frame % (chosenFps * 2) === 0;
+              videoEncoder.encode(vf, { keyFrame });
+            } finally {
+              vf.close();
             }
 
-            if (frame % 4 === 0 || frame === totalFrames - 1) {
+            // Wait for queue drain & yield cleanly so memory buffers do not accumulate at 4K
+            await waitForEncoderDrain(videoEncoder, 0, abortSignal, () => encoderErr);
+
+            if (frame % (is4K ? 2 : 4) === 0 || frame === totalFrames - 1) {
               const frac = (frame + 1) / totalFrames;
               const loopElapsed = (performance.now() - renderLoopStartMs) / 1000;
               const etaSec =
@@ -957,37 +1055,43 @@ export async function exportVerticalVideo(
               const pct = Math.max(5, Math.round(frac * videoWeight));
               onProgress(
                 pct,
-                `Renderizando ${resLabel} (${chosenFps}fps) · quadro ${frame + 1}/${totalFrames}...`,
-                { elapsedSec: getElapsedSec(), etaSec, diskStreaming: false }
+                is4K
+                  ? `${fourKWaitNotice} (Quadro ${frame + 1}/${totalFrames})`
+                  : `Renderizando ${resLabel} (${chosenFps}fps) · quadro ${frame + 1}/${totalFrames}...`,
+                buildMeta(etaSec, false)
               );
-              await new Promise((r) => window.setTimeout(r, 0));
+              await new Promise((r) => window.setTimeout(r, is4K ? 4 : 0));
             }
           }
 
           await videoEncoder.flush();
           videoEncoder.close();
+          videoEncoder = null;
 
-          if (includeAudio && multiAudioBuffer) {
-            onProgress(videoWeight + 5, 'Codificando áudio AAC (192 kbps)...', {
-              elapsedSec: getElapsedSec(),
-              etaSec: 2,
-            });
-            await encodeAudioBufferToAac(multiAudioBuffer, muxer, audioBitsPerSecond);
+          if (includeAudio && multiAudioBuffer && audioCodecChoice) {
+            onProgress(
+              videoWeight + 5,
+              `Codificando áudio (${audioCodecChoice.muxerCodec.toUpperCase()} 192 kbps)...`,
+              buildMeta(2, false)
+            );
+            await encodeAudioBufferToMuxer(
+              multiAudioBuffer,
+              muxer,
+              audioCodecChoice.webCodec,
+              audioBitsPerSecond
+            );
           }
 
-          onProgress(98, 'Empacotando MP4...', {
-            elapsedSec: getElapsedSec(),
-            etaSec: 1,
-          });
+          onProgress(98, 'Empacotando vídeo final...', buildMeta(1, false));
           muxer.finalize();
 
           const mp4Blob = new Blob([target.buffer], { type: 'video/mp4' });
           const filename = buildExportVideoFilename(state, exportWidth, exportHeight, 'mp4');
-          onProgress(100, 'Concluído!', { elapsedSec: getElapsedSec(), etaSec: 0 });
+          onProgress(100, 'Concluído!', buildMeta(0, false));
           return {
             kind: 'video',
             format: 'mp4',
-            mimeType: 'video/mp4',
+            mimeType: encoderSpec.muxerCodec === 'vp9' ? 'video/mp4;codecs=vp9' : 'video/mp4',
             filename,
             blob: mp4Blob,
             previewUrl: URL.createObjectURL(mp4Blob),
@@ -998,25 +1102,37 @@ export async function exportVerticalVideo(
             fps: chosenFps,
           };
         } catch (webCodecsErr) {
+          if (videoEncoder && videoEncoder.state !== 'closed') {
+            try {
+              videoEncoder.close();
+            } catch {
+              // ignore
+            }
+          }
           if (abortSignal?.aborted) {
             throw webCodecsErr;
           }
-          // Fall through smoothly to streaming MediaRecorder
+          // Fall through smoothly to streaming MediaRecorder (VP9 / VP8 / WebM)
+        } finally {
+          if (offscreen) {
+            const c = offscreen.getContext('2d');
+            c?.clearRect(0, 0, offscreen.width, offscreen.height);
+            offscreen.width = 0;
+            offscreen.height = 0;
+          }
         }
       }
     }
 
-    // === PATH B: Zero-RAM Continuous Disk-Streaming MediaRecorder (Up to 30 min / 4K / 60 FPS) ===
+    // === PATH B: Zero-RAM Continuous Disk-Streaming MediaRecorder (VP9/VP8/WebM up to 30 min / 4K) ===
     onProgress(
       5,
-      diskStream
+      is4K
+        ? fourKWaitNotice
+        : diskStream
         ? `Gravando direto no disco (${resLabel} · ${targetFps}fps)...`
-        : `Iniciando streaming em ${resLabel} (${targetFps}fps)...`,
-      {
-        elapsedSec: getElapsedSec(),
-        etaSec: durationSec,
-        diskStreaming: Boolean(diskStream),
-      }
+        : `Iniciando gravação em ${resLabel} (${targetFps}fps)...`,
+      buildMeta(durationSec, Boolean(diskStream))
     );
 
     const offscreen = document.createElement('canvas');
@@ -1158,6 +1274,8 @@ export async function exportVerticalVideo(
     // Timeslice 1000ms writes chunks smoothly to disk without keeping GBs in RAM
     recorder.start(1000);
     const startPerf = performance.now();
+    const frameIntervalMs = 1000 / targetFps;
+    let lastFrameRenderMs = -Infinity;
     let lastProgressUiMs = 0;
     let activeClipPlayedId = '';
     const renderOpts: RenderFrameOptions = {
@@ -1171,8 +1289,10 @@ export async function exportVerticalVideo(
 
     try {
       await new Promise<void>((resolve, reject) => {
+        let timerId = 0;
         const tick = () => {
           if (abortSignal?.aborted) {
+            window.clearTimeout(timerId);
             try {
               if (recorder.state !== 'inactive') recorder.stop();
             } catch {
@@ -1186,79 +1306,84 @@ export async function exportVerticalVideo(
           const streamElapsedSec = (nowMs - startPerf) / 1000;
           const clampedSec = Math.min(streamElapsedSec, durationSec);
 
-          if (!isTransparentMode) {
-            const resolved = resolveClipAtTime(state.clips, clampedSec);
-            if (resolved) {
-              const curClip = resolved.segment.clip;
-              if (curClip.id !== activeClipPlayedId) {
-                // Pause outgoing videos and mute their audio gain
-                for (const c of state.clips) {
-                  if (c.id === curClip.id) continue;
-                  const g = clipAudioGains.get(c.id);
+          // Cadence frame rendering strictly to targetFps (avoids 120/144Hz GPU overload in 4K)
+          if (nowMs - lastFrameRenderMs >= frameIntervalMs * 0.85 || streamElapsedSec >= durationSec) {
+            lastFrameRenderMs = nowMs;
+
+            if (!isTransparentMode) {
+              const resolved = resolveClipAtTime(state.clips, clampedSec);
+              if (resolved) {
+                const curClip = resolved.segment.clip;
+                if (curClip.id !== activeClipPlayedId) {
+                  for (const c of state.clips) {
+                    if (c.id === curClip.id) continue;
+                    const g = clipAudioGains.get(c.id);
+                    if (g && liveAudioCtx) {
+                      g.gain.setValueAtTime(0, liveAudioCtx.currentTime);
+                    }
+                    const el = exportMediaMap.get(c.id);
+                    if (el instanceof HTMLVideoElement && !el.paused) {
+                      el.pause();
+                    }
+                  }
+                  activeClipPlayedId = curClip.id;
+                }
+
+                const curMedia = exportMediaMap.get(curClip.id);
+                if (curMedia instanceof HTMLVideoElement) {
+                  const g = clipAudioGains.get(curClip.id);
                   if (g && liveAudioCtx) {
-                    g.gain.setValueAtTime(0, liveAudioCtx.currentTime);
+                    g.gain.setValueAtTime(
+                      Math.max(0, Math.min(1, curClip.volume)),
+                      liveAudioCtx.currentTime
+                    );
                   }
-                  const el = exportMediaMap.get(c.id);
-                  if (el instanceof HTMLVideoElement && !el.paused) {
-                    el.pause();
+                  const targetRate = curClip.speed || 1;
+                  if (Math.abs(curMedia.playbackRate - targetRate) > 0.01) {
+                    curMedia.playbackRate = targetRate;
+                  }
+                  if (!curMedia.seeking && Math.abs(curMedia.currentTime - resolved.sourceTime) > 0.35) {
+                    curMedia.currentTime = resolved.sourceTime;
+                  }
+                  if (curMedia.paused && !curMedia.ended) {
+                    void curMedia.play().catch(() => undefined);
                   }
                 }
-                activeClipPlayedId = curClip.id;
               }
 
-              const curMedia = exportMediaMap.get(curClip.id);
-              if (curMedia instanceof HTMLVideoElement) {
-                const g = clipAudioGains.get(curClip.id);
-                if (g && liveAudioCtx) {
-                  g.gain.setValueAtTime(Math.max(0, Math.min(1, curClip.volume)), liveAudioCtx.currentTime);
-                }
-                const targetRate = curClip.speed || 1;
-                if (Math.abs(curMedia.playbackRate - targetRate) > 0.01) {
-                  curMedia.playbackRate = targetRate;
-                }
-                if (!curMedia.seeking && Math.abs(curMedia.currentTime - resolved.sourceTime) > 0.35) {
-                  curMedia.currentTime = resolved.sourceTime;
-                }
-                if (curMedia.paused && !curMedia.ended) {
-                  void curMedia.play().catch(() => undefined);
+              if (activeSecondarySplit) {
+                const secMedia = exportMediaMap.get('split-secondary');
+                if (secMedia instanceof HTMLVideoElement) {
+                  const secDur =
+                    Number.isFinite(secMedia.duration) && secMedia.duration > 0.2
+                      ? secMedia.duration
+                      : 10;
+                  const targetSec = clampedSec % secDur;
+                  if (!secMedia.seeking && Math.abs(secMedia.currentTime - targetSec) > 0.35) {
+                    secMedia.currentTime = targetSec;
+                  }
+                  if (secMedia.paused && !secMedia.ended) {
+                    void secMedia.play().catch(() => undefined);
+                  }
                 }
               }
             }
 
-            if (activeSecondarySplit) {
-              const secMedia = exportMediaMap.get('split-secondary');
-              if (secMedia instanceof HTMLVideoElement) {
-                const secDur =
-                  Number.isFinite(secMedia.duration) && secMedia.duration > 0.2
-                    ? secMedia.duration
-                    : 10;
-                const targetSec = clampedSec % secDur;
-                if (!secMedia.seeking && Math.abs(secMedia.currentTime - targetSec) > 0.35) {
-                  secMedia.currentTime = targetSec;
-                }
-                if (secMedia.paused && !secMedia.ended) {
-                  void secMedia.play().catch(() => undefined);
-                }
-              }
-            }
+            renderStudioFrame(ctx, state, clampedSec, null, logoEl, renderOpts);
           }
 
-          renderStudioFrame(ctx, state, clampedSec, null, logoEl, renderOpts);
-
-          if (nowMs - lastProgressUiMs >= 200 || streamElapsedSec >= durationSec) {
+          if (nowMs - lastProgressUiMs >= 250 || streamElapsedSec >= durationSec) {
             lastProgressUiMs = nowMs;
             const remainingSec = Math.max(0, durationSec - clampedSec);
             const pct = Math.min(98, Math.max(1, Math.round((clampedSec / durationSec) * 98)));
             onProgress(
               pct,
-              diskStream
+              is4K
+                ? fourKWaitNotice
+                : diskStream
                 ? `Salvando direto no disco (${resLabel} · ${targetFps}fps)...`
                 : `Gravando vídeo ${resLabel} (${targetFps}fps)...`,
-              {
-                elapsedSec: getElapsedSec(),
-                etaSec: remainingSec,
-                diskStreaming: Boolean(diskStream),
-              }
+              buildMeta(remainingSec, Boolean(diskStream))
             );
           }
 
@@ -1266,7 +1391,8 @@ export async function exportVerticalVideo(
             if (recorder.state !== 'inactive') recorder.stop();
             resolve();
           } else {
-            requestAnimationFrame(tick);
+            const nextDelay = Math.max(8, Math.round(frameIntervalMs - (performance.now() - nowMs)));
+            timerId = window.setTimeout(() => requestAnimationFrame(tick), nextDelay);
           }
         };
         requestAnimationFrame(tick);
@@ -1284,6 +1410,11 @@ export async function exportVerticalVideo(
       if (liveAudioCtx) {
         await liveAudioCtx.close().catch(() => undefined);
       }
+      videoStream.getTracks().forEach((t) => t.stop());
+      combinedStream.getTracks().forEach((t) => t.stop());
+      ctx.clearRect(0, 0, offscreen.width, offscreen.height);
+      offscreen.width = 0;
+      offscreen.height = 0;
     }
 
     await stopped;
@@ -1294,11 +1425,7 @@ export async function exportVerticalVideo(
 
     if (diskStream) {
       await diskStream.close();
-      onProgress(100, 'Salvo direto no disco com sucesso!', {
-        elapsedSec: getElapsedSec(),
-        etaSec: 0,
-        diskStreaming: true,
-      });
+      onProgress(100, 'Salvo direto no disco com sucesso!', buildMeta(0, true));
       return {
         kind: 'video',
         format: ext,
@@ -1316,11 +1443,7 @@ export async function exportVerticalVideo(
     }
 
     const blob = new Blob(chunks, { type: mimeType });
-    onProgress(100, 'Concluído!', {
-      elapsedSec: getElapsedSec(),
-      etaSec: 0,
-      diskStreaming: false,
-    });
+    onProgress(100, 'Concluído!', buildMeta(0, false));
     return {
       kind: 'video',
       format: ext,

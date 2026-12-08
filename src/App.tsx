@@ -82,6 +82,7 @@ import {
   listOfflineDrafts,
   parsePitstopBackupFile,
   saveOfflineDraft,
+  saveRecoverableSessionDraft,
   type OfflineDraftItem,
 } from './utils/draftsStorage';
 import { enrichStageElevation } from './utils/elevation';
@@ -120,6 +121,7 @@ import {
   saveCrewProfileCache,
   saveCrewProfiles,
   saveEventWatermarkCache,
+  saveRecoverableSessionCache,
   saveStudioSessionCache,
 } from './utils/storage';
 import {
@@ -704,7 +706,18 @@ export default function App() {
     elapsedSec: number;
     etaSec: number | null;
     diskStreaming?: boolean;
-  }>({ active: false, percent: 0, label: '', elapsedSec: 0, etaSec: null, diskStreaming: false });
+    is4K?: boolean;
+    exportWidth?: number;
+    exportHeight?: number;
+  }>({
+    active: false,
+    percent: 0,
+    label: '',
+    elapsedSec: 0,
+    etaSec: null,
+    diskStreaming: false,
+    is4K: false,
+  });
   const exportAbortRef = useRef<AbortController | null>(null);
   const [readyMediaAsset, setReadyMediaAsset] = useState<ExportedMediaAsset | null>(null);
   const readyMediaUrlRef = useRef<string | null>(null);
@@ -3140,6 +3153,11 @@ export default function App() {
   const handleExportPng = async () => {
     try {
       setSelectedElement(null);
+      saveRecoverableSessionCache(state);
+      void saveRecoverableSessionDraft(state)
+        .then(setDrafts)
+        .catch(() => undefined);
+
       const asset = await exportPng1080x1920(
         state,
         playheadRef.current,
@@ -3159,14 +3177,20 @@ export default function App() {
     setIsPlaying(false);
     setSelectedElement(null);
 
+    // Mandatory pre-export auto-save ("Última Sessão Recuperável") to localStorage + IndexedDB
+    saveRecoverableSessionCache(state);
+    const recoverableSavePromise = saveRecoverableSessionDraft(state)
+      .then((list) => setDrafts(list))
+      .catch(() => undefined);
+
     const estDuration = getTotalTimelineDuration(state);
+    const quality = resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode);
     let diskStream: DiskVideoStreamHandle | null = null;
 
     // For long videos (> 45s up to 30 min), request File System disk stream synchronously on click
     // so chunks stream straight to disk without accumulating gigabytes in RAM.
     if (estDuration > 45) {
       const { ext } = pickPreferredRecorderMime();
-      const quality = resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode);
       const suggested = buildExportVideoFilename(
         state,
         quality.exportWidth,
@@ -3182,17 +3206,25 @@ export default function App() {
       }
     }
 
+    // Ensure IndexedDB auto-save completed before starting heavy 4K rendering
+    await recoverableSavePromise;
+
     const abort = new AbortController();
     exportAbortRef.current = abort;
     setExportProgress({
       active: true,
       percent: 1,
-      label: diskStream
+      label: quality.is4K
+        ? 'Renderizando em 4K Original... Isso pode levar alguns minutos conforme o tamanho do vídeo. Não feche esta janela.'
+        : diskStream
         ? 'Preparando gravação direto no disco...'
         : 'Iniciando renderização...',
       elapsedSec: 0,
       etaSec: estDuration > 45 ? estDuration : null,
       diskStreaming: Boolean(diskStream),
+      is4K: quality.is4K,
+      exportWidth: quality.exportWidth,
+      exportHeight: quality.exportHeight,
     });
 
     try {
@@ -3208,6 +3240,9 @@ export default function App() {
             elapsedSec: meta?.elapsedSec ?? 0,
             etaSec: meta?.etaSec ?? null,
             diskStreaming: meta?.diskStreaming ?? Boolean(diskStream),
+            is4K: meta?.is4K ?? quality.is4K,
+            exportWidth: meta?.exportWidth ?? quality.exportWidth,
+            exportHeight: meta?.exportHeight ?? quality.exportHeight,
           }),
         abort.signal,
         watermarkEl,
@@ -3222,6 +3257,7 @@ export default function App() {
         elapsedSec: 0,
         etaSec: null,
         diskStreaming: false,
+        is4K: false,
       });
       openReadyMediaModal(asset);
     } catch (err) {
@@ -3232,6 +3268,7 @@ export default function App() {
         elapsedSec: 0,
         etaSec: null,
         diskStreaming: false,
+        is4K: false,
       });
       if (!abort.signal.aborted) {
         showToast(err instanceof Error ? err.message : 'Falha na exportação de vídeo.', 'error');
@@ -4742,6 +4779,11 @@ export default function App() {
                 <h3 className="font-display text-xl font-bold text-white truncate">
                   Exportando Vídeo ({activeDims.shortLabel})
                 </h3>
+                {exportProgress.is4K && (
+                  <div className="mt-0.5 font-mono-tabular text-[10px] font-bold uppercase tracking-wider text-amber-400">
+                    4K Original · {exportProgress.exportWidth || 3840}×{exportProgress.exportHeight || 2160} · 35 Mbps
+                  </div>
+                )}
                 {exportProgress.diskStreaming && (
                   <div className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
                     <HardDrive className="h-3 w-3 shrink-0" />
@@ -4761,7 +4803,7 @@ export default function App() {
               />
             </div>
 
-            <p className="text-xs text-zinc-300">{exportProgress.label}</p>
+            <p className="text-xs leading-relaxed text-zinc-300">{exportProgress.label}</p>
 
             <div className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-zinc-950/75 px-3 py-2 text-[11px]">
               <div>
@@ -4808,8 +4850,8 @@ export default function App() {
                       ? `PNG Transparente (Alfa) · ${readyMediaAsset.width}×${readyMediaAsset.height}`
                       : `PNG Alta Resolução · ${readyMediaAsset.width}×${readyMediaAsset.height}`
                     : readyMediaAsset.format === 'mp4'
-                    ? `Vídeo MP4 (H.264/AAC) · ${readyMediaAsset.width}×${readyMediaAsset.height}`
-                    : `Vídeo WebM · ${readyMediaAsset.width}×${readyMediaAsset.height}`}{' '}
+                    ? `${readyMediaAsset.mimeType.includes('vp9') ? 'Vídeo MP4 (VP9)' : 'Vídeo MP4 (H.264/AAC)'} · ${readyMediaAsset.width}×${readyMediaAsset.height}`
+                    : `Vídeo WebM (VP9/VP8) · ${readyMediaAsset.width}×${readyMediaAsset.height}`}{' '}
                   {readyMediaAsset.fps ? `· ${readyMediaAsset.fps}fps ` : ''}
                   ·{' '}
                   {readyMediaAsset.sizeBytes >= 1024 * 1024
