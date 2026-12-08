@@ -21,6 +21,7 @@ import { applyCanvasColorGrade, buildMediaCssFilter } from './canvasFilters';
 import { calculateAvgSpeedKmh, extractStageCodeAndName } from './kmlParser';
 import {
   formatTelemetryClock,
+  isBeforeLockedTelemetryStart,
   resolveActiveTelemetryTrack,
   resolveTelemetryTimeSec,
   sampleTelemetryAtTime,
@@ -2412,14 +2413,35 @@ export function renderStudioFrame(
     state.stages.find((s) => s.id === state.activeStageId) || state.stages[0];
 
   const activeTelemTrack = resolveActiveTelemetryTrack(state.telemetrySync, activeStage?.id);
-  const telemTimeSec = resolveTelemetryTimeSec(currentTimeSec, state.telemetrySync);
-  const telemetrySample = sampleTelemetryAtTime(
+  const beforeLockedStart = isBeforeLockedTelemetryStart(currentTimeSec, state.telemetrySync);
+  const telemTimeSec = beforeLockedStart
+    ? 0
+    : resolveTelemetryTimeSec(currentTimeSec, state.telemetrySync);
+  const rawTelemetrySample = sampleTelemetryAtTime(
     activeTelemTrack,
     activeStage,
     telemTimeSec,
     duration,
     state.stageStats.officialTime
   );
+  const isStoppedAtInitial =
+    beforeLockedStart ||
+    telemTimeSec <= 0.05 ||
+    (currentTimeSec <= 0.05 &&
+      (!state.telemetrySync?.isLocked || (state.telemetrySync?.telemetryAnchorSec ?? 0) <= 0.5) &&
+      (state.telemetrySync?.previewTelemetrySec ?? 0) <= 0.05);
+  const telemetrySample = isStoppedAtInitial
+    ? {
+        ...rawTelemetrySample,
+        speedKmh: 0,
+        gLat: 0,
+        gLon: 0,
+        gTotal: 0,
+        elapsedMs: 0,
+        distKm: 0,
+        progress: 0,
+      }
+    : rawTelemetrySample;
   const mapProgress =
     activeTelemTrack || state.telemetrySync?.isLocked ? telemetrySample.progress : progress;
 
@@ -4532,11 +4554,11 @@ export function renderStudioFrame(
     ctx.textBaseline = 'bottom';
     ctx.font = `800 14px ${FONT_MONO}`;
     ctx.fillStyle = '#E4E4E7';
+    const formatGAxis = (v: number) =>
+      Math.abs(v) < 0.05 ? '0.0' : `${v > 0 ? '+' : ''}${v.toFixed(1)}`;
     drawCrispText(
       ctx,
-      `LAT ${telemetrySample.gLat >= 0 ? '+' : ''}${telemetrySample.gLat.toFixed(1)} · LON ${
-        telemetrySample.gLon >= 0 ? '+' : ''
-      }${telemetrySample.gLon.toFixed(1)}`,
+      `LAT ${formatGAxis(telemetrySample.gLat)} · LON ${formatGAxis(telemetrySample.gLon)}`,
       w / 2,
       h - 14,
       style,

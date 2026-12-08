@@ -11,7 +11,6 @@ import type {
 } from '../types/studio';
 import {
   buildEventSummaryFromStages,
-  calculateAvgSpeedKmh,
   haversineKm,
   type ParsedKmlDocument,
 } from './kmlParser';
@@ -1145,12 +1144,30 @@ function findPointAtElapsedMs(trace: TelemetryPoint[], ms: number): TelemetryPoi
   return trace[Math.max(0, hi)];
 }
 
+export function isBeforeLockedTelemetryStart(
+  videoTimeSec: number,
+  telemetrySync?: TelemetrySyncConfig | null
+): boolean {
+  if (!telemetrySync || !telemetrySync.isLocked) return false;
+  const rawTelemTimeSec =
+    videoTimeSec - telemetrySync.videoAnchorSec + telemetrySync.telemetryAnchorSec;
+  if (rawTelemTimeSec <= 0.05) return true;
+  if (
+    telemetrySync.telemetryAnchorSec <= 0.5 &&
+    videoTimeSec <= telemetrySync.videoAnchorSec + 0.05
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function resolveTelemetryTimeSec(
   videoTimeSec: number,
   telemetrySync?: TelemetrySyncConfig | null
 ): number {
   if (!telemetrySync) return Math.max(0, videoTimeSec);
   if (telemetrySync.isLocked) {
+    if (isBeforeLockedTelemetryStart(videoTimeSec, telemetrySync)) return 0;
     return Math.max(
       0,
       videoTimeSec - telemetrySync.videoAnchorSec + telemetrySync.telemetryAnchorSec
@@ -1179,18 +1196,54 @@ export function sampleTelemetryAtTime(
   stage: RallyStage | null,
   telemetryTimeSec: number,
   fallbackDurationSec: number,
-  officialStageTimeStr = '06:48.4'
+  _officialStageTimeStr = '06:48.4'
 ): TelemetrySample {
   const activePass =
     track?.passes?.find((p) => p.id === track.activePassId) || track?.passes?.[0];
+  const hasNonZeroTraceSpeed = Boolean(
+    track && track.baseTrace.some((p) => p.speedKmh > 0.5)
+  );
   const trackHasRealSpeed = activePass
-    ? activePass.hasRealSpeeds
-    : Boolean(track && track.maxSpeedKmh >= 2);
+    ? activePass.hasRealSpeeds && hasNonZeroTraceSpeed
+    : Boolean(track && track.maxSpeedKmh >= 2 && hasNonZeroTraceSpeed);
 
   if (track && track.baseTrace.length >= 2 && trackHasRealSpeed) {
     const trace = track.baseTrace;
     const totalMs = Math.max(100, track.durationMs);
     const clampedMs = clamp(telemetryTimeSec * 1000, 0, totalMs);
+    const totalDistKm = track.referenceDistanceKm || trace[trace.length - 1].distKm || 1;
+
+    // Force 0 km/h and 0.0 G while stopped at initial instant (00:00:00 / <= 0.05s)
+    if (telemetryTimeSec <= 0.05 || clampedMs <= 50) {
+      const firstPt = trace[0];
+      const firstTrap = track.traps[0];
+      const secondTrap = track.traps[1] ?? null;
+      const startTrapLabel =
+        secondTrap && firstTrap?.kind === 'start'
+          ? `PRÓX: ${secondTrap.name}`
+          : firstTrap?.name || 'LARGADA';
+
+      return {
+        hasRealTelemetry: true,
+        telemetryTimeSec: 0,
+        durationSec: totalMs / 1000,
+        progress: 0,
+        speedKmh: 0,
+        gLat: 0,
+        gLon: 0,
+        gTotal: 0,
+        headingDeg: firstPt.headingDeg,
+        altitudeM: firstPt.altitudeM,
+        distKm: 0,
+        totalDistKm,
+        lat: firstPt.lat,
+        lon: firstPt.lon,
+        elapsedMs: 0,
+        currentTrapLabel: startTrapLabel,
+        deltaSec: 0,
+        deltaText: '0.0s',
+      };
+    }
 
     let lo = 0;
     let hi = trace.length - 1;
@@ -1214,7 +1267,6 @@ export function sampleTelemetryAtTime(
     const distKm = a.distKm + (b.distKm - a.distKm) * t;
     const lat = a.lat + (b.lat - a.lat) * t;
     const lon = a.lon + (b.lon - a.lon) * t;
-    const totalDistKm = track.referenceDistanceKm || trace[trace.length - 1].distKm || 1;
     const progress = clamp(distKm / Math.max(0.01, totalDistKm), 0, 1);
 
     // Find current active trap / partial split
@@ -1264,10 +1316,11 @@ export function sampleTelemetryAtTime(
     };
   }
 
-  // Fallback smooth estimation when only base reference trace or static KML is loaded
+  // Base reference trace / static KML without recorded speeds: keep speed at 0 km/h and 0.0 G
   const durSec = Math.max(1, fallbackDurationSec);
-  const clampedSec = clamp(telemetryTimeSec, 0, durSec);
-  const progress = clamp(clampedSec / durSec, 0, 1);
+  const isAtZero = telemetryTimeSec <= 0.05;
+  const clampedSec = isAtZero ? 0 : clamp(telemetryTimeSec, 0, durSec);
+  const progress = isAtZero ? 0 : clamp(clampedSec / durSec, 0, 1);
 
   const refTracePts: Array<{ lat: number; lon: number; ele?: number }> =
     track && track.baseTrace.length >= 2
@@ -1275,15 +1328,11 @@ export function sampleTelemetryAtTime(
       : stage?.points || [];
   const totalDistKm =
     (track && track.referenceDistanceKm > 0 ? track.referenceDistanceKm : stage?.distanceKm) || 9.6;
-  const avgKmh =
-    (stage && calculateAvgSpeedKmh(totalDistKm, officialStageTimeStr)) || 84;
 
   let lat = 0;
   let lon = 0;
   let altitudeM = stage?.minElevation ?? 480;
   let headingDeg = 0;
-  let gLat = 0;
-  let speedFactor = 1;
 
   if (refTracePts.length >= 2) {
     const exactIdx = progress * (refTracePts.length - 1);
@@ -1296,26 +1345,8 @@ export function sampleTelemetryAtTime(
     lon = p0.lon + (p1.lon - p0.lon) * frac;
     altitudeM = (p0.ele ?? altitudeM) + ((p1.ele ?? altitudeM) - (p0.ele ?? altitudeM)) * frac;
     headingDeg = computeBearingDeg(p0.lat, p0.lon, p1.lat, p1.lon);
-
-    if (i1 + 1 < refTracePts.length) {
-      const nextHeading = computeBearingDeg(
-        p1.lat,
-        p1.lon,
-        refTracePts[i1 + 1].lat,
-        refTracePts[i1 + 1].lon
-      );
-      const turn = shortestAngleDiffDeg(headingDeg, nextHeading);
-      gLat = clamp((turn / 38) * 1.15, -1.6, 1.6);
-      speedFactor = clamp(1.12 - Math.min(0.42, Math.abs(turn) / 95), 0.58, 1.24);
-    }
   }
 
-  const speedKmh = clamp(avgKmh * speedFactor, 18, 175);
-  const gLon = Math.sin(clampedSec * 1.4) * 0.28;
-  const gTotal = Math.hypot(gLat, gLon);
-
-  const estStageSec = Math.max(10, (totalDistKm / Math.max(20, avgKmh)) * 3600);
-  const simElapsedMs = progress * estStageSec * 1000;
   const trapLabel =
     progress < 0.05
       ? 'LARGADA'
@@ -1332,19 +1363,19 @@ export function sampleTelemetryAtTime(
     telemetryTimeSec: clampedSec,
     durationSec: durSec,
     progress,
-    speedKmh,
-    gLat,
-    gLon,
-    gTotal,
+    speedKmh: 0,
+    gLat: 0,
+    gLon: 0,
+    gTotal: 0,
     headingDeg,
     altitudeM,
     distKm: totalDistKm * progress,
     totalDistKm,
     lat,
     lon,
-    elapsedMs: simElapsedMs,
+    elapsedMs: clampedSec * 1000,
     currentTrapLabel: trapLabel,
-    deltaSec: -0.4,
-    deltaText: '-0.4s',
+    deltaSec: 0,
+    deltaText: '0.0s',
   };
 }
