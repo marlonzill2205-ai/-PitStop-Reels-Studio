@@ -91,8 +91,8 @@ import {
   exportPng1080x1920,
   exportVerticalVideo,
   openDiskStreamForVideo,
-  pickPreferredRecorderMime,
   resolveVideoExportQuality,
+  saveExportedMediaWithPickerOrDownload,
   shareExportedMedia,
   type DiskVideoStreamHandle,
   type ExportedMediaAsset,
@@ -1829,6 +1829,28 @@ export default function App() {
     [commitState, showToast]
   );
 
+  const handleSyncStartHere = useCallback(() => {
+    setIsPlaying(false);
+    setIsTelemetryPlaying(false);
+    const curVideoSec = Number(playheadRef.current.toFixed(2));
+    commitState((prev) => {
+      const curSync = prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+      return {
+        ...prev,
+        telemetrySync: {
+          ...curSync,
+          videoAnchorSec: curVideoSec,
+          telemetryAnchorSec: 0,
+          previewTelemetrySec: 0,
+          isLocked: true,
+        },
+      };
+    });
+    showToast(
+      `Largada sincronizada em ${curVideoSec.toFixed(1)}s (00:00.0 da passada travado neste frame).`
+    );
+  }, [commitState, showToast]);
+
   const handleLockTelemetrySyncHere = useCallback(() => {
     setIsPlaying(false);
     setIsTelemetryPlaying(false);
@@ -3187,18 +3209,17 @@ export default function App() {
     const quality = resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode);
     let diskStream: DiskVideoStreamHandle | null = null;
 
-    // For long videos (> 45s up to 30 min), request File System disk stream synchronously on click
-    // so chunks stream straight to disk without accumulating gigabytes in RAM.
-    if (estDuration > 45) {
-      const { ext } = pickPreferredRecorderMime();
+    // For long videos (> 45s up to 30 min) or 4K, request File System disk stream synchronously on click
+    // so MP4 chunks stream straight to disk without accumulating gigabytes in RAM.
+    if (estDuration > 45 || quality.is4K) {
       const suggested = buildExportVideoFilename(
         state,
         quality.exportWidth,
         quality.exportHeight,
-        ext
+        'mp4'
       );
       try {
-        diskStream = await openDiskStreamForVideo(suggested, ext);
+        diskStream = await openDiskStreamForVideo(suggested, 'mp4');
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           return;
@@ -3209,18 +3230,17 @@ export default function App() {
     // Ensure IndexedDB auto-save completed before starting heavy 4K rendering
     await recoverableSavePromise;
 
+    const estFrames = Math.max(1, Math.floor(estDuration * quality.targetFps));
     const abort = new AbortController();
     exportAbortRef.current = abort;
     setExportProgress({
       active: true,
       percent: 1,
       label: quality.is4K
-        ? 'Renderizando em 4K Original... Isso pode levar alguns minutos conforme o tamanho do vídeo. Não feche esta janela.'
-        : diskStream
-        ? 'Preparando gravação direto no disco...'
-        : 'Iniciando renderização...',
+        ? `Renderizando Quadro 1 de ${estFrames} (1%) · 4K MP4 Fluido`
+        : `Renderizando Quadro 1 de ${estFrames} (1%) · ${quality.exportWidth}×${quality.exportHeight} MP4 Fluido`,
       elapsedSec: 0,
-      etaSec: estDuration > 45 ? estDuration : null,
+      etaSec: null,
       diskStreaming: Boolean(diskStream),
       is4K: quality.is4K,
       exportWidth: quality.exportWidth,
@@ -3468,6 +3488,7 @@ export default function App() {
       onSelectTelemetryTrack={handleSelectTelemetryTrack}
       onSelectTelemetryPass={handleSelectTelemetryPass}
       onDeleteTelemetryTrack={handleDeleteTelemetryTrack}
+      onSyncStartHere={handleSyncStartHere}
       onLockTelemetrySyncHere={handleLockTelemetrySyncHere}
       onUnlockTelemetrySync={handleUnlockTelemetrySync}
     />
@@ -4803,7 +4824,14 @@ export default function App() {
               />
             </div>
 
-            <p className="text-xs leading-relaxed text-zinc-300">{exportProgress.label}</p>
+            <p className="text-xs font-medium leading-relaxed text-zinc-200">
+              {exportProgress.label}
+            </p>
+            {exportProgress.is4K && (
+              <p className="text-[11px] leading-relaxed text-zinc-400">
+                Renderizando em 4K Original... Isso pode levar alguns minutos conforme o tamanho do vídeo. Não feche esta janela.
+              </p>
+            )}
 
             <div className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-zinc-950/75 px-3 py-2 text-[11px]">
               <div>
@@ -4849,9 +4877,9 @@ export default function App() {
                     ? readyMediaAsset.isTransparent
                       ? `PNG Transparente (Alfa) · ${readyMediaAsset.width}×${readyMediaAsset.height}`
                       : `PNG Alta Resolução · ${readyMediaAsset.width}×${readyMediaAsset.height}`
-                    : readyMediaAsset.format === 'mp4'
-                    ? `${readyMediaAsset.mimeType.includes('vp9') ? 'Vídeo MP4 (VP9)' : 'Vídeo MP4 (H.264/AAC)'} · ${readyMediaAsset.width}×${readyMediaAsset.height}`
-                    : `Vídeo WebM (VP9/VP8) · ${readyMediaAsset.width}×${readyMediaAsset.height}`}{' '}
+                    : readyMediaAsset.mimeType.includes('vp9')
+                    ? `Vídeo MP4 (VP9) · ${readyMediaAsset.width}×${readyMediaAsset.height}`
+                    : `Vídeo MP4 (H.264/AAC) · ${readyMediaAsset.width}×${readyMediaAsset.height}`}{' '}
                   {readyMediaAsset.fps ? `· ${readyMediaAsset.fps}fps ` : ''}
                   ·{' '}
                   {readyMediaAsset.sizeBytes >= 1024 * 1024
@@ -4963,18 +4991,19 @@ export default function App() {
                     No iPhone: toque em &ldquo;Salvar Vídeo&rdquo; ou &ldquo;Salvar Imagem&rdquo; no menu que abrir para enviar direto para suas Fotos.
                   </p>
 
-                  <a
-                    href={readyMediaAsset.previewUrl}
-                    download={readyMediaAsset.filename}
-                    rel="noopener"
-                    onClick={() => {
-                      showToast(`"${readyMediaAsset.filename}" baixado!`);
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await saveExportedMediaWithPickerOrDownload(readyMediaAsset);
+                      if (res === 'saved-picker' || res === 'downloaded') {
+                        showToast(`"${readyMediaAsset.filename}" salvo com sucesso!`);
+                      }
                     }}
                     className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 text-sm font-bold text-white hover:border-white/30 hover:bg-zinc-800 transition"
                   >
                     <Download className="h-4 w-4 shrink-0 text-[#DC2626]" />
-                    <span>Baixar Arquivo</span>
-                  </a>
+                    <span>Baixar Arquivo ({readyMediaAsset.format.toUpperCase()})</span>
+                  </button>
                 </>
               )}
             </div>

@@ -15,6 +15,7 @@ import {
   Eye,
   EyeOff,
   Film,
+  Flag,
   Gauge,
   Grid,
   Image as ImageIcon,
@@ -198,6 +199,7 @@ interface EditorPanelsProps {
   onSelectTelemetryTrack?: (trackId: string) => void;
   onSelectTelemetryPass?: (trackId: string, passId: string) => void;
   onDeleteTelemetryTrack?: (trackId: string) => void;
+  onSyncStartHere?: () => void;
   onLockTelemetrySyncHere?: () => void;
   onUnlockTelemetrySync?: () => void;
 }
@@ -596,6 +598,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
   onSelectTelemetryTrack,
   onSelectTelemetryPass,
   onDeleteTelemetryTrack,
+  onSyncStartHere,
   onLockTelemetrySyncHere,
   onUnlockTelemetrySync,
 }) => {
@@ -828,7 +831,16 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
         />
       </div>
 
-      {/* BOTÃO DE TRAVAR / DESTRAVAR SINCRONIA */}
+      {/* BOTÃO DE SINCRONIA RÁPIDA (LARGADA AQUI) + TRAVAR / DESTRAVAR */}
+      <button
+        type="button"
+        onClick={() => onSyncStartHere?.()}
+        className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-amber-400/45 bg-gradient-to-r from-[#DC2626] to-[#B91C1C] px-3.5 py-2 text-center text-[11px] font-extrabold tracking-wide text-white shadow-lg shadow-[#DC2626]/30 hover:brightness-110 transition"
+      >
+        <Flag className="h-4 w-4 shrink-0 text-[#FACC15]" />
+        <span>LARGADA AQUI (Sincronizar Início da Especial neste Frame)</span>
+      </button>
+
       {telemetrySync.isLocked ? (
         <div className="space-y-2">
           <div className="flex items-center justify-between rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-200">
@@ -854,10 +866,10 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
         <button
           type="button"
           onClick={() => onLockTelemetrySyncHere?.()}
-          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-xs font-extrabold tracking-wide text-white shadow-lg shadow-[#DC2626]/25 hover:bg-[#B91C1C] transition"
+          className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 text-xs font-bold text-white hover:border-[#DC2626] transition"
         >
-          <Lock className="h-4 w-4 shrink-0" />
-          <span>TRAVAR SINCRONIA AQUI</span>
+          <Lock className="h-4 w-4 shrink-0 text-[#FACC15]" />
+          <span>TRAVAR SINCRONIA MANUAL (Ponto Atual)</span>
         </button>
       )}
     </div>

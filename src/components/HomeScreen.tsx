@@ -31,8 +31,7 @@ import {
   FlagSvg,
 } from './RallyGraphics';
 
-const HORIZONTAL_LOGO_SRC =
-  './assets/aistudio/seedream-5.0-flash_Using_this_exact_PITSTOP_SPORTS_logo_as_reference_para_criar_um_novo_produto_Pit-0__1__d0965a94.jpg';
+const HORIZONTAL_LOGO_SRC = './app-icon.png';
 
 interface HomeScreenProps {
   crewBadge: CrewBadgeConfig;
@@ -210,7 +209,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 alt="PitStop Reels Studio"
                 referrerPolicy="no-referrer"
                 onError={() => setLogoFailed(true)}
-                className="h-[44px] w-auto max-w-[210px] shrink-0 object-contain mix-blend-lighten select-none"
+                className="h-[44px] w-[44px] shrink-0 rounded-xl border border-white/10 object-cover select-none"
               />
             ) : (
               <div className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl bg-[#DC2626] font-display text-xl font-extrabold text-white">
