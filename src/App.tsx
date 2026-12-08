@@ -123,6 +123,9 @@ import {
   saveStudioSessionCache,
 } from './utils/storage';
 import {
+  applyPassToTelemetryTrack,
+  buildTelemetryTracksFromKmlDocument,
+  formatTelemetryClock,
   isPitstopTelemetryJson,
   parsePitstopTelemetryJson,
   resolveActiveTelemetryTrack,
@@ -1556,6 +1559,11 @@ export default function App() {
       const firstStage = parsed.stages[0];
 
       setIsTelemetryPlaying(false);
+      const firstPassHasRealSpeed = Boolean(
+        firstTrack?.hasRecordedPasses &&
+          firstTrack?.passes?.[0]?.hasRealSpeeds &&
+          firstTrack.durationMs > 0
+      );
       commitState((prev) => {
         const existingTracks = prev.telemetrySync?.tracks || [];
         const hasSameStages = existingTracks.length === 0 && prev.stages.length > 0;
@@ -1564,6 +1572,12 @@ export default function App() {
           ...prev,
           stages: mergedStages,
           activeStageId: firstStage?.id || prev.activeStageId,
+          stageStats: firstPassHasRealSpeed
+            ? {
+                ...prev.stageStats,
+                officialTime: formatTelemetryClock(firstTrack.durationMs, true),
+              }
+            : prev.stageStats,
           eventHeader: {
             ...prev.eventHeader,
             title: parsed.appName || prev.eventHeader.title,
@@ -1604,7 +1618,7 @@ export default function App() {
       showToast(
         `Telemetria "${fileName}" carregada (${parsed.tracks.length} ${
           parsed.tracks.length === 1 ? 'pista' : 'pistas'
-        })! Alinhe vídeo e GPS em "Alinhar Vídeo e Telemetria".`
+        })! Escolha a passada e alinhe vídeo e GPS.`
       );
     },
     [commitState, showToast]
@@ -1634,9 +1648,20 @@ export default function App() {
         const found = curSync.tracks.find((t) => t.id === trackId);
         if (!found) return prev;
         const matchingStage = prev.stages.find((s) => s.id === found.stageId);
+        const activePass =
+          found.passes?.find((p) => p.id === found.activePassId) || found.passes?.[0];
+        const hasRealPassTime = Boolean(
+          activePass?.hasRealSpeeds && found.durationMs > 0
+        );
         return {
           ...prev,
           activeStageId: matchingStage ? matchingStage.id : prev.activeStageId,
+          stageStats: hasRealPassTime
+            ? {
+                ...prev.stageStats,
+                officialTime: formatTelemetryClock(found.durationMs, true),
+              }
+            : prev.stageStats,
           telemetrySync: {
             ...curSync,
             activeTrackId: found.id,
@@ -1646,7 +1671,81 @@ export default function App() {
           },
         };
       });
-      showToast('Pista de telemetria selecionada.');
+      showToast('Pista selecionada. Escolha a passada desejada abaixo.');
+    },
+    [commitState, showToast]
+  );
+
+  const handleSelectTelemetryPass = useCallback(
+    (trackId: string, passId: string) => {
+      setIsTelemetryPlaying(false);
+      let toastMessage = 'Passada carregada na telemetria e minimapa!';
+      commitState((prev) => {
+        const curSync = prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+        const targetTrack = curSync.tracks.find((t) => t.id === trackId);
+        if (!targetTrack) return prev;
+        const updatedTrack = applyPassToTelemetryTrack(targetTrack, passId);
+        const selectedPass = updatedTrack.passes?.find((p) => p.id === passId);
+        if (!selectedPass) return prev;
+
+        const nextTracks = curSync.tracks.map((t) =>
+          t.id === trackId ? updatedTrack : t
+        );
+
+        const nextStages = prev.stages.map((st) => {
+          if (st.id !== updatedTrack.stageId) return st;
+          return {
+            ...st,
+            points: selectedPass.trace.map((p) => ({
+              lat: p.lat,
+              lon: p.lon,
+              ele: Math.round(p.altitudeM),
+              distKm: p.distKm,
+            })),
+            distanceKm: selectedPass.distanceKm > 0 ? selectedPass.distanceKm : st.distanceKm,
+            scheduleLine:
+              selectedPass.traps.length > 0
+                ? selectedPass.traps.map((tr) => tr.name).slice(0, 6).join(' • ')
+                : st.scheduleLine,
+            description: selectedPass.hasRealSpeeds
+              ? `${curSync.appName || 'Telemetria'} · ${selectedPass.name} · Vmáx ${selectedPass.maxSpeedKmh} km/h`
+              : st.description,
+          };
+        });
+
+        const matchingStage = nextStages.find((s) => s.id === updatedTrack.stageId);
+        const hasRealDuration = selectedPass.hasRealSpeeds && selectedPass.durationMs > 0;
+
+        if (selectedPass.hasRealSpeeds) {
+          toastMessage = `${selectedPass.name} ativa: Vmáx ${selectedPass.maxSpeedKmh} km/h · Tempo ${formatTelemetryClock(
+            selectedPass.durationMs,
+            true
+          )}`;
+        } else {
+          toastMessage = `${selectedPass.name} selecionada no minimapa e sincronia.`;
+        }
+
+        return {
+          ...prev,
+          stages: nextStages,
+          activeStageId: matchingStage ? matchingStage.id : prev.activeStageId,
+          stageStats: hasRealDuration
+            ? {
+                ...prev.stageStats,
+                officialTime: formatTelemetryClock(selectedPass.durationMs, true),
+              }
+            : prev.stageStats,
+          telemetrySync: {
+            ...curSync,
+            tracks: nextTracks,
+            activeTrackId: updatedTrack.id,
+            previewTelemetrySec: 0,
+            telemetryAnchorSec: 0,
+            isLocked: false,
+          },
+        };
+      });
+      showToast(toastMessage);
     },
     [commitState, showToast]
   );
@@ -1656,13 +1755,24 @@ export default function App() {
       setIsTelemetryPlaying(false);
       commitState((prev) => {
         const curSync = prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+        const removedTrack = curSync.tracks.find((t) => t.id === trackId);
         const nextTracks = curSync.tracks.filter((t) => t.id !== trackId);
         const removedWasActive = curSync.activeTrackId === trackId;
         const nextActiveTrack = removedWasActive
           ? nextTracks[0] || null
           : nextTracks.find((t) => t.id === curSync.activeTrackId) || nextTracks[0] || null;
+        const nextStages =
+          removedTrack && prev.stages.length > 1
+            ? prev.stages.filter((s) => s.id !== removedTrack.stageId)
+            : prev.stages;
+        const nextActiveStageId =
+          removedTrack && prev.activeStageId === removedTrack.stageId
+            ? (nextActiveTrack?.stageId || nextStages[0]?.id || prev.activeStageId)
+            : prev.activeStageId;
         return {
           ...prev,
+          stages: nextStages,
+          activeStageId: nextActiveStageId,
           telemetrySync: {
             ...curSync,
             tracks: nextTracks,
@@ -1765,19 +1875,25 @@ export default function App() {
       if (!/<(?:kml|Placemark|Document|coordinates)\b/i.test(text)) {
         throw new Error('O arquivo selecionado não contém traçado .KML nem telemetria .JSON válidos.');
       }
+      const kmlDoc = parseKmlDocument(text);
       const {
         documentName,
         supportLocationName,
         supportLocationCoordsDms,
         stages: parsed,
         eventSummary: parsedEventSummary,
-      } = parseKmlDocument(text);
+      } = kmlDoc;
+      const kmlTelemetryTracks = buildTelemetryTracksFromKmlDocument(kmlDoc, file.name);
 
       commitState((prev) => {
         const visible = prev.ignoreTransit
           ? parsed.filter((s) => !s.isIgnoredByDefault)
           : parsed;
         const nextActive = visible[0] || parsed[0];
+        const matchingKmlTrack =
+          kmlTelemetryTracks.find((t) => t.stageId === nextActive?.id) ||
+          kmlTelemetryTracks[0] ||
+          null;
 
         const currentSubtitle = prev.eventHeader.subtitle.trim();
         const isDefaultOrAutoSubtitle =
@@ -1794,6 +1910,16 @@ export default function App() {
           ...prev,
           stages: parsed,
           activeStageId: nextActive?.id || '',
+          telemetrySync: {
+            appName: documentName || 'Google Earth (.KML)',
+            fileName: file.name,
+            tracks: kmlTelemetryTracks,
+            activeTrackId: matchingKmlTrack?.id || null,
+            videoAnchorSec: 0,
+            telemetryAnchorSec: 0,
+            isLocked: false,
+            previewTelemetrySec: 0,
+          },
           eventHeader: {
             ...prev.eventHeader,
             title: documentName || prev.eventHeader.title,
@@ -1830,21 +1956,36 @@ export default function App() {
   };
 
   const handleResetSampleKml = () => {
+    const kmlDoc = parseKmlDocument(SAMPLE_RALLY_KML);
     const {
       documentName,
       supportLocationName,
       supportLocationCoordsDms,
       stages: parsed,
       eventSummary: parsedEventSummary,
-    } = parseKmlDocument(SAMPLE_RALLY_KML);
+    } = kmlDoc;
+    const sampleTracks = buildTelemetryTracksFromKmlDocument(kmlDoc, 'exemplo.kml');
     commitState((prev) => {
       const visible = prev.ignoreTransit
         ? parsed.filter((s) => !s.isIgnoredByDefault)
         : parsed;
+      const nextActive = visible[0] || parsed[0];
+      const matchingTrack =
+        sampleTracks.find((t) => t.stageId === nextActive?.id) || sampleTracks[0] || null;
       return {
         ...prev,
         stages: parsed,
-        activeStageId: (visible[0] || parsed[0])?.id || '',
+        activeStageId: nextActive?.id || '',
+        telemetrySync: {
+          appName: documentName || 'Exemplo Rally',
+          fileName: 'exemplo.kml',
+          tracks: sampleTracks,
+          activeTrackId: matchingTrack?.id || null,
+          videoAnchorSec: 0,
+          telemetryAnchorSec: 0,
+          isLocked: false,
+          previewTelemetrySec: 0,
+        },
         eventHeader: {
           ...prev.eventHeader,
           title: documentName || DEFAULT_HEADER_TITLE,
@@ -3134,7 +3275,23 @@ export default function App() {
       onUploadKml={handleUploadKml}
       onResetSampleKml={handleResetSampleKml}
       onSelectStage={(stageId) =>
-        commitState((prev) => ({ ...prev, activeStageId: stageId }))
+        commitState((prev) => {
+          const curSync = prev.telemetrySync ?? DEFAULT_TELEMETRY_SYNC;
+          const matchingTrack = curSync.tracks.find((t) => t.stageId === stageId);
+          return {
+            ...prev,
+            activeStageId: stageId,
+            telemetrySync: matchingTrack
+              ? {
+                  ...curSync,
+                  activeTrackId: matchingTrack.id,
+                  previewTelemetrySec: 0,
+                  telemetryAnchorSec: 0,
+                  isLocked: false,
+                }
+              : curSync,
+          };
+        })
       }
       onDeleteStage={handleDeleteStage}
       onRenameStage={(stageId, customName) =>
@@ -3272,6 +3429,7 @@ export default function App() {
       onToggleTelemetryPlay={handleToggleTelemetryPlay}
       onUpdateTelemetrySync={handleUpdateTelemetrySync}
       onSelectTelemetryTrack={handleSelectTelemetryTrack}
+      onSelectTelemetryPass={handleSelectTelemetryPass}
       onDeleteTelemetryTrack={handleDeleteTelemetryTrack}
       onLockTelemetrySyncHere={handleLockTelemetrySyncHere}
       onUnlockTelemetrySync={handleUnlockTelemetrySync}

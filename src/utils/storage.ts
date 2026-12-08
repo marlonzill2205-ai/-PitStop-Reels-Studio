@@ -220,16 +220,25 @@ export function saveStudioSessionCache(state: StudioState): void {
         ? state.splitScreen.secondaryMedia
         : null;
 
+    const downsampleTrace = <T,>(arr: T[], maxPts = 900): T[] => {
+      if (arr.length <= maxPts) return arr;
+      const step = Math.ceil(arr.length / maxPts);
+      const sampled = arr.filter((_, idx) => idx % step === 0);
+      const last = arr[arr.length - 1];
+      if (sampled[sampled.length - 1] !== last) sampled.push(last);
+      return sampled;
+    };
+
     const compactTracks: TelemetryTrack[] = (state.telemetrySync?.tracks || [])
       .slice(0, 6)
-      .map((tr) => {
-        if (tr.baseTrace.length <= 900) return tr;
-        const step = Math.ceil(tr.baseTrace.length / 900);
-        const sampled = tr.baseTrace.filter((_, idx) => idx % step === 0);
-        const last = tr.baseTrace[tr.baseTrace.length - 1];
-        if (sampled[sampled.length - 1] !== last) sampled.push(last);
-        return { ...tr, baseTrace: sampled };
-      });
+      .map((tr) => ({
+        ...tr,
+        baseTrace: downsampleTrace(tr.baseTrace, 900),
+        passes: tr.passes?.slice(0, 12).map((p) => ({
+          ...p,
+          trace: downsampleTrace(p.trace, 600),
+        })),
+      }));
 
     const payload = {
       aspectRatio: state.aspectRatio || '9:16',

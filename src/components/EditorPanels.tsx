@@ -82,6 +82,7 @@ import type {
   StageScheduleConfig,
   StageStatsConfig,
   StudioState,
+  TelemetryPass,
   TelemetrySyncConfig,
   TimelineClip,
   WatermarkMode,
@@ -195,6 +196,7 @@ interface EditorPanelsProps {
   onToggleTelemetryPlay?: () => void;
   onUpdateTelemetrySync?: (patch: Partial<TelemetrySyncConfig>, coalesceKey?: string) => void;
   onSelectTelemetryTrack?: (trackId: string) => void;
+  onSelectTelemetryPass?: (trackId: string, passId: string) => void;
   onDeleteTelemetryTrack?: (trackId: string) => void;
   onLockTelemetrySyncHere?: () => void;
   onUnlockTelemetrySync?: () => void;
@@ -592,6 +594,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
   onToggleTelemetryPlay,
   onUpdateTelemetrySync,
   onSelectTelemetryTrack,
+  onSelectTelemetryPass,
   onDeleteTelemetryTrack,
   onLockTelemetrySyncHere,
   onUnlockTelemetrySync,
@@ -683,8 +686,23 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
     ? calculateAvgSpeedKmh(activeStage.distanceKm, state.stageStats.officialTime)
     : null;
 
+  const activeTrackPass =
+    activeTelemetryTrack?.passes?.find((p) => p.id === activeTelemetryTrack.activePassId) ||
+    activeTelemetryTrack?.passes?.[0] ||
+    null;
+
   const renderSyncPanelBody = () => (
     <div className="space-y-3">
+      {activeTelemetryTrack && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-zinc-950/90 px-3 py-1.5 text-[11px]">
+          <span className="truncate font-semibold text-white">
+            {activeTelemetryTrack.name}
+          </span>
+          <span className="shrink-0 font-bold text-[#FACC15]">
+            {activeTrackPass?.name || 'Traçado Base'}
+          </span>
+        </div>
+      )}
       <p className="text-[11px] leading-relaxed text-[#CBD5E1]">
         Posicione o <strong className="text-white">Vídeo</strong> no momento exato da largada (ou curva), alinhe o ponteiro da <strong className="text-white">Telemetria</strong> e toque em <strong className="text-white">Travar Sincronia</strong>.
       </p>
@@ -848,6 +866,39 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
   // === TAB 1: PISTA (SINGLE-OPEN ACCORDIONS; NO DUPLICATE WATERMARK) ===
   if (activeTab === 'pista') {
     const curOpen = openByTab.pista;
+    const isJsonTelemetryLoaded =
+      telemetrySync.tracks.length > 0 &&
+      !telemetrySync.fileName?.toLowerCase().endsWith('.kml');
+
+    const activePassesList: TelemetryPass[] = activeTelemetryTrack?.passes?.length
+      ? activeTelemetryTrack.passes
+      : activeStage
+      ? [
+          {
+            id: `base-${activeStage.id}`,
+            name: 'Traçado Base de Referência',
+            passNumber: 0,
+            isBaseReference: true,
+            hasRealSpeeds: false,
+            durationMs: 0,
+            distanceKm: activeStage.distanceKm,
+            maxSpeedKmh: 0,
+            maxGLat: 0,
+            maxGLon: 0,
+            trace: [],
+            traps: [],
+          },
+        ]
+      : [];
+
+    const hasRecordedPasses = Boolean(
+      activeTelemetryTrack?.hasRecordedPasses &&
+        activePassesList.some((p) => !p.isBaseReference)
+    );
+
+    const activePassId =
+      activeTelemetryTrack?.activePassId || activePassesList[0]?.id || null;
+
     return (
       <div className="space-y-4">
         <input
@@ -867,7 +918,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
           title="Traçado .KML / Telemetria .JSON"
           subtitle={
             activeTelemetryTrack
-              ? `JSON: ${activeTelemetryTrack.name} · ${activeTelemetryTrack.referenceDistanceKm.toFixed(1)} km`
+              ? `${activeTelemetryTrack.name} · ${activeTelemetryTrack.referenceDistanceKm.toFixed(1)} km`
               : activeStage?.customName || 'Selecionar especial'
           }
           icon={<Route className="h-5 w-5" />}
@@ -892,7 +943,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
             </button>
           </div>
 
-          {telemetrySync.tracks.length > 0 && (
+          {isJsonTelemetryLoaded && (
             <div className="space-y-2 rounded-xl border border-[#DC2626]/35 bg-zinc-950/90 p-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-white">
@@ -908,6 +959,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                   const isSel = activeTelemetryTrack?.id === tr.id;
                   const delKey = `tel-${tr.id}`;
                   const isConfirming = confirmDeleteTrackKey === delKey;
+                  const passCount = tr.hasRecordedPasses ? tr.passes?.length || 1 : 0;
                   return (
                     <div
                       key={tr.id}
@@ -928,12 +980,22 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                             {tr.referenceDistanceKm.toFixed(1)} km
                           </span>
                         </div>
-                        <div className="mt-0.5 flex items-center gap-2 font-mono-tabular text-[10px] text-[#CBD5E1]">
-                          <span>Vmáx {tr.maxSpeedKmh} km/h</span>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-tabular text-[10px] text-[#CBD5E1]">
+                          <span>
+                            {passCount > 0
+                              ? `${passCount} ${passCount === 1 ? 'passada' : 'passadas'}`
+                              : 'Traçado base'}
+                          </span>
                           <span>·</span>
-                          <span>{tr.traps.length} parciais</span>
-                          <span>·</span>
-                          <span>{formatTelemetryClock(tr.durationMs, false)}</span>
+                          <span>
+                            {tr.maxSpeedKmh > 0 ? `Vmáx ${tr.maxSpeedKmh} km/h` : 'Sem vel. gravada'}
+                          </span>
+                          {tr.durationMs > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>{formatTelemetryClock(tr.durationMs, false)}</span>
+                            </>
+                          )}
                         </div>
                       </button>
 
@@ -981,95 +1043,237 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
             </div>
           )}
 
-          <label className="flex min-h-[46px] items-center justify-between gap-3 rounded-xl border border-white/10 bg-zinc-950/70 px-4 py-2.5 cursor-pointer">
-            <span className="text-xs font-medium text-white">
-              Ignorar &ldquo;Deslocamento&rdquo; e &ldquo;Apoio&rdquo;
-            </span>
-            <input
-              type="checkbox"
-              checked={state.ignoreTransit}
-              onChange={(e) => onToggleIgnoreTransit(e.target.checked)}
-              className="h-4 w-4 accent-[#DC2626] rounded"
-            />
-          </label>
+          {!isJsonTelemetryLoaded && (
+            <>
+              <label className="flex min-h-[46px] items-center justify-between gap-3 rounded-xl border border-white/10 bg-zinc-950/70 px-4 py-2.5 cursor-pointer">
+                <span className="text-xs font-medium text-white">
+                  Ignorar &ldquo;Deslocamento&rdquo; e &ldquo;Apoio&rdquo;
+                </span>
+                <input
+                  type="checkbox"
+                  checked={state.ignoreTransit}
+                  onChange={(e) => onToggleIgnoreTransit(e.target.checked)}
+                  className="h-4 w-4 accent-[#DC2626] rounded"
+                />
+              </label>
 
-          <div className="space-y-2.5">
-            {visibleStages.map((stage) => {
-              const isSelected = stage.id === activeStage?.id;
-              const delKey = `stage-${stage.id}`;
-              const isConfirming = confirmDeleteTrackKey === delKey;
-              return (
-                <div
-                  key={stage.id}
-                  className={`flex min-h-[60px] items-center gap-2 rounded-xl border p-3.5 transition ${
-                    isSelected
-                      ? 'border-[#DC2626] bg-[#DC2626]/10'
-                      : 'border-white/10 bg-zinc-950 hover:border-white/25'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectStage(stage.id)}
-                    className="min-w-0 flex-1 text-left"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-bold text-white">
-                        {stage.customName}
-                      </span>
-                      {isSelected && <Check className="h-4 w-4 shrink-0 text-[#DC2626]" />}
-                    </div>
-                    <div className="mt-1 flex items-center gap-2 text-xs text-[#CBD5E1] font-mono-tabular">
-                      <span>{stage.distanceKm.toFixed(2)} km</span>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {stage.elevationSource === 'loading'
-                          ? 'Buscando altitude...'
-                          : `Alt ${stage.minElevation ?? '--'}–${stage.maxElevation ?? '--'}m`}
-                      </span>
-                    </div>
-                  </button>
-
-                  {onDeleteStage && (
-                    isConfirming ? (
-                      <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onDeleteStage(stage.id);
-                            setConfirmDeleteTrackKey(null);
-                          }}
-                          title="Confirmar exclusão da pista"
-                          aria-label="Confirmar exclusão"
-                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
-                        >
-                          <Check className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteTrackKey(null)}
-                          title="Cancelar exclusão"
-                          aria-label="Cancelar exclusão"
-                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-zinc-900 text-zinc-300 hover:text-white transition"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ) : (
+              <div className="space-y-2.5">
+                {visibleStages.map((stage) => {
+                  const isSelected = stage.id === activeStage?.id;
+                  const delKey = `stage-${stage.id}`;
+                  const isConfirming = confirmDeleteTrackKey === delKey;
+                  const stageTrack = telemetrySync.tracks.find((t) => t.stageId === stage.id);
+                  const stagePassesCount = stageTrack?.hasRecordedPasses
+                    ? stageTrack.passes?.length || 0
+                    : 0;
+                  return (
+                    <div
+                      key={stage.id}
+                      className={`flex min-h-[60px] items-center gap-2 rounded-xl border p-3.5 transition ${
+                        isSelected
+                          ? 'border-[#DC2626] bg-[#DC2626]/10'
+                          : 'border-white/10 bg-zinc-950 hover:border-white/25'
+                      }`}
+                    >
                       <button
                         type="button"
-                        onClick={() => setConfirmDeleteTrackKey(delKey)}
-                        title="Excluir pista"
-                        aria-label={`Excluir pista ${stage.customName}`}
-                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-zinc-900 text-zinc-400 hover:border-[#DC2626]/50 hover:text-[#DC2626] transition"
+                        onClick={() => onSelectStage(stage.id)}
+                        className="min-w-0 flex-1 text-left"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-sm font-bold text-white">
+                            {stage.customName}
+                          </span>
+                          {isSelected && <Check className="h-4 w-4 shrink-0 text-[#DC2626]" />}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#CBD5E1] font-mono-tabular">
+                          <span>{stage.distanceKm.toFixed(2)} km</span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {stage.elevationSource === 'loading'
+                              ? 'Buscando altitude...'
+                              : `Alt ${stage.minElevation ?? '--'}–${stage.maxElevation ?? '--'}m`}
+                          </span>
+                          {stagePassesCount > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-emerald-300">
+                                {stagePassesCount} {stagePassesCount === 1 ? 'passada' : 'passadas'}
+                              </span>
+                            </>
+                          )}
+                        </div>
                       </button>
-                    )
-                  )}
+
+                      {onDeleteStage && (
+                        isConfirming ? (
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteStage(stage.id);
+                                setConfirmDeleteTrackKey(null);
+                              }}
+                              title="Confirmar exclusão da pista"
+                              aria-label="Confirmar exclusão"
+                              className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#DC2626] text-white hover:bg-[#B91C1C] transition"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteTrackKey(null)}
+                              title="Cancelar exclusão"
+                              aria-label="Cancelar exclusão"
+                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-zinc-900 text-zinc-300 hover:text-white transition"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteTrackKey(delKey)}
+                            title="Excluir pista"
+                            aria-label={`Excluir pista ${stage.customName}`}
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-zinc-900 text-zinc-400 hover:border-[#DC2626]/50 hover:text-[#DC2626] transition"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {/* PASSADAS / VOLTAS ENCONTRADAS NA PISTA SELECIONADA */}
+          {activePassesList.length > 0 && (
+            <div className="space-y-2.5 rounded-xl border border-white/12 bg-zinc-950/90 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-extrabold uppercase tracking-wider text-white">
+                  Passadas / Voltas Encontradas
+                </span>
+                <span className="truncate max-w-[145px] text-[10px] font-semibold text-[#FACC15]">
+                  {activeTelemetryTrack?.name || activeStage?.customName}
+                </span>
+              </div>
+
+              {hasRecordedPasses ? (
+                <div className="space-y-2">
+                  {activePassesList.map((pass) => {
+                    const isPassSelected = pass.id === activePassId;
+                    const splitLabels = pass.traps
+                      .filter((t) => t.kind === 'split')
+                      .map((t) => t.name);
+                    return (
+                      <div
+                        key={pass.id}
+                        className={`rounded-xl border p-3 transition ${
+                          isPassSelected
+                            ? 'border-emerald-500/60 bg-emerald-500/10'
+                            : 'border-white/10 bg-zinc-900/90 hover:border-white/25'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="text-xs font-extrabold text-white">
+                              {pass.name}
+                            </span>
+                            {pass.subLabel && (
+                              <span className="truncate rounded-md border border-white/10 bg-zinc-950 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-300">
+                                {pass.subLabel}
+                              </span>
+                            )}
+                          </div>
+                          {isPassSelected && (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                              <Check className="h-3 w-3" />
+                              Ativa
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="mt-2 grid grid-cols-3 gap-1.5 text-left font-mono-tabular">
+                          <div className="rounded-lg bg-zinc-950/85 px-2 py-1.5">
+                            <div className="text-[9px] uppercase tracking-wide text-zinc-400">
+                              Largada
+                            </div>
+                            <div className="text-[11px] font-bold text-white">
+                              {pass.startTimeLabel || '--:--'}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-zinc-950/85 px-2 py-1.5">
+                            <div className="text-[9px] uppercase tracking-wide text-zinc-400">
+                              Tempo Volta
+                            </div>
+                            <div className="text-[11px] font-bold text-[#FACC15]">
+                              {pass.durationMs > 0
+                                ? formatTelemetryClock(pass.durationMs, true)
+                                : '--:--'}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-zinc-950/85 px-2 py-1.5">
+                            <div className="text-[9px] uppercase tracking-wide text-zinc-400">
+                              Vmáx
+                            </div>
+                            <div className="text-[11px] font-bold text-emerald-300">
+                              {pass.maxSpeedKmh > 0 ? `${pass.maxSpeedKmh} km/h` : '-- km/h'}
+                            </div>
+                          </div>
+                        </div>
+
+                        {splitLabels.length > 0 && (
+                          <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-[#CBD5E1] font-mono-tabular">
+                            <span className="truncate">
+                              Parciais: {splitLabels.join(' · ')}
+                            </span>
+                            <span className="shrink-0">{pass.distanceKm.toFixed(1)} km</span>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={isPassSelected}
+                          onClick={() => {
+                            if (activeTelemetryTrack && onSelectTelemetryPass) {
+                              onSelectTelemetryPass(activeTelemetryTrack.id, pass.id);
+                            }
+                          }}
+                          className={`mt-2.5 flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg text-[11px] font-bold transition ${
+                            isPassSelected
+                              ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-200 cursor-default'
+                              : 'bg-[#DC2626] text-white hover:bg-[#B91C1C] shadow-sm shadow-[#DC2626]/25'
+                          }`}
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          <span>
+                            {isPassSelected ? 'Passada em Uso' : 'Usar esta Passada'}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
-              );
-            })}
-          </div>
+              ) : (
+                <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-white">
+                      Traçado Base de Referência
+                    </span>
+                    <span className="rounded-md bg-zinc-950 px-2 py-0.5 font-mono-tabular text-[10px] font-bold text-[#FACC15]">
+                      {(activePassesList[0]?.distanceKm || activeStage?.distanceKm || 0).toFixed(2)} km
+                    </span>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-amber-200/85">
+                    Para velocidade real, exporte com passadas gravadas no PitStop-Sports.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
         </AccordionSection>
 
         <AccordionSection

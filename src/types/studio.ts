@@ -140,6 +140,23 @@ export interface TelemetryPoint {
   gTotal: number;
 }
 
+export interface TelemetryPass {
+  id: string;
+  name: string;
+  subLabel?: string;
+  passNumber: number;
+  isBaseReference?: boolean;
+  hasRealSpeeds: boolean;
+  startTimeLabel?: string;
+  durationMs: number;
+  distanceKm: number;
+  maxSpeedKmh: number;
+  maxGLat: number;
+  maxGLon: number;
+  trace: TelemetryPoint[];
+  traps: TelemetryTrap[];
+}
+
 export interface TelemetryTrack {
   id: string;
   stageId: string;
@@ -151,6 +168,9 @@ export interface TelemetryTrack {
   maxGLon: number;
   baseTrace: TelemetryPoint[];
   traps: TelemetryTrap[];
+  passes?: TelemetryPass[];
+  activePassId?: string | null;
+  hasRecordedPasses?: boolean;
 }
 
 export interface TelemetrySample {

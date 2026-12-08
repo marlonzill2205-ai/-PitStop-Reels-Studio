@@ -7,12 +7,28 @@ import type {
 
 const EARTH_RADIUS_KM = 6371;
 
+export interface KmlRawCoord {
+  lat: number;
+  lon: number;
+  ele?: number;
+  timeMs?: number;
+}
+
+export interface KmlStageSegment {
+  id: string;
+  label: string;
+  startTimeMs?: number;
+  hasTimestamps: boolean;
+  coords: KmlRawCoord[];
+}
+
 export interface ParsedKmlDocument {
   documentName: string | null;
   supportLocationName: string | null;
   supportLocationCoordsDms: string | null;
   stages: RallyStage[];
   eventSummary: EventSummaryConfig;
+  kmlSegmentsByStageId?: Record<string, KmlStageSegment[]>;
 }
 
 export function formatDmsCoords(lat: number, lon: number): string {
@@ -441,6 +457,7 @@ export function parseKmlDocument(kmlText: string): ParsedKmlDocument {
   const placemarks = Array.from(doc.getElementsByTagName('Placemark'));
   const supportInfo = detectSupportLocation(placemarks);
   const stages: RallyStage[] = [];
+  const kmlSegmentsByStageId: Record<string, KmlStageSegment[]> = {};
 
   placemarks.forEach((placemark, idx) => {
     const nameEl =
@@ -453,34 +470,125 @@ export function parseKmlDocument(kmlText: string): ParsedKmlDocument {
       placemark.getElementsByTagName('description')[0];
     const rawDescriptionText = descEl?.textContent || '';
 
-    const rawCoordinates: Array<{ lat: number; lon: number; ele?: number }> = [];
+    const placemarkBeginEl = placemark.getElementsByTagNameNS('*', 'begin')[0];
+    const placemarkWhenEl = placemark.getElementsByTagNameNS('*', 'when')[0];
+    const placemarkStartMsRaw = placemarkBeginEl?.textContent || placemarkWhenEl?.textContent;
+    const placemarkStartMs =
+      placemarkStartMsRaw && Number.isFinite(Date.parse(placemarkStartMsRaw.trim()))
+        ? Date.parse(placemarkStartMsRaw.trim())
+        : undefined;
 
-    // Standard KML LineString coordinates
+    const rawCoordinates: KmlRawCoord[] = [];
+    const segments: KmlStageSegment[] = [];
+
+    // 1) Standard KML LineString segments
     const lineStrings = Array.from(placemark.getElementsByTagName('LineString'));
-    for (const ls of lineStrings) {
+    lineStrings.forEach((ls, lsIdx) => {
       const coordsEl = ls.getElementsByTagName('coordinates')[0];
-      if (coordsEl?.textContent) {
-        rawCoordinates.push(...parseCoordinateBlock(coordsEl.textContent));
+      if (!coordsEl?.textContent) return;
+      const parsedCoords = parseCoordinateBlock(coordsEl.textContent);
+      if (parsedCoords.length >= 2) {
+        rawCoordinates.push(...parsedCoords);
+        segments.push({
+          id: `kml-ls-${idx}-${lsIdx + 1}`,
+          label: lineStrings.length > 1 ? `Passada ${lsIdx + 1}` : name,
+          startTimeMs: lsIdx === 0 ? placemarkStartMs : undefined,
+          hasTimestamps: false,
+          coords: parsedCoords,
+        });
       }
-    }
+    });
 
-    // Fallback: gx:Track (Google Earth GPS extensions)
-    if (rawCoordinates.length === 0) {
+    // 2) gx:Track elements (Google Earth / GPS logger tracks with <when> + <gx:coord>)
+    const gxTracks = Array.from(placemark.getElementsByTagNameNS('*', 'Track'));
+    if (gxTracks.length > 0) {
+      gxTracks.forEach((trackEl, trIdx) => {
+        const whenEls = Array.from(trackEl.getElementsByTagNameNS('*', 'when'));
+        const coordEls = Array.from(trackEl.getElementsByTagNameNS('*', 'coord'));
+        const trackCoords: KmlRawCoord[] = [];
+        let validTimeCount = 0;
+
+        for (let i = 0; i < coordEls.length; i++) {
+          const parts = (coordEls[i].textContent || '').trim().split(/\s+/);
+          if (parts.length < 2) continue;
+          const lon = Number.parseFloat(parts[0]);
+          const lat = Number.parseFloat(parts[1]);
+          const ele = parts.length >= 3 ? Number.parseFloat(parts[2]) : undefined;
+          if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+          const whenStr = whenEls[i]?.textContent?.trim();
+          const parsedMs = whenStr ? Date.parse(whenStr) : NaN;
+          const timeMs = Number.isFinite(parsedMs) ? parsedMs : undefined;
+          if (timeMs !== undefined) validTimeCount++;
+          trackCoords.push({
+            lat,
+            lon,
+            ele: ele !== undefined && Number.isFinite(ele) ? ele : undefined,
+            timeMs,
+          });
+        }
+
+        if (trackCoords.length >= 2) {
+          if (rawCoordinates.length === 0 || lineStrings.length === 0) {
+            rawCoordinates.push(...trackCoords);
+          }
+          const firstValidTime = trackCoords.find((c) => c.timeMs !== undefined)?.timeMs;
+          const lastValidTime = [...trackCoords].reverse().find((c) => c.timeMs !== undefined)?.timeMs;
+          const hasTimestamps =
+            validTimeCount >= 2 &&
+            firstValidTime !== undefined &&
+            lastValidTime !== undefined &&
+            lastValidTime - firstValidTime >= 1000;
+          segments.push({
+            id: `kml-gx-${idx}-${trIdx + 1}`,
+            label: gxTracks.length > 1 ? `Passada ${trIdx + 1}` : name,
+            startTimeMs: firstValidTime ?? placemarkStartMs,
+            hasTimestamps,
+            coords: trackCoords,
+          });
+        }
+      });
+    } else if (rawCoordinates.length === 0) {
+      // Fallback: loose gx:coord tags directly inside Placemark
+      const whenEls = Array.from(placemark.getElementsByTagNameNS('*', 'when'));
       const gxCoords = Array.from(placemark.getElementsByTagNameNS('*', 'coord'));
-      for (const gc of gxCoords) {
+      const looseCoords: KmlRawCoord[] = [];
+      let validTimeCount = 0;
+      gxCoords.forEach((gc, i) => {
         const parts = (gc.textContent || '').trim().split(/\s+/);
         if (parts.length >= 2) {
           const lon = Number.parseFloat(parts[0]);
           const lat = Number.parseFloat(parts[1]);
           const ele = parts.length >= 3 ? Number.parseFloat(parts[2]) : undefined;
           if (Number.isFinite(lat) && Number.isFinite(lon)) {
-            rawCoordinates.push({
+            const whenStr = whenEls[i]?.textContent?.trim();
+            const parsedMs = whenStr ? Date.parse(whenStr) : NaN;
+            const timeMs = Number.isFinite(parsedMs) ? parsedMs : undefined;
+            if (timeMs !== undefined) validTimeCount++;
+            looseCoords.push({
               lat,
               lon,
               ele: ele !== undefined && Number.isFinite(ele) ? ele : undefined,
+              timeMs,
             });
           }
         }
+      });
+      if (looseCoords.length >= 2) {
+        rawCoordinates.push(...looseCoords);
+        const firstValidTime = looseCoords.find((c) => c.timeMs !== undefined)?.timeMs;
+        const lastValidTime = [...looseCoords].reverse().find((c) => c.timeMs !== undefined)?.timeMs;
+        const hasTimestamps =
+          validTimeCount >= 2 &&
+          firstValidTime !== undefined &&
+          lastValidTime !== undefined &&
+          lastValidTime - firstValidTime >= 1000;
+        segments.push({
+          id: `kml-loose-${idx}-1`,
+          label: name,
+          startTimeMs: firstValidTime ?? placemarkStartMs,
+          hasTimestamps,
+          coords: looseCoords,
+        });
       }
     }
 
@@ -519,8 +627,13 @@ export function parseKmlDocument(kmlText: string): ParsedKmlDocument {
       isIgnoredByDefault
     );
 
+    const stageId = `stage-${idx}-${name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12)}`;
+    if (segments.length > 0) {
+      kmlSegmentsByStageId[stageId] = segments;
+    }
+
     stages.push({
-      id: `stage-${idx}-${name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12)}`,
+      id: stageId,
       name,
       customName: name,
       description,
@@ -550,6 +663,7 @@ export function parseKmlDocument(kmlText: string): ParsedKmlDocument {
     supportLocationCoordsDms: supportInfo.coordsDms || fallbackDms,
     stages,
     eventSummary,
+    kmlSegmentsByStageId,
   };
 }
 
