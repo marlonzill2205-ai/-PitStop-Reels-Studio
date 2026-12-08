@@ -84,6 +84,7 @@ export type ClipTransitionType =
 export interface SoundtrackConfig {
   enabled: boolean;
   src: string | null;
+  localFilePath?: string;
   fileName: string;
   volume: number; // 0..1
   offsetSec: number;
@@ -93,6 +94,7 @@ export interface TimelineClip {
   id: string;
   type: 'image' | 'video';
   src: string;
+  localFilePath?: string;
   fileName: string;
   rawDuration: number; // Max duration of source (video length up to 1800s or image duration)
   trimStart: number; // Source start sec
@@ -345,6 +347,7 @@ export type SplitScreenMode = 'none' | 'top-bottom' | 'left-right';
 export interface SplitMediaConfig {
   type: 'image' | 'video';
   src: string;
+  localFilePath?: string;
   fileName: string;
   rawDuration: number;
   panX: number;

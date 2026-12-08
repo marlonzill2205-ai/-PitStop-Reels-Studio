@@ -88,6 +88,7 @@ import {
 import { enrichStageElevation } from './utils/elevation';
 import {
   buildExportVideoFilename,
+  canUseElectronFfmpegPipe,
   exportPng1080x1920,
   exportVerticalVideo,
   openDiskStreamForVideo,
@@ -147,6 +148,15 @@ function formatClock(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
+function extractLocalFilePath(file: File): string | undefined {
+  if (typeof window !== 'undefined' && window.pitstopElectron?.getFilePath) {
+    const resolved = window.pitstopElectron.getFilePath(file);
+    if (resolved) return resolved;
+  }
+  const legacyPath = (file as File & { path?: string }).path;
+  return typeof legacyPath === 'string' && legacyPath.length > 0 ? legacyPath : undefined;
+}
+
 function makeClip(
   partial: Partial<TimelineClip> & Pick<TimelineClip, 'type' | 'src' | 'fileName'>
 ): TimelineClip {
@@ -155,6 +165,7 @@ function makeClip(
     id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     type: partial.type,
     src: partial.src,
+    localFilePath: partial.localFilePath,
     fileName: partial.fileName,
     rawDuration: rawDur,
     trimStart: partial.trimStart ?? 0,
@@ -711,6 +722,8 @@ export default function App() {
     exportHeight?: number;
     audioActive?: boolean;
     audioCodecLabel?: string;
+    encoderLabel?: string;
+    nativeFfmpeg?: boolean;
   }>({
     active: false,
     percent: 0,
@@ -2081,6 +2094,7 @@ export default function App() {
       return makeClip({
         type: isVideo ? 'video' : 'image',
         src: url,
+        localFilePath: extractLocalFilePath(file),
         fileName: file.name,
         rawDuration: isVideo ? 15 : 5,
         trimStart: 0,
@@ -2130,6 +2144,7 @@ export default function App() {
       setMediaLoadingState({ active: true, fileName: file.name });
     }
 
+    const localFilePath = extractLocalFilePath(file);
     commitState((prev) => {
       const resolvedTargetId = prev.activeClipId || prev.clips[0]?.id;
       return {
@@ -2141,6 +2156,7 @@ export default function App() {
                 ...c,
                 type: isVideo ? 'video' : 'image',
                 src: url,
+                localFilePath,
                 fileName: file.name,
                 rawDuration: isVideo ? 15 : 6,
                 trimStart: 0,
@@ -2315,11 +2331,13 @@ export default function App() {
     (file: File) => {
       const url = URL.createObjectURL(file);
       objectUrlsRef.current.push(url);
+      const localFilePath = extractLocalFilePath(file);
       commitState((prev) => ({
         ...prev,
         soundtrack: {
           enabled: true,
           src: url,
+          localFilePath,
           fileName: file.name,
           volume: prev.soundtrack?.volume ?? 0.65,
           offsetSec: 0,
@@ -2536,6 +2554,7 @@ export default function App() {
       }
       const url = URL.createObjectURL(file);
       objectUrlsRef.current.push(url);
+      const localFilePath = extractLocalFilePath(file);
       if (isVideo) {
         loadingClipIdsRef.current.add('split-secondary');
         setMediaLoadingState({ active: true, fileName: file.name });
@@ -2551,6 +2570,7 @@ export default function App() {
             secondaryMedia: {
               type: isVideo ? 'video' : 'image',
               src: url,
+              localFilePath,
               fileName: file.name,
               rawDuration: isVideo ? 10 : 5,
               panX: 0,
@@ -2708,6 +2728,7 @@ export default function App() {
       return makeClip({
         type: isVideo ? 'video' : 'image',
         src: url,
+        localFilePath: extractLocalFilePath(file),
         fileName: file.name,
         rawDuration: isVideo ? 15 : 5,
         trimStart: 0,
@@ -3210,17 +3231,29 @@ export default function App() {
 
     const estDuration = getTotalTimelineDuration(state);
     const quality = resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode);
-    let diskStream: DiskVideoStreamHandle | null = null;
+    const suggested = buildExportVideoFilename(
+      state,
+      quality.exportWidth,
+      quality.exportHeight,
+      'mp4'
+    );
 
-    // For long videos (> 45s up to 30 min) or 4K, request File System disk stream synchronously on click
-    // so MP4 chunks stream straight to disk without accumulating gigabytes in RAM.
-    if (estDuration > 45 || quality.is4K) {
-      const suggested = buildExportVideoFilename(
-        state,
-        quality.exportWidth,
-        quality.exportHeight,
-        'mp4'
-      );
+    let diskStream: DiskVideoStreamHandle | null = null;
+    let electronOutputPath: string | null = null;
+
+    if (canUseElectronFfmpegPipe(state) && window.pitstopElectron) {
+      const ffmpegCheck = await window.pitstopElectron.checkFfmpegReady();
+      if (ffmpegCheck?.available) {
+        const pickedPath = await window.pitstopElectron.chooseSaveVideoPath(suggested);
+        if (!pickedPath) {
+          return;
+        }
+        electronOutputPath = pickedPath;
+      }
+    }
+
+    // Web fallback: stream long or 4K MP4 straight to disk via File System Access API
+    if (!electronOutputPath && (estDuration > 45 || quality.is4K)) {
       try {
         diskStream = await openDiskStreamForVideo(suggested, 'mp4');
       } catch (err) {
@@ -3239,16 +3272,19 @@ export default function App() {
     setExportProgress({
       active: true,
       percent: 1,
-      label: quality.is4K
+      label: electronOutputPath
+        ? 'Iniciando motor FFmpeg nativo via Pipe RGBA 1080p...'
+        : quality.is4K
         ? `Renderizando Quadro 1 de ${estFrames} (1%) · 4K MP4 Fluido`
         : `Renderizando Quadro 1 de ${estFrames} (1%) · ${quality.exportWidth}×${quality.exportHeight} MP4 Fluido`,
       elapsedSec: 0,
       etaSec: null,
-      diskStreaming: Boolean(diskStream),
+      diskStreaming: Boolean(diskStream || electronOutputPath),
       is4K: quality.is4K,
       exportWidth: quality.exportWidth,
       exportHeight: quality.exportHeight,
       audioActive: false,
+      nativeFfmpeg: Boolean(electronOutputPath),
     });
 
     try {
@@ -3263,18 +3299,21 @@ export default function App() {
             label,
             elapsedSec: meta?.elapsedSec ?? 0,
             etaSec: meta?.etaSec ?? null,
-            diskStreaming: meta?.diskStreaming ?? Boolean(diskStream),
+            diskStreaming: meta?.diskStreaming ?? Boolean(diskStream || electronOutputPath),
             is4K: meta?.is4K ?? quality.is4K,
             exportWidth: meta?.exportWidth ?? quality.exportWidth,
             exportHeight: meta?.exportHeight ?? quality.exportHeight,
             audioActive: meta?.audioActive ?? false,
             audioCodecLabel: meta?.audioCodecLabel,
+            encoderLabel: meta?.encoderLabel,
+            nativeFfmpeg: meta?.nativeFfmpeg,
           }),
         abort.signal,
         watermarkEl,
         sponsorCanvases,
         diskStream,
-        exportQualityMode
+        exportQualityMode,
+        electronOutputPath
       );
       setExportProgress({
         active: false,
@@ -4810,19 +4849,32 @@ export default function App() {
                 </h3>
                 {exportProgress.is4K && (
                   <div className="mt-0.5 font-mono-tabular text-[10px] font-bold uppercase tracking-wider text-amber-400">
-                    4K Original · {exportProgress.exportWidth || 3840}×{exportProgress.exportHeight || 2160} · 35 Mbps
+                    4K Original · {exportProgress.exportWidth || 3840}×{exportProgress.exportHeight || 2160}
+                    {exportProgress.encoderLabel ? ` · ${exportProgress.encoderLabel}` : ' · 35 Mbps'}
+                  </div>
+                )}
+                {!exportProgress.is4K && exportProgress.encoderLabel && (
+                  <div className="mt-0.5 font-mono-tabular text-[10px] font-bold uppercase tracking-wider text-sky-400">
+                    FFmpeg Nativo · {exportProgress.encoderLabel}
                   </div>
                 )}
                 {exportProgress.audioActive && (
                   <div className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
                     <Volume2 className="h-3 w-3 shrink-0" />
-                    <span>{exportProgress.audioCodecLabel || 'Áudio AAC Ativo'} (48 kHz Estéreo · 192 kbps)</span>
+                    <span>
+                      {exportProgress.audioCodecLabel || 'Áudio AAC Ativo'}
+                      {exportProgress.nativeFfmpeg ? '' : ' (48 kHz Estéreo · 192 kbps)'}
+                    </span>
                   </div>
                 )}
                 {exportProgress.diskStreaming && (
                   <div className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
                     <HardDrive className="h-3 w-3 shrink-0" />
-                    <span>Gravando direto no disco (zero estouro de RAM)</span>
+                    <span>
+                      {exportProgress.nativeFfmpeg
+                        ? 'Zero cópia em disco (Pipe RGBA direto no FFmpeg)'
+                        : 'Gravando direto no disco (zero estouro de RAM)'}
+                    </span>
                   </div>
                 )}
               </div>

@@ -44,6 +44,8 @@ export interface VideoExportProgressMeta {
   totalFrames?: number;
   audioActive?: boolean;
   audioCodecLabel?: string;
+  encoderLabel?: string;
+  nativeFfmpeg?: boolean;
 }
 
 export interface DiskVideoStreamHandle {
@@ -1117,8 +1119,316 @@ async function encodeAudioBufferToMuxer(
 export type VideoExportResult = ExportedMediaAsset;
 
 /**
+ * Checks whether the current project can use the ultra-fast native Electron FFmpeg RGBA HUD pipe
+ * (reads original 4K file directly from disk + composites transparent 1080p HUD + GPU H.264 + intact audio).
+ */
+export function canUseElectronFfmpegPipe(state: StudioState): boolean {
+  if (typeof window === 'undefined' || !window.pitstopElectron?.isElectron) {
+    return false;
+  }
+  if (state.media.backgroundMode === 'transparent') {
+    return false;
+  }
+  if (state.splitScreen?.mode && state.splitScreen.mode !== 'none') {
+    return false;
+  }
+  if (state.clips.length !== 1) {
+    return false;
+  }
+  const clip = state.clips[0];
+  if (clip.type !== 'video' || !clip.localFilePath) {
+    return false;
+  }
+  if (Math.abs((clip.speed ?? 1) - 1) >= 0.01) {
+    return false;
+  }
+  if (
+    Math.abs(clip.panX ?? 0) >= 0.01 ||
+    Math.abs(clip.panY ?? 0) >= 0.01 ||
+    Math.abs((clip.zoom ?? 1) - 1) >= 0.01
+  ) {
+    return false;
+  }
+  if ((state.media.visualFilter || 'original') !== 'original') {
+    return false;
+  }
+  if (
+    Math.abs((state.media.brightness ?? 1) - 1) >= 0.01 ||
+    Math.abs((state.media.contrast ?? 1) - 1) >= 0.01 ||
+    (state.media.vignette ?? 0) >= 0.01
+  ) {
+    return false;
+  }
+  if (state.soundtrack?.enabled && state.soundtrack.src && !state.soundtrack.localFilePath) {
+    return false;
+  }
+  return true;
+}
+
+function computeLightweightHudDimensions(aspectRatio?: AspectRatioId): {
+  dims: ReturnType<typeof getCanvasDimensions>;
+  hudW: number;
+  hudH: number;
+  hudScale: number;
+} {
+  const dims = getCanvasDimensions(aspectRatio);
+  if (dims.id === '16:9') {
+    return { dims, hudW: 1920, hudH: 1080, hudScale: 1 };
+  }
+  const hudH = 1080;
+  const hudW = Math.max(2, Math.round(((dims.width * hudH) / dims.height) / 2) * 2);
+  return { dims, hudW, hudH, hudScale: hudH / dims.height };
+}
+
+async function exportViaElectronFfmpegPipe(
+  state: StudioState,
+  outputPath: string,
+  logoEl: HTMLImageElement | null,
+  onProgress: (percent: number, label: string, meta?: VideoExportProgressMeta) => void,
+  abortSignal?: AbortSignal,
+  watermarkEl: HTMLCanvasElement | HTMLImageElement | null = null,
+  sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>,
+  qualityMode: VideoQualityMode = 'original'
+): Promise<ExportedMediaAsset | null> {
+  const bridge = window.pitstopElectron;
+  if (!bridge || !canUseElectronFfmpegPipe(state)) return null;
+
+  const ready = await bridge.checkFfmpegReady();
+  if (!ready?.available) return null;
+
+  const clip = state.clips[0];
+  const inputPath = clip.localFilePath!;
+  const exportStartMs = performance.now();
+  const getElapsedSec = () => (performance.now() - exportStartMs) / 1000;
+
+  onProgress(2, 'Analisando vídeo original 4K no disco...', {
+    elapsedSec: getElapsedSec(),
+    etaSec: null,
+    diskStreaming: true,
+    nativeFfmpeg: true,
+  });
+
+  const probe = await bridge.probeVideoInfo(inputPath);
+  const srcW = probe?.width || clip.sourceWidth || 0;
+  const srcH = probe?.height || clip.sourceHeight || 0;
+  const srcFps = probe?.fps || 30;
+  const hasAudio = probe?.hasAudio ?? true;
+
+  const { dims, hudW, hudH, hudScale } = computeLightweightHudDimensions(state.aspectRatio);
+
+  let outW = dims.width;
+  let outH = dims.height;
+  let needsCoverCrop = true;
+
+  if (qualityMode === 'original' && srcW > 0 && srcH > 0) {
+    const srcRatio = srcW / srcH;
+    const dstRatio = dims.width / dims.height;
+    if (Math.abs(srcRatio - dstRatio) < 0.03) {
+      outW = Math.round(srcW / 2) * 2;
+      outH = Math.round(srcH / 2) * 2;
+      needsCoverCrop = false;
+    } else {
+      const scale = srcH >= 2160 ? 2 : srcH >= 1440 ? 1.5 : 1;
+      outW = Math.round((dims.width * scale) / 2) * 2;
+      outH = Math.round((dims.height * scale) / 2) * 2;
+      needsCoverCrop = true;
+    }
+  } else if (qualityMode === 'original') {
+    const scale = dims.id === '16:9' ? 2 : 1;
+    outW = dims.width * scale;
+    outH = dims.height * scale;
+    needsCoverCrop = false;
+  }
+
+  const is4K = outW >= 3840 || outH >= 2160;
+  const hudFps = 30;
+  const durationSec = Math.max(
+    0.5,
+    Math.min(MAX_VIDEO_EXPORT_SEC, Math.max(0.2, clip.trimEnd - clip.trimStart))
+  );
+  const totalFrames = Math.max(1, Math.ceil(durationSec * hudFps));
+
+  const useSoundtrack = Boolean(
+    state.soundtrack?.enabled &&
+      state.soundtrack.localFilePath &&
+      (state.soundtrack.volume ?? 0) > 0.005
+  );
+  const useClipAudio = hasAudio && clip.volume >= 0.01;
+  const audioActive = useSoundtrack || useClipAudio;
+  const audioCodecLabel = useSoundtrack
+    ? 'Áudio AAC Mix Ativo'
+    : useClipAudio && clip.volume >= 0.97
+    ? 'Áudio Original Intacto (Copy)'
+    : useClipAudio
+    ? 'Áudio AAC Ajustado'
+    : undefined;
+
+  const startRes = await bridge.startFfmpegExport({
+    inputPath,
+    outputPath,
+    trimStartSec: Math.max(0, clip.trimStart || 0),
+    durationSec,
+    hudWidth: hudW,
+    hudHeight: hudH,
+    hudFps,
+    outputWidth: outW,
+    outputHeight: outH,
+    needsCoverCrop,
+    sourceWidth: srcW,
+    sourceHeight: srcH,
+    clipVolume: clip.volume,
+    clipSpeed: clip.speed || 1,
+    hasAudio,
+    soundtrackPath: useSoundtrack ? state.soundtrack?.localFilePath : null,
+    soundtrackVolume: state.soundtrack?.volume ?? 0.65,
+    soundtrackOffsetSec: state.soundtrack?.offsetSec ?? 0,
+  });
+
+  if (!startRes.ok) {
+    throw new Error(startRes.error || 'Falha ao iniciar o motor FFmpeg nativo.');
+  }
+
+  const buildMeta = (
+    etaSec: number | null,
+    currentFrame?: number,
+    total?: number
+  ): VideoExportProgressMeta => ({
+    elapsedSec: getElapsedSec(),
+    etaSec,
+    diskStreaming: true,
+    is4K,
+    exportWidth: outW,
+    exportHeight: outH,
+    currentFrame,
+    totalFrames: total,
+    audioActive,
+    audioCodecLabel,
+    encoderLabel: startRes.encoderLabel,
+    nativeFfmpeg: true,
+  });
+
+  const hudCanvas = document.createElement('canvas');
+  hudCanvas.width = hudW;
+  hudCanvas.height = hudH;
+  const hudCtx = hudCanvas.getContext('2d', { willReadFrequently: true });
+  if (!hudCtx) {
+    await bridge.abortFfmpegExport();
+    throw new Error('Contexto 2D indisponível para gerar HUD transparente.');
+  }
+
+  let staticExportCache: StaticExportLayerCache | null = null;
+
+  try {
+    const cacheScale = Math.max(1, hudScale);
+    staticExportCache = createStaticExportLayerCache(state, logoEl, {
+      watermarkCanvas: watermarkEl,
+      sponsorCanvases,
+      exportScale: cacheScale,
+    });
+
+    const renderOpts: RenderFrameOptions = {
+      backgroundOverride: 'transparent',
+      watermarkCanvas: watermarkEl,
+      sponsorCanvases,
+      disableBgCache: true,
+      exportScale: cacheScale,
+      staticExportCache,
+    };
+
+    const loopStartMs = performance.now();
+
+    // Send 1 extra tail frame so overlay=shortest=1 never trims the final video frame
+    for (let i = 0; i <= totalFrames; i++) {
+      if (abortSignal?.aborted) {
+        await bridge.abortFfmpegExport();
+        throw new Error('Exportação cancelada.');
+      }
+
+      const tSec = Math.min(durationSec, i / hudFps);
+
+      hudCtx.setTransform(1, 0, 0, 1, 0, 0);
+      hudCtx.clearRect(0, 0, hudW, hudH);
+      hudCtx.setTransform(hudW / dims.width, 0, 0, hudH / dims.height, 0, 0);
+
+      renderStudioFrame(hudCtx, state, tSec, null, logoEl, renderOpts);
+
+      const imgData = hudCtx.getImageData(0, 0, hudW, hudH);
+      const bytes = new Uint8Array(
+        imgData.data.buffer,
+        imgData.data.byteOffset,
+        imgData.data.byteLength
+      );
+      const ok = await bridge.writeFfmpegFrame(bytes);
+      if (!ok) {
+        break;
+      }
+
+      if (i % 4 === 0 || i === totalFrames) {
+        const frac = Math.min(1, i / totalFrames);
+        const loopElapsed = (performance.now() - loopStartMs) / 1000;
+        const etaSec = frac > 0.01 ? Math.max(0, (loopElapsed / frac) * (1 - frac)) : null;
+        const pct = Math.max(4, Math.min(96, Math.round(4 + frac * 92)));
+        const resTag = is4K ? `4K Nativo · ${startRes.encoderLabel}` : `${outW}×${outH} · ${startRes.encoderLabel}`;
+
+        onProgress(
+          pct,
+          `Compondo HUD 1080p sobre vídeo original · Quadro ${Math.min(i + 1, totalFrames)}/${totalFrames} (${resTag})`,
+          buildMeta(etaSec, Math.min(i + 1, totalFrames), totalFrames)
+        );
+        await new Promise((r) => window.setTimeout(r, 0));
+      }
+    }
+
+    if (abortSignal?.aborted) {
+      await bridge.abortFfmpegExport();
+      throw new Error('Exportação cancelada.');
+    }
+
+    onProgress(
+      98,
+      `Finalizando arquivo MP4 (${startRes.encoderLabel})...`,
+      buildMeta(1, totalFrames, totalFrames)
+    );
+
+    const finishRes = await bridge.finishFfmpegExport();
+    if (!finishRes.ok) {
+      throw new Error(finishRes.error || 'FFmpeg falhou ao finalizar o MP4.');
+    }
+
+    onProgress(
+      100,
+      `MP4 salvo direto no disco (${startRes.encoderLabel})!`,
+      buildMeta(0, totalFrames, totalFrames)
+    );
+
+    return {
+      kind: 'video',
+      format: 'mp4',
+      mimeType: 'video/mp4',
+      filename: finishRes.outputPath || outputPath,
+      blob: new Blob([], { type: 'video/mp4' }),
+      previewUrl: '',
+      sizeBytes: finishRes.sizeBytes,
+      width: outW,
+      height: outH,
+      aspectRatio: dims.id,
+      fps: Math.round(srcFps || 30),
+      savedToDisk: true,
+    };
+  } catch (err) {
+    await bridge.abortFfmpegExport().catch(() => undefined);
+    throw err;
+  } finally {
+    staticExportCache?.dispose();
+    hudCtx.clearRect(0, 0, hudW, hudH);
+    hudCanvas.width = 0;
+    hudCanvas.height = 0;
+  }
+}
+
+/**
  * Deterministic Offline Frame-by-Frame MP4 Renderer (mp4-muxer + WebCodecs VideoEncoder & AudioEncoder).
- * Never uses video.play(), canvas.captureStream(), or MediaRecorder.
+ * In Electron Desktop with a local GoPro/video path, automatically routes through the native FFmpeg RGBA pipe + GPU hardware encoder.
  */
 export async function exportVerticalVideo(
   state: StudioState,
@@ -1129,16 +1439,33 @@ export async function exportVerticalVideo(
   watermarkEl: HTMLCanvasElement | HTMLImageElement | null = null,
   sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>,
   diskStream: DiskVideoStreamHandle | null = null,
-  qualityMode: VideoQualityMode = 'original'
+  qualityMode: VideoQualityMode = 'original',
+  electronOutputPath: string | null = null
 ): Promise<ExportedMediaAsset> {
+  if (document.fonts && document.fonts.ready) {
+    await document.fonts.ready;
+  }
+
+  if (electronOutputPath && canUseElectronFfmpegPipe(state)) {
+    const ffmpegAsset = await exportViaElectronFfmpegPipe(
+      state,
+      electronOutputPath,
+      logoEl,
+      onProgress,
+      abortSignal,
+      watermarkEl,
+      sponsorCanvases,
+      qualityMode
+    );
+    if (ffmpegAsset) {
+      return ffmpegAsset;
+    }
+  }
+
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     throw new Error(
       'Este navegador não suporta WebCodecs (VideoEncoder) para renderização MP4 quadro a quadro. Use Chrome ou Edge atualizado.'
     );
-  }
-
-  if (document.fonts && document.fonts.ready) {
-    await document.fonts.ready;
   }
 
   const exportStartMs = performance.now();
