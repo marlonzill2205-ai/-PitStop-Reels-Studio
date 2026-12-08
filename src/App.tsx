@@ -709,6 +709,8 @@ export default function App() {
     is4K?: boolean;
     exportWidth?: number;
     exportHeight?: number;
+    audioActive?: boolean;
+    audioCodecLabel?: string;
   }>({
     active: false,
     percent: 0,
@@ -717,6 +719,7 @@ export default function App() {
     etaSec: null,
     diskStreaming: false,
     is4K: false,
+    audioActive: false,
   });
   const exportAbortRef = useRef<AbortController | null>(null);
   const [readyMediaAsset, setReadyMediaAsset] = useState<ExportedMediaAsset | null>(null);
@@ -3245,6 +3248,7 @@ export default function App() {
       is4K: quality.is4K,
       exportWidth: quality.exportWidth,
       exportHeight: quality.exportHeight,
+      audioActive: false,
     });
 
     try {
@@ -3263,6 +3267,8 @@ export default function App() {
             is4K: meta?.is4K ?? quality.is4K,
             exportWidth: meta?.exportWidth ?? quality.exportWidth,
             exportHeight: meta?.exportHeight ?? quality.exportHeight,
+            audioActive: meta?.audioActive ?? false,
+            audioCodecLabel: meta?.audioCodecLabel,
           }),
         abort.signal,
         watermarkEl,
@@ -3278,6 +3284,7 @@ export default function App() {
         etaSec: null,
         diskStreaming: false,
         is4K: false,
+        audioActive: false,
       });
       openReadyMediaModal(asset);
     } catch (err) {
@@ -3289,6 +3296,7 @@ export default function App() {
         etaSec: null,
         diskStreaming: false,
         is4K: false,
+        audioActive: false,
       });
       if (!abort.signal.aborted) {
         showToast(err instanceof Error ? err.message : 'Falha na exportação de vídeo.', 'error');
@@ -4803,6 +4811,12 @@ export default function App() {
                 {exportProgress.is4K && (
                   <div className="mt-0.5 font-mono-tabular text-[10px] font-bold uppercase tracking-wider text-amber-400">
                     4K Original · {exportProgress.exportWidth || 3840}×{exportProgress.exportHeight || 2160} · 35 Mbps
+                  </div>
+                )}
+                {exportProgress.audioActive && (
+                  <div className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
+                    <Volume2 className="h-3 w-3 shrink-0" />
+                    <span>{exportProgress.audioCodecLabel || 'Áudio AAC Ativo'} (48 kHz Estéreo · 192 kbps)</span>
                   </div>
                 )}
                 {exportProgress.diskStreaming && (

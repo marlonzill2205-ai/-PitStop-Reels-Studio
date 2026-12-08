@@ -104,6 +104,33 @@ export function getCanvasDimensions(aspectRatio?: AspectRatioId): AspectRatioMet
   );
 }
 
+export type ExportLayerSurface = OffscreenCanvas | HTMLCanvasElement;
+
+export interface StaticExportLayerCache {
+  exportScale: number;
+  canvasW: number;
+  canvasH: number;
+  staticSceneCanvas: ExportLayerSurface | null;
+  bakedOverlayIds: Set<OverlayId>;
+  staticTopCanvas: ExportLayerSurface | null;
+  bakedTopOverlayIds: Set<OverlayId>;
+  bakedFreeTextIds: Set<string>;
+  bakedSponsorBar: boolean;
+  minimapBaseCanvas: ExportLayerSurface | null;
+  minimapProjectedActive: Array<{ x: number; y: number; distKm: number }> | null;
+  hudFooterBaseCanvas: ExportLayerSurface | null;
+  hudFooterMinimapProjected: Array<{ x: number; y: number; distKm: number }> | null;
+  hudFooterSepColor: string;
+  elevationBaseCanvas: ExportLayerSurface | null;
+  elevationCoords: Array<{ x: number; y: number }> | null;
+  elevationMinE: number;
+  elevationMaxE: number;
+  speedoBaseCanvas: ExportLayerSurface | null;
+  gForceBaseCanvas: ExportLayerSurface | null;
+  timeDeltaBaseCanvas: ExportLayerSurface | null;
+  dispose: () => void;
+}
+
 export interface RenderFrameOptions {
   backgroundOverride?: 'transparent' | '#00B140' | '#000000';
   mediaMap?: Map<string, HTMLImageElement | HTMLVideoElement>;
@@ -113,6 +140,13 @@ export interface RenderFrameOptions {
   disableBgCache?: boolean;
   previewMode?: boolean;
   exportScale?: number;
+  staticExportCache?: StaticExportLayerCache | null;
+  /** Internal filter used during one-time static layer baking */
+  _bakePass?: {
+    onlyOverlayIds?: Set<OverlayId>;
+    includeFreeTextIds?: Set<string>;
+    includeSponsorBar?: boolean;
+  };
 }
 
 let cachedMediaCanvas: HTMLCanvasElement | null = null;
@@ -1687,21 +1721,18 @@ function getElevationAtProgress(points: TrackPoint[], progress: number): number 
   return eleA + (eleB - eleA) * f;
 }
 
-function drawTrackTraceInBox(
+function drawTrackTraceStaticBase(
   ctx: CanvasRenderingContext2D,
   stage: RallyStage,
   state: StudioState,
-  progress: number,
   boxX: number,
   boxY: number,
   boxW: number,
   boxH: number,
   isCleanBg: boolean,
-  lineColor: string,
   lineThickness: number,
-  neonGlow: number,
   showOtherStages: boolean
-) {
+): Array<{ x: number; y: number; distKm: number }> {
   let minLat = Infinity;
   let maxLat = -Infinity;
   let minLon = Infinity;
@@ -1772,6 +1803,17 @@ function drawTrackTraceInBox(
   ctx.stroke();
   ctx.restore();
 
+  return projectedActive;
+}
+
+function drawTrackTraceDynamicHead(
+  ctx: CanvasRenderingContext2D,
+  projectedActive: Array<{ x: number; y: number; distKm: number }>,
+  progress: number,
+  lineColor: string,
+  lineThickness: number,
+  neonGlow: number
+) {
   const { slice, head } = getInterpolatedPointAtProgress(projectedActive, progress);
   if (slice.length >= 2) {
     ctx.save();
@@ -1811,6 +1853,43 @@ function drawTrackTraceInBox(
   ctx.arc(head.x, head.y, Math.max(5.5, lineThickness * 0.78), 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
+}
+
+function drawTrackTraceInBox(
+  ctx: CanvasRenderingContext2D,
+  stage: RallyStage,
+  state: StudioState,
+  progress: number,
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number,
+  isCleanBg: boolean,
+  lineColor: string,
+  lineThickness: number,
+  neonGlow: number,
+  showOtherStages: boolean
+) {
+  const projectedActive = drawTrackTraceStaticBase(
+    ctx,
+    stage,
+    state,
+    boxX,
+    boxY,
+    boxW,
+    boxH,
+    isCleanBg,
+    lineThickness,
+    showOtherStages
+  );
+  drawTrackTraceDynamicHead(
+    ctx,
+    projectedActive,
+    progress,
+    lineColor,
+    lineThickness,
+    neonGlow
+  );
 }
 
 function getFreeTextFontFamily(font: FreeTextFont): string {
@@ -2409,6 +2488,13 @@ export function renderStudioFrame(
     return [];
   }
 
+  const staticCache = options?.staticExportCache ?? null;
+  const bakePass = options?._bakePass;
+
+  if (staticCache?.staticSceneCanvas && !bakePass) {
+    ctx.drawImage(staticCache.staticSceneCanvas, 0, 0, canvasW, canvasH);
+  }
+
   const activeStage: RallyStage | undefined =
     state.stages.find((s) => s.id === state.activeStageId) || state.stages[0];
 
@@ -2454,6 +2540,15 @@ export function renderStudioFrame(
     drawFn: (w: number, h: number, anim: ElementAnimState) => void,
     opts?: { fullTextLen?: number; skipWipeClip?: boolean }
   ) => {
+    if (bakePass?.onlyOverlayIds && !bakePass.onlyOverlayIds.has(id)) return;
+    if (
+      !bakePass &&
+      staticCache &&
+      (staticCache.bakedOverlayIds.has(id) || staticCache.bakedTopOverlayIds.has(id))
+    ) {
+      return;
+    }
+
     const tr = state.overlays[id];
     if (!tr || !tr.visible) return;
     const anim = computeTimedElementAnimation(
@@ -2578,9 +2673,31 @@ export function renderStudioFrame(
     placeOverlay('minimap', 450, 450, (w, h) => {
       const cfg = state.minimap;
       const style = state.overlays.minimap.bgStyle;
+      const pad = 42;
+
+      if (
+        !bakePass &&
+        staticCache?.minimapBaseCanvas &&
+        staticCache.minimapProjectedActive
+      ) {
+        ctx.drawImage(staticCache.minimapBaseCanvas, 0, 0, w, h);
+        ctx.save();
+        roundRectPath(ctx, 10, 10, w - 20, h - 20, 20);
+        ctx.clip();
+        drawTrackTraceDynamicHead(
+          ctx,
+          staticCache.minimapProjectedActive,
+          mapProgress,
+          cfg.color,
+          cfg.thickness,
+          cfg.neonGlow
+        );
+        ctx.restore();
+        return;
+      }
+
       drawOverlaySurface(ctx, 0, 0, w, h, style, 28);
 
-      const pad = 42;
       ctx.save();
       roundRectPath(ctx, 10, 10, w - 20, h - 20, 20);
       ctx.clip();
@@ -3383,26 +3500,76 @@ export function renderStudioFrame(
   if (activeStage && activeStage.points.length >= 2) {
     placeOverlay('elevationChart', 940, 202, (w, h) => {
       const style = state.overlays.elevationChart.bgStyle;
-      drawOverlaySurface(ctx, 0, 0, w, h, style, 22);
-
       const pts = activeStage.points;
-      const eles = pts.map((p) => p.ele ?? 0);
-      const minE = Math.min(...eles);
-      const maxE = Math.max(...eles);
+      const chartX = 26;
+      const chartY = 60;
+      const chartW = w - 52;
+      const chartH = h - 80;
+
+      const useElevCache =
+        !bakePass &&
+        Boolean(staticCache?.elevationBaseCanvas && staticCache.elevationCoords);
+
+      let minE: number;
+      let maxE: number;
+      let coords: Array<{ x: number; y: number }>;
+
+      if (useElevCache && staticCache?.elevationBaseCanvas && staticCache.elevationCoords) {
+        ctx.drawImage(staticCache.elevationBaseCanvas, 0, 0, w, h);
+        minE = staticCache.elevationMinE;
+        maxE = staticCache.elevationMaxE;
+        coords = staticCache.elevationCoords;
+      } else {
+        drawOverlaySurface(ctx, 0, 0, w, h, style, 22);
+        const eles = pts.map((p) => p.ele ?? 0);
+        minE = Math.min(...eles);
+        maxE = Math.max(...eles);
+        const spanE = Math.max(maxE - minE, 10);
+        const totalDist = Math.max(pts[pts.length - 1].distKm, 0.001);
+
+        coords = pts.map((p) => {
+          const px = chartX + (p.distKm / totalDist) * chartW;
+          const normY = (p.ele ?? minE) - minE;
+          const py = chartY + chartH - (normY / spanE) * (chartH - 12) - 4;
+          return { x: px, y: py };
+        });
+
+        ctx.save();
+        applyCleanTextShadow(ctx, style);
+        ctx.font = `900 26px ${FONT_DISPLAY}`;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.textBaseline = 'top';
+        drawCrispText(ctx, 'PERFIL DE ALTIMETRIA', 26, 16, style, 3.5);
+        resetShadow(ctx);
+
+        ctx.beginPath();
+        ctx.moveTo(coords[0].x, chartY + chartH);
+        coords.forEach((c) => ctx.lineTo(c.x, c.y));
+        ctx.lineTo(coords[coords.length - 1].x, chartY + chartH);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+        ctx.fill();
+
+        ctx.beginPath();
+        coords.forEach((c, i) => {
+          if (i === 0) ctx.moveTo(c.x, c.y);
+          else ctx.lineTo(c.x, c.y);
+        });
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+
       const spanE = Math.max(maxE - minE, 10);
+      const curEle = getElevationAtProgress(pts, mapProgress);
 
       ctx.save();
       applyCleanTextShadow(ctx, style);
-
-      ctx.font = `900 26px ${FONT_DISPLAY}`;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.textBaseline = 'top';
-      drawCrispText(ctx, 'PERFIL DE ALTIMETRIA', 26, 16, style, 3.5);
-
-      const curEle = getElevationAtProgress(pts, mapProgress);
       ctx.font = `800 25px ${FONT_MONO}`;
       ctx.fillStyle = '#FACC15';
       ctx.textAlign = 'right';
+      ctx.textBaseline = 'top';
       drawCrispText(
         ctx,
         `${Math.round(curEle)}m · MÍN ${Math.round(minE)}m / MÁX ${Math.round(maxE)}m`,
@@ -3413,36 +3580,6 @@ export function renderStudioFrame(
       );
       ctx.textAlign = 'left';
       resetShadow(ctx);
-
-      const chartX = 26;
-      const chartY = 60;
-      const chartW = w - 52;
-      const chartH = h - 80;
-      const totalDist = Math.max(pts[pts.length - 1].distKm, 0.001);
-
-      const coords = pts.map((p) => {
-        const px = chartX + (p.distKm / totalDist) * chartW;
-        const normY = (p.ele ?? minE) - minE;
-        const py = chartY + chartH - (normY / spanE) * (chartH - 12) - 4;
-        return { x: px, y: py };
-      });
-
-      ctx.beginPath();
-      ctx.moveTo(coords[0].x, chartY + chartH);
-      coords.forEach((c) => ctx.lineTo(c.x, c.y));
-      ctx.lineTo(coords[coords.length - 1].x, chartY + chartH);
-      ctx.closePath();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
-      ctx.fill();
-
-      ctx.beginPath();
-      coords.forEach((c, i) => {
-        if (i === 0) ctx.moveTo(c.x, c.y);
-        else ctx.lineTo(c.x, c.y);
-      });
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
-      ctx.lineWidth = 2.5;
-      ctx.stroke();
 
       const activeX = chartX + mapProgress * chartW;
       ctx.save();
@@ -4178,73 +4315,87 @@ export function renderStudioFrame(
   placeOverlay('hudFooter', 980, 156, (w, h) => {
     const style = state.overlays.hudFooter.bgStyle;
     const crew = state.crewBadge;
-    drawOverlaySurface(ctx, 0, 0, w, h, style, 22);
-
-    ctx.save();
-    applyCleanTextShadow(ctx, style);
-
-    // 1. Left Crew Info: Car Plate + Driver / Co-Driver
-    const plateW = 64;
-    const plateH = 92;
-    drawDoorPlate(ctx, 18, (h - plateH) / 2, plateW, plateH, crew.carNumber || '00', 22, 10, 44);
-
-    const crewX = 18 + plateW + 16;
-    const crewMaxW = 290;
-    const driverFlag = crew.flag || 'none';
-    const hasFlag = driverFlag !== 'none';
-    if (hasFlag) {
-      drawMiniFlag(ctx, driverFlag, crewX, 30, 24, 16);
-    }
-    const nameStartX = hasFlag ? crewX + 32 : crewX;
-    ctx.font = `900 32px ${FONT_DISPLAY}`;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.textBaseline = 'top';
-    drawCrispText(
-      ctx,
-      truncateText(ctx, (crew.driver || 'PILOTO').toUpperCase(), crewMaxW - (nameStartX - crewX)),
-      nameStartX,
-      22,
-      style,
-      3.5
-    );
-
-    ctx.font = `800 24px ${FONT_DISPLAY}`;
-    ctx.fillStyle = '#E4E4E7';
-    drawCrispText(
-      ctx,
-      truncateText(ctx, (crew.coDriver || 'NAVEGADOR').toUpperCase(), crewMaxW),
-      crewX,
-      62,
-      style,
-      3.2
-    );
-
-    const subInfo = [crew.carModel?.trim(), crew.category?.trim()]
-      .filter(Boolean)
-      .join(' · ')
-      .toUpperCase();
-    ctx.font = `800 16px ${FONT_SANS}`;
-    ctx.fillStyle = '#FACC15';
-    drawCrispText(
-      ctx,
-      truncateText(ctx, subInfo || activeStage?.customName?.toUpperCase() || 'TELEMETRIA', crewMaxW),
-      crewX,
-      102,
-      style,
-      3
-    );
-
-    const sepColor = style === 'card' ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.42)';
-
-    // 2. Center Speedometer Readout
     const speedColX = 414;
-    ctx.fillStyle = sepColor;
-    ctx.fillRect(speedColX - 18, 22, 1.5, h - 44);
+    const timeColX = 636;
+    const mapSize = 124;
+    const mapX = w - mapSize - 18;
+    const mapY = (h - mapSize) / 2;
 
-    ctx.font = `800 13px ${FONT_SANS}`;
-    ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
-    drawCrispText(ctx, 'VELOCIDADE', speedColX, 22, style, 2.8);
+    const useHudFooterCache = !bakePass && Boolean(staticCache?.hudFooterBaseCanvas);
 
+    if (useHudFooterCache && staticCache?.hudFooterBaseCanvas) {
+      ctx.drawImage(staticCache.hudFooterBaseCanvas, 0, 0, w, h);
+      ctx.save();
+      applyCleanTextShadow(ctx, style);
+    } else {
+      drawOverlaySurface(ctx, 0, 0, w, h, style, 22);
+      ctx.save();
+      applyCleanTextShadow(ctx, style);
+
+      // 1. Left Crew Info: Car Plate + Driver / Co-Driver
+      const plateW = 64;
+      const plateH = 92;
+      drawDoorPlate(ctx, 18, (h - plateH) / 2, plateW, plateH, crew.carNumber || '00', 22, 10, 44);
+
+      const crewX = 18 + plateW + 16;
+      const crewMaxW = 290;
+      const driverFlag = crew.flag || 'none';
+      const hasFlag = driverFlag !== 'none';
+      if (hasFlag) {
+        drawMiniFlag(ctx, driverFlag, crewX, 30, 24, 16);
+      }
+      const nameStartX = hasFlag ? crewX + 32 : crewX;
+      ctx.font = `900 32px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textBaseline = 'top';
+      drawCrispText(
+        ctx,
+        truncateText(ctx, (crew.driver || 'PILOTO').toUpperCase(), crewMaxW - (nameStartX - crewX)),
+        nameStartX,
+        22,
+        style,
+        3.5
+      );
+
+      ctx.font = `800 24px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#E4E4E7';
+      drawCrispText(
+        ctx,
+        truncateText(ctx, (crew.coDriver || 'NAVEGADOR').toUpperCase(), crewMaxW),
+        crewX,
+        62,
+        style,
+        3.2
+      );
+
+      const subInfo = [crew.carModel?.trim(), crew.category?.trim()]
+        .filter(Boolean)
+        .join(' · ')
+        .toUpperCase();
+      ctx.font = `800 16px ${FONT_SANS}`;
+      ctx.fillStyle = '#FACC15';
+      drawCrispText(
+        ctx,
+        truncateText(ctx, subInfo || activeStage?.customName?.toUpperCase() || 'TELEMETRIA', crewMaxW),
+        crewX,
+        102,
+        style,
+        3
+      );
+
+      const sepColor = style === 'card' ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.42)';
+      ctx.fillStyle = sepColor;
+      ctx.fillRect(speedColX - 18, 22, 1.5, h - 44);
+      ctx.fillRect(timeColX - 18, 22, 1.5, h - 44);
+      ctx.fillRect(mapX - 16, 22, 1.5, h - 44);
+
+      ctx.font = `800 13px ${FONT_SANS}`;
+      ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
+      drawCrispText(ctx, 'VELOCIDADE', speedColX, 22, style, 2.8);
+      drawCrispText(ctx, 'DELTA', timeColX, 102, style, 2.8);
+    }
+
+    // 2. Center Speedometer Readout (Dynamic)
     const spdStr = String(Math.round(telemetrySample.speedKmh));
     ctx.font = `900 64px ${FONT_MONO}`;
     ctx.fillStyle = '#FFFFFF';
@@ -4268,11 +4419,7 @@ export function renderStudioFrame(
       2.8
     );
 
-    // 3. Tempo & Delta Column
-    const timeColX = 636;
-    ctx.fillStyle = sepColor;
-    ctx.fillRect(timeColX - 18, 22, 1.5, h - 44);
-
+    // 3. Tempo & Delta Column (Dynamic)
     ctx.font = `800 13px ${FONT_SANS}`;
     ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
     drawCrispText(
@@ -4294,63 +4441,64 @@ export function renderStudioFrame(
     const deltaStr = `${deltaSign}${deltaSec.toFixed(1)}s`;
     const deltaColor = deltaSec < -0.04 ? '#4ADE80' : deltaSec > 0.04 ? '#F87171' : '#FACC15';
 
-    ctx.font = `800 13px ${FONT_SANS}`;
-    ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
-    drawCrispText(ctx, 'DELTA', timeColX, 102, style, 2.8);
-
     ctx.font = `900 24px ${FONT_MONO}`;
     ctx.fillStyle = deltaColor;
     drawCrispText(ctx, deltaStr, timeColX + 58, 96, style, 3.5);
 
     // 4. Right Mini GPS Map
-    const mapSize = 124;
-    const mapX = w - mapSize - 18;
-    const mapY = (h - mapSize) / 2;
-    ctx.fillStyle = sepColor;
-    ctx.fillRect(mapX - 16, 22, 1.5, h - 44);
-
-    const minimapStage: RallyStage | undefined =
-      activeStage && activeStage.points.length >= 2
-        ? activeStage
-        : activeTelemTrack && activeTelemTrack.baseTrace.length >= 2
-        ? {
-            id: activeTelemTrack.id,
-            name: activeTelemTrack.name,
-            customName: activeTelemTrack.name,
-            description: `${activeTelemTrack.referenceDistanceKm.toFixed(1)} km`,
-            officialLengthLine: '',
-            scheduleLine: '',
-            isIgnoredByDefault: false,
-            distanceKm: activeTelemTrack.referenceDistanceKm,
-            points: activeTelemTrack.baseTrace.map((pt) => ({
-              lat: pt.lat,
-              lon: pt.lon,
-              ele: pt.altitudeM,
-              distKm: pt.distKm,
-            })),
-            minElevation: null,
-            maxElevation: null,
-            elevationGain: null,
-            elevationSource: 'fallback',
-          }
-        : undefined;
-
-    if (minimapStage) {
-      drawTrackTraceInBox(
+    if (useHudFooterCache && staticCache?.hudFooterMinimapProjected) {
+      drawTrackTraceDynamicHead(
         ctx,
-        minimapStage,
-        state,
+        staticCache.hudFooterMinimapProjected,
         mapProgress,
-        mapX + 6,
-        mapY + 6,
-        mapSize - 12,
-        mapSize - 12,
-        style === 'clean',
         state.minimap.color,
         Math.max(4, Math.min(7, state.minimap.thickness * 0.65)),
-        Math.max(8, state.minimap.neonGlow * 0.7),
-        false
+        Math.max(8, state.minimap.neonGlow * 0.7)
       );
+    } else {
+      const minimapStage: RallyStage | undefined =
+        activeStage && activeStage.points.length >= 2
+          ? activeStage
+          : activeTelemTrack && activeTelemTrack.baseTrace.length >= 2
+          ? {
+              id: activeTelemTrack.id,
+              name: activeTelemTrack.name,
+              customName: activeTelemTrack.name,
+              description: `${activeTelemTrack.referenceDistanceKm.toFixed(1)} km`,
+              officialLengthLine: '',
+              scheduleLine: '',
+              isIgnoredByDefault: false,
+              distanceKm: activeTelemTrack.referenceDistanceKm,
+              points: activeTelemTrack.baseTrace.map((pt) => ({
+                lat: pt.lat,
+                lon: pt.lon,
+                ele: pt.altitudeM,
+                distKm: pt.distKm,
+              })),
+              minElevation: null,
+              maxElevation: null,
+              elevationGain: null,
+              elevationSource: 'fallback',
+            }
+          : undefined;
+
+      if (minimapStage) {
+        drawTrackTraceInBox(
+          ctx,
+          minimapStage,
+          state,
+          mapProgress,
+          mapX + 6,
+          mapY + 6,
+          mapSize - 12,
+          mapSize - 12,
+          style === 'clean',
+          state.minimap.color,
+          Math.max(4, Math.min(7, state.minimap.thickness * 0.65)),
+          Math.max(8, state.minimap.neonGlow * 0.7),
+          false
+        );
+      }
     }
 
     ctx.restore();
@@ -4369,50 +4517,55 @@ export function renderStudioFrame(
     const spd = Math.max(0, telemetrySample.speedKmh);
     const ratio = clamp(spd / maxKmh, 0, 1);
 
+    const useSpeedoCache = !bakePass && Boolean(staticCache?.speedoBaseCanvas);
     ctx.save();
-    if (style === 'card') {
+    if (useSpeedoCache && staticCache?.speedoBaseCanvas) {
+      ctx.drawImage(staticCache.speedoBaseCanvas, 0, 0, w, h);
+    } else {
+      if (style === 'card') {
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+        ctx.shadowBlur = 24;
+        ctx.shadowOffsetY = 8;
+        ctx.beginPath();
+        ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(10, 10, 14, 0.82)';
+        ctx.fill();
+        resetShadow(ctx);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+        ctx.stroke();
+        ctx.restore();
+      }
+
       ctx.save();
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
-      ctx.shadowBlur = 24;
-      ctx.shadowOffsetY = 8;
-      ctx.beginPath();
-      ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(10, 10, 14, 0.82)';
-      ctx.fill();
       resetShadow(ctx);
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, startAngle, startAngle + sweepAngle);
+      ctx.strokeStyle = style === 'card' ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.34)';
+      ctx.lineWidth = 14;
+      ctx.lineCap = 'round';
       ctx.stroke();
+
+      for (let i = 0; i <= 9; i++) {
+        const ang = startAngle + (i / 9) * sweepAngle;
+        const rIn = ringR - 18;
+        const rOut = ringR - 10;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(ang) * rIn, cy + Math.sin(ang) * rIn);
+        ctx.lineTo(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut);
+        ctx.strokeStyle = i >= 7 ? 'rgba(239, 68, 68, 0.85)' : 'rgba(255, 255, 255, 0.45)';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
       ctx.restore();
     }
 
     applyCleanTextShadow(ctx, style);
 
-    // Base Track Ring
-    ctx.save();
-    resetShadow(ctx);
-    ctx.beginPath();
-    ctx.arc(cx, cy, ringR, startAngle, startAngle + sweepAngle);
-    ctx.strokeStyle = style === 'card' ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.34)';
-    ctx.lineWidth = 14;
-    ctx.lineCap = 'round';
-    ctx.stroke();
-
-    // Scale ticks around gauge
-    for (let i = 0; i <= 9; i++) {
-      const ang = startAngle + (i / 9) * sweepAngle;
-      const rIn = ringR - 18;
-      const rOut = ringR - 10;
-      ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(ang) * rIn, cy + Math.sin(ang) * rIn);
-      ctx.lineTo(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut);
-      ctx.strokeStyle = i >= 7 ? 'rgba(239, 68, 68, 0.85)' : 'rgba(255, 255, 255, 0.45)';
-      ctx.lineWidth = 2.5;
-      ctx.stroke();
-    }
-
     // Active Speed Arc
     if (ratio > 0.005) {
+      ctx.save();
       const endAng = startAngle + ratio * sweepAngle;
       const arcGrad = ctx.createLinearGradient(cx - ringR, cy + ringR, cx + ringR, cy - ringR);
       arcGrad.addColorStop(0, '#FACC15');
@@ -4429,15 +4582,14 @@ export function renderStudioFrame(
       ctx.stroke();
       resetShadow(ctx);
 
-      // Glowing Needle Dot
       const tipX = cx + Math.cos(endAng) * ringR;
       const tipY = cy + Math.sin(endAng) * ringR;
       ctx.fillStyle = '#FFFFFF';
       ctx.beginPath();
       ctx.arc(tipX, tipY, 7, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
     }
-    ctx.restore();
 
     // Center Digital Readout
     ctx.textAlign = 'center';
@@ -4446,9 +4598,11 @@ export function renderStudioFrame(
     ctx.fillStyle = '#FFFFFF';
     drawCrispText(ctx, String(Math.round(spd)), cx, cy - 6, style, 4.5);
 
-    ctx.font = `800 19px ${FONT_DISPLAY}`;
-    ctx.fillStyle = '#FACC15';
-    drawCrispText(ctx, 'KM/H', cx, cy + 40, style, 3.2);
+    if (!useSpeedoCache) {
+      ctx.font = `800 19px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#FACC15';
+      drawCrispText(ctx, 'KM/H', cx, cy + 40, style, 3.2);
+    }
 
     ctx.font = `800 16px ${FONT_MONO}`;
     ctx.fillStyle = '#CBD5E1';
@@ -4466,57 +4620,66 @@ export function renderStudioFrame(
     const plotR = 76;
     const maxG = 1.5;
 
+    const useGCache = !bakePass && Boolean(staticCache?.gForceBaseCanvas);
     ctx.save();
-    if (style === 'card') {
+    if (useGCache && staticCache?.gForceBaseCanvas) {
+      ctx.drawImage(staticCache.gForceBaseCanvas, 0, 0, w, h);
+    } else {
+      if (style === 'card') {
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+        ctx.shadowBlur = 24;
+        ctx.shadowOffsetY = 8;
+        roundRectPath(ctx, 4, 4, w - 8, h - 8, 28);
+        ctx.fillStyle = 'rgba(10, 10, 14, 0.82)';
+        ctx.fill();
+        resetShadow(ctx);
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+        ctx.stroke();
+        ctx.restore();
+      }
+
       ctx.save();
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
-      ctx.shadowBlur = 24;
-      ctx.shadowOffsetY = 8;
-      roundRectPath(ctx, 4, 4, w - 8, h - 8, 28);
-      ctx.fillStyle = 'rgba(10, 10, 14, 0.82)';
-      ctx.fill();
+      applyCleanTextShadow(ctx, style);
+      ctx.font = `900 16px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#E4E4E7';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      drawCrispText(ctx, 'FORÇA G', 18, 14, style, 3);
       resetShadow(ctx);
-      ctx.lineWidth = 1.8;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+
+      [0.33, 0.66, 1].forEach((mul, idx) => {
+        ctx.beginPath();
+        ctx.arc(cx, cy, plotR * mul, 0, Math.PI * 2);
+        ctx.strokeStyle =
+          idx === 2 ? 'rgba(255, 255, 255, 0.35)' : 'rgba(255, 255, 255, 0.16)';
+        ctx.lineWidth = idx === 2 ? 2 : 1.2;
+        ctx.stroke();
+      });
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(cx - plotR, cy);
+      ctx.lineTo(cx + plotR, cy);
+      ctx.moveTo(cx, cy - plotR);
+      ctx.lineTo(cx, cy + plotR);
       ctx.stroke();
       ctx.restore();
     }
 
     applyCleanTextShadow(ctx, style);
 
-    ctx.font = `900 16px ${FONT_DISPLAY}`;
-    ctx.fillStyle = '#E4E4E7';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    drawCrispText(ctx, 'FORÇA G', 18, 14, style, 3);
-
     ctx.font = `800 15px ${FONT_MONO}`;
     ctx.fillStyle = '#FACC15';
     ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
     drawCrispText(ctx, `${telemetrySample.gTotal.toFixed(2)}G`, w - 18, 14, style, 3);
 
-    // Concentric G rings & crosshairs
+    // Clamped 2D vector for Lateral & Longitudinal G
     ctx.save();
     resetShadow(ctx);
-    [0.33, 0.66, 1].forEach((mul, idx) => {
-      ctx.beginPath();
-      ctx.arc(cx, cy, plotR * mul, 0, Math.PI * 2);
-      ctx.strokeStyle =
-        idx === 2 ? 'rgba(255, 255, 255, 0.35)' : 'rgba(255, 255, 255, 0.16)';
-      ctx.lineWidth = idx === 2 ? 2 : 1.2;
-      ctx.stroke();
-    });
-
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.moveTo(cx - plotR, cy);
-    ctx.lineTo(cx + plotR, cy);
-    ctx.moveTo(cx, cy - plotR);
-    ctx.lineTo(cx, cy + plotR);
-    ctx.stroke();
-
-    // Clamped 2D vector for Lateral & Longitudinal G
     const normX = clamp(telemetrySample.gLat / maxG, -1, 1);
     const normY = clamp(-telemetrySample.gLon / maxG, -1, 1);
     const mag = Math.hypot(normX, normY);
@@ -4525,7 +4688,6 @@ export function renderStudioFrame(
     const ballX = cx + clampedX * plotR;
     const ballY = cy + clampedY * plotR;
 
-    // Vector line from center
     ctx.beginPath();
     ctx.moveTo(cx, cy);
     ctx.lineTo(ballX, ballY);
@@ -4533,7 +4695,6 @@ export function renderStudioFrame(
     ctx.lineWidth = 3.5;
     ctx.stroke();
 
-    // Glowing G-Ball
     const gHalo = ctx.createRadialGradient(ballX, ballY, 1, ballX, ballY, 20);
     gHalo.addColorStop(0, '#FFFFFF');
     gHalo.addColorStop(0.35, '#EF4444');
@@ -4549,7 +4710,6 @@ export function renderStudioFrame(
     ctx.fill();
     ctx.restore();
 
-    // Bottom numeric readout
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     ctx.font = `800 14px ${FONT_MONO}`;
@@ -4565,7 +4725,6 @@ export function renderStudioFrame(
       2.8
     );
 
-    // Unused outerR safeguard note: keep ring geometry consistent
     void outerR;
     ctx.restore();
   });
@@ -4573,13 +4732,30 @@ export function renderStudioFrame(
   // === OVERLAY 9F: TEMPO & DELTA ===
   placeOverlay('hudTimeDelta', 370, 126, (w, h) => {
     const style = state.overlays.hudTimeDelta.bgStyle;
-    drawOverlaySurface(ctx, 0, 0, w, h, style, 18);
+    const rightX = 248;
+    const useTimeDeltaCache = !bakePass && Boolean(staticCache?.timeDeltaBaseCanvas);
 
-    ctx.save();
-    applyCleanTextShadow(ctx, style);
+    if (useTimeDeltaCache && staticCache?.timeDeltaBaseCanvas) {
+      ctx.drawImage(staticCache.timeDeltaBaseCanvas, 0, 0, w, h);
+      ctx.save();
+      applyCleanTextShadow(ctx, style);
+    } else {
+      drawOverlaySurface(ctx, 0, 0, w, h, style, 18);
+      ctx.save();
+      applyCleanTextShadow(ctx, style);
 
-    ctx.fillStyle = '#DC2626';
-    ctx.fillRect(16, 18, 6, h - 36);
+      ctx.fillStyle = '#DC2626';
+      ctx.fillRect(16, 18, 6, h - 36);
+
+      const sepColor = style === 'card' ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.38)';
+      ctx.fillStyle = sepColor;
+      ctx.fillRect(rightX - 14, 20, 1.5, h - 40);
+
+      ctx.font = `800 13px ${FONT_SANS}`;
+      ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
+      ctx.textBaseline = 'top';
+      drawCrispText(ctx, 'DELTA', rightX, 20, style, 2.8);
+    }
 
     ctx.textBaseline = 'top';
     ctx.font = `800 14px ${FONT_SANS}`;
@@ -4597,16 +4773,6 @@ export function renderStudioFrame(
     ctx.font = `900 48px ${FONT_MONO}`;
     ctx.fillStyle = '#FFFFFF';
     drawCrispText(ctx, clockStr, 32, 42, style, 4);
-
-    // Right Delta block
-    const rightX = 248;
-    const sepColor = style === 'card' ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.38)';
-    ctx.fillStyle = sepColor;
-    ctx.fillRect(rightX - 14, 20, 1.5, h - 40);
-
-    ctx.font = `800 13px ${FONT_SANS}`;
-    ctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
-    drawCrispText(ctx, 'DELTA', rightX, 20, style, 2.8);
 
     const deltaSec = telemetrySample.deltaSec ?? 0;
     const deltaSign = deltaSec > 0.04 ? '+' : deltaSec < -0.04 ? '' : '±';
@@ -4647,6 +4813,8 @@ export function renderStudioFrame(
   // === FREE ANIMATED TEXTS (1 OR 2 LINES + CAPCUT ANIMATIONS + ALIGNMENT) ===
   for (const item of state.freeTexts) {
     if (!item.visible) continue;
+    if (bakePass && !bakePass.includeFreeTextIds?.has(item.id)) continue;
+    if (!bakePass && staticCache?.bakedFreeTextIds.has(item.id)) continue;
     const metrics = getFreeTextMetrics(ctx, item);
     const {
       baseW,
@@ -4849,7 +5017,15 @@ export function renderStudioFrame(
 
   // === SPONSOR BAR (ATÉ 5 LOGOS ALINHADAS NO RODAPÉ OU TOPO) ===
   const sponsorBar = state.sponsorBar;
-  if (sponsorBar?.enabled && sponsorBar.logos.length > 0 && options?.sponsorCanvases) {
+  const allowSponsorThisPass = bakePass
+    ? Boolean(bakePass.includeSponsorBar)
+    : !staticCache?.bakedSponsorBar;
+  if (
+    allowSponsorThisPass &&
+    sponsorBar?.enabled &&
+    sponsorBar.logos.length > 0 &&
+    options?.sponsorCanvases
+  ) {
     const items = sponsorBar.logos
       .slice(0, 5)
       .map((logo) => {
@@ -4926,8 +5102,588 @@ export function renderStudioFrame(
     }
   }
 
+  if (staticCache?.staticTopCanvas && !bakePass) {
+    ctx.drawImage(staticCache.staticTopCanvas, 0, 0, canvasW, canvasH);
+  }
+
   ctx.restore();
   return rects;
+}
+
+function createExportSurface(
+  pixelW: number,
+  pixelH: number
+): { surface: ExportLayerSurface; ctx: CanvasRenderingContext2D } | null {
+  const w = Math.max(1, Math.round(pixelW));
+  const h = Math.max(1, Math.round(pixelH));
+  if (typeof OffscreenCanvas !== 'undefined') {
+    try {
+      const off = new OffscreenCanvas(w, h);
+      const offCtx = off.getContext('2d');
+      if (offCtx) {
+        return { surface: off, ctx: offCtx as unknown as CanvasRenderingContext2D };
+      }
+    } catch {
+      // Fallback to HTMLCanvasElement below
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const el = document.createElement('canvas');
+    el.width = w;
+    el.height = h;
+    const c = el.getContext('2d');
+    if (c) return { surface: el, ctx: c };
+  }
+  return null;
+}
+
+function disposeExportSurface(surface: ExportLayerSurface | null) {
+  if (!surface) return;
+  surface.width = 0;
+  surface.height = 0;
+}
+
+/**
+ * Pre-renders all static export overlays, backgrounds, borders, logos, sponsors,
+ * and unlit track traces once onto OffscreenCanvas layers so 4K export frames
+ * only composite video + dynamic cursors/numbers.
+ */
+export function createStaticExportLayerCache(
+  state: StudioState,
+  logoEl: HTMLImageElement | null,
+  options: {
+    watermarkCanvas?: HTMLCanvasElement | HTMLImageElement | null;
+    sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>;
+    exportScale: number;
+  }
+): StaticExportLayerCache {
+  const dims = getCanvasDimensions(state.aspectRatio);
+  const canvasW = dims.width;
+  const canvasH = dims.height;
+  const exportScale = Math.max(1, options.exportScale || 1);
+  const duration = Math.max(getTotalTimelineDuration(state), 0.1);
+
+  const isStaticFullDuration = (tr: {
+    visible: boolean;
+    enterAnimation: EnterAnimationType;
+    loopAnimation: LoopAnimationType;
+    exitAnimation: ExitAnimationType;
+    startTime: number;
+    endTime: number | null;
+  } | undefined) =>
+    Boolean(
+      tr &&
+        tr.visible &&
+        tr.enterAnimation === 'none' &&
+        tr.loopAnimation === 'none' &&
+        tr.exitAnimation === 'none' &&
+        tr.startTime <= 0.001 &&
+        (tr.endTime === null || tr.endTime >= duration - 0.001)
+    );
+
+  // 1. Static bottom/middle fixed cards
+  const staticSceneCandidates: OverlayId[] = [
+    'eventHeader',
+    'crewBadge',
+    'podiumSeal',
+    'gpsLocation',
+    'stageSchedule',
+    'eventSummary',
+    'broadcastBar',
+  ];
+  const bakedOverlayIds = new Set<OverlayId>();
+  for (const id of staticSceneCandidates) {
+    if (isStaticFullDuration(state.overlays[id])) {
+      bakedOverlayIds.add(id);
+    }
+  }
+
+  let staticSceneCanvas: ExportLayerSurface | null = null;
+  if (bakedOverlayIds.size > 0) {
+    const surf = createExportSurface(canvasW * exportScale, canvasH * exportScale);
+    if (surf) {
+      surf.ctx.setTransform(exportScale, 0, 0, exportScale, 0, 0);
+      renderStudioFrame(surf.ctx, state, 0, null, logoEl, {
+        backgroundOverride: 'transparent',
+        watermarkCanvas: options.watermarkCanvas,
+        sponsorCanvases: options.sponsorCanvases,
+        disableBgCache: true,
+        exportScale,
+        _bakePass: { onlyOverlayIds: bakedOverlayIds },
+      });
+      staticSceneCanvas = surf.surface;
+    } else {
+      bakedOverlayIds.clear();
+    }
+  }
+
+  // 2. Static top layer (watermark + static free texts + sponsor bar)
+  const bakedTopOverlayIds = new Set<OverlayId>();
+  if (
+    state.eventWatermark?.enabled &&
+    options.watermarkCanvas &&
+    isStaticFullDuration(state.overlays.eventWatermark)
+  ) {
+    bakedTopOverlayIds.add('eventWatermark');
+  }
+
+  const bakedFreeTextIds = new Set<string>();
+  for (const ft of state.freeTexts) {
+    if (isStaticFullDuration(ft)) {
+      bakedFreeTextIds.add(ft.id);
+    }
+  }
+
+  let bakedSponsorBar = Boolean(
+    state.sponsorBar?.enabled &&
+      state.sponsorBar.logos.length > 0 &&
+      options.sponsorCanvases &&
+      options.sponsorCanvases.size > 0
+  );
+
+  let staticTopCanvas: ExportLayerSurface | null = null;
+  if (bakedTopOverlayIds.size > 0 || bakedFreeTextIds.size > 0 || bakedSponsorBar) {
+    const surf = createExportSurface(canvasW * exportScale, canvasH * exportScale);
+    if (surf) {
+      surf.ctx.setTransform(exportScale, 0, 0, exportScale, 0, 0);
+      renderStudioFrame(surf.ctx, state, 0, null, logoEl, {
+        backgroundOverride: 'transparent',
+        watermarkCanvas: options.watermarkCanvas,
+        sponsorCanvases: options.sponsorCanvases,
+        disableBgCache: true,
+        exportScale,
+        _bakePass: {
+          onlyOverlayIds: bakedTopOverlayIds,
+          includeFreeTextIds: bakedFreeTextIds,
+          includeSponsorBar: bakedSponsorBar,
+        },
+      });
+      staticTopCanvas = surf.surface;
+    } else {
+      bakedTopOverlayIds.clear();
+      bakedFreeTextIds.clear();
+      bakedSponsorBar = false;
+    }
+  }
+
+  const activeStage: RallyStage | undefined =
+    state.stages.find((s) => s.id === state.activeStageId) || state.stages[0];
+  const activeTelemTrack = resolveActiveTelemetryTrack(state.telemetrySync, activeStage?.id);
+
+  // 3. Minimap static base surface + unlit base track
+  let minimapBaseCanvas: ExportLayerSurface | null = null;
+  let minimapProjectedActive: Array<{ x: number; y: number; distKm: number }> | null = null;
+  if (state.overlays.minimap?.visible && activeStage && activeStage.points.length >= 2) {
+    const surf = createExportSurface(450 * exportScale, 450 * exportScale);
+    if (surf) {
+      const mctx = surf.ctx;
+      const cfg = state.minimap;
+      const style = state.overlays.minimap.bgStyle;
+      mctx.setTransform(exportScale, 0, 0, exportScale, 0, 0);
+      drawOverlaySurface(mctx, 0, 0, 450, 450, style, 28);
+      mctx.save();
+      roundRectPath(mctx, 10, 10, 430, 430, 20);
+      mctx.clip();
+      minimapProjectedActive = drawTrackTraceStaticBase(
+        mctx,
+        activeStage,
+        state,
+        42,
+        42,
+        450 - 84,
+        450 - 84,
+        style === 'clean',
+        cfg.thickness,
+        cfg.showOtherStages
+      );
+      mctx.restore();
+      minimapBaseCanvas = surf.surface;
+    }
+  }
+
+  // 4. HUD Footer static base (surface + crew plate/names/model + dividers + labels + unlit minimap)
+  let hudFooterBaseCanvas: ExportLayerSurface | null = null;
+  let hudFooterMinimapProjected: Array<{ x: number; y: number; distKm: number }> | null = null;
+  const hudFooterStyle = state.overlays.hudFooter?.bgStyle || 'card';
+  const hudFooterSepColor =
+    hudFooterStyle === 'card' ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.42)';
+
+  if (state.overlays.hudFooter?.visible) {
+    const surf = createExportSurface(980 * exportScale, 156 * exportScale);
+    if (surf) {
+      const fctx = surf.ctx;
+      const w = 980;
+      const h = 156;
+      const crew = state.crewBadge;
+      fctx.setTransform(exportScale, 0, 0, exportScale, 0, 0);
+      drawOverlaySurface(fctx, 0, 0, w, h, hudFooterStyle, 22);
+
+      fctx.save();
+      applyCleanTextShadow(fctx, hudFooterStyle);
+      const plateW = 64;
+      const plateH = 92;
+      drawDoorPlate(fctx, 18, (h - plateH) / 2, plateW, plateH, crew.carNumber || '00', 22, 10, 44);
+
+      const crewX = 18 + plateW + 16;
+      const crewMaxW = 290;
+      const driverFlag = crew.flag || 'none';
+      const hasFlag = driverFlag !== 'none';
+      if (hasFlag) {
+        drawMiniFlag(fctx, driverFlag, crewX, 30, 24, 16);
+      }
+      const nameStartX = hasFlag ? crewX + 32 : crewX;
+      fctx.font = `900 32px ${FONT_DISPLAY}`;
+      fctx.fillStyle = '#FFFFFF';
+      fctx.textBaseline = 'top';
+      drawCrispText(
+        fctx,
+        truncateText(fctx, (crew.driver || 'PILOTO').toUpperCase(), crewMaxW - (nameStartX - crewX)),
+        nameStartX,
+        22,
+        hudFooterStyle,
+        3.5
+      );
+
+      fctx.font = `800 24px ${FONT_DISPLAY}`;
+      fctx.fillStyle = '#E4E4E7';
+      drawCrispText(
+        fctx,
+        truncateText(fctx, (crew.coDriver || 'NAVEGADOR').toUpperCase(), crewMaxW),
+        crewX,
+        62,
+        hudFooterStyle,
+        3.2
+      );
+
+      const subInfo = [crew.carModel?.trim(), crew.category?.trim()]
+        .filter(Boolean)
+        .join(' · ')
+        .toUpperCase();
+      fctx.font = `800 16px ${FONT_SANS}`;
+      fctx.fillStyle = '#FACC15';
+      drawCrispText(
+        fctx,
+        truncateText(fctx, subInfo || activeStage?.customName?.toUpperCase() || 'TELEMETRIA', crewMaxW),
+        crewX,
+        102,
+        hudFooterStyle,
+        3
+      );
+
+      const speedColX = 414;
+      const timeColX = 636;
+      const mapSize = 124;
+      const mapX = w - mapSize - 18;
+      const mapY = (h - mapSize) / 2;
+
+      fctx.fillStyle = hudFooterSepColor;
+      fctx.fillRect(speedColX - 18, 22, 1.5, h - 44);
+      fctx.fillRect(timeColX - 18, 22, 1.5, h - 44);
+      fctx.fillRect(mapX - 16, 22, 1.5, h - 44);
+
+      fctx.font = `800 13px ${FONT_SANS}`;
+      fctx.fillStyle = hudFooterStyle === 'card' ? '#A1A1AA' : '#E4E4E7';
+      drawCrispText(fctx, 'VELOCIDADE', speedColX, 22, hudFooterStyle, 2.8);
+      drawCrispText(fctx, 'DELTA', timeColX, 102, hudFooterStyle, 2.8);
+
+      const minimapStage: RallyStage | undefined =
+        activeStage && activeStage.points.length >= 2
+          ? activeStage
+          : activeTelemTrack && activeTelemTrack.baseTrace.length >= 2
+          ? {
+              id: activeTelemTrack.id,
+              name: activeTelemTrack.name,
+              customName: activeTelemTrack.name,
+              description: `${activeTelemTrack.referenceDistanceKm.toFixed(1)} km`,
+              officialLengthLine: '',
+              scheduleLine: '',
+              isIgnoredByDefault: false,
+              distanceKm: activeTelemTrack.referenceDistanceKm,
+              points: activeTelemTrack.baseTrace.map((pt) => ({
+                lat: pt.lat,
+                lon: pt.lon,
+                ele: pt.altitudeM,
+                distKm: pt.distKm,
+              })),
+              minElevation: null,
+              maxElevation: null,
+              elevationGain: null,
+              elevationSource: 'fallback',
+            }
+          : undefined;
+
+      if (minimapStage) {
+        hudFooterMinimapProjected = drawTrackTraceStaticBase(
+          fctx,
+          minimapStage,
+          state,
+          mapX + 6,
+          mapY + 6,
+          mapSize - 12,
+          mapSize - 12,
+          hudFooterStyle === 'clean',
+          Math.max(4, Math.min(7, state.minimap.thickness * 0.65)),
+          false
+        );
+      }
+      fctx.restore();
+      hudFooterBaseCanvas = surf.surface;
+    }
+  }
+
+  // 5. Elevation Chart static base
+  let elevationBaseCanvas: ExportLayerSurface | null = null;
+  let elevationCoords: Array<{ x: number; y: number }> | null = null;
+  let elevationMinE = 0;
+  let elevationMaxE = 0;
+
+  if (state.overlays.elevationChart?.visible && activeStage && activeStage.points.length >= 2) {
+    const surf = createExportSurface(940 * exportScale, 202 * exportScale);
+    if (surf) {
+      const ectx = surf.ctx;
+      const w = 940;
+      const h = 202;
+      const style = state.overlays.elevationChart.bgStyle;
+      ectx.setTransform(exportScale, 0, 0, exportScale, 0, 0);
+      drawOverlaySurface(ectx, 0, 0, w, h, style, 22);
+
+      const pts = activeStage.points;
+      const eles = pts.map((p) => p.ele ?? 0);
+      elevationMinE = Math.min(...eles);
+      elevationMaxE = Math.max(...eles);
+      const spanE = Math.max(elevationMaxE - elevationMinE, 10);
+      const chartX = 26;
+      const chartY = 60;
+      const chartW = w - 52;
+      const chartH = h - 80;
+      const totalDist = Math.max(pts[pts.length - 1].distKm, 0.001);
+
+      elevationCoords = pts.map((p) => {
+        const px = chartX + (p.distKm / totalDist) * chartW;
+        const normY = (p.ele ?? elevationMinE) - elevationMinE;
+        const py = chartY + chartH - (normY / spanE) * (chartH - 12) - 4;
+        return { x: px, y: py };
+      });
+
+      ectx.save();
+      applyCleanTextShadow(ectx, style);
+      ectx.font = `900 26px ${FONT_DISPLAY}`;
+      ectx.fillStyle = '#FFFFFF';
+      ectx.textBaseline = 'top';
+      drawCrispText(ectx, 'PERFIL DE ALTIMETRIA', 26, 16, style, 3.5);
+      resetShadow(ectx);
+
+      ectx.beginPath();
+      ectx.moveTo(elevationCoords[0].x, chartY + chartH);
+      elevationCoords.forEach((c) => ectx.lineTo(c.x, c.y));
+      ectx.lineTo(elevationCoords[elevationCoords.length - 1].x, chartY + chartH);
+      ectx.closePath();
+      ectx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+      ectx.fill();
+
+      ectx.beginPath();
+      elevationCoords.forEach((c, i) => {
+        if (i === 0) ectx.moveTo(c.x, c.y);
+        else ectx.lineTo(c.x, c.y);
+      });
+      ectx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+      ectx.lineWidth = 2.5;
+      ectx.stroke();
+      ectx.restore();
+
+      elevationBaseCanvas = surf.surface;
+    }
+  }
+
+  // 6. Speedometer static base
+  let speedoBaseCanvas: ExportLayerSurface | null = null;
+  if (state.overlays.hudSpeedometer?.visible) {
+    const surf = createExportSurface(270 * exportScale, 270 * exportScale);
+    if (surf) {
+      const sctx = surf.ctx;
+      const style = state.overlays.hudSpeedometer.bgStyle;
+      const cx = 135;
+      const cy = 135;
+      const outerR = 126;
+      const ringR = 104;
+      const startAngle = Math.PI * 0.75;
+      const sweepAngle = Math.PI * 1.5;
+
+      sctx.setTransform(exportScale, 0, 0, exportScale, 0, 0);
+      if (style === 'card') {
+        sctx.save();
+        sctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+        sctx.shadowBlur = 24;
+        sctx.shadowOffsetY = 8;
+        sctx.beginPath();
+        sctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+        sctx.fillStyle = 'rgba(10, 10, 14, 0.82)';
+        sctx.fill();
+        resetShadow(sctx);
+        sctx.lineWidth = 2;
+        sctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+        sctx.stroke();
+        sctx.restore();
+      }
+
+      sctx.save();
+      sctx.beginPath();
+      sctx.arc(cx, cy, ringR, startAngle, startAngle + sweepAngle);
+      sctx.strokeStyle = style === 'card' ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.34)';
+      sctx.lineWidth = 14;
+      sctx.lineCap = 'round';
+      sctx.stroke();
+
+      for (let i = 0; i <= 9; i++) {
+        const ang = startAngle + (i / 9) * sweepAngle;
+        const rIn = ringR - 18;
+        const rOut = ringR - 10;
+        sctx.beginPath();
+        sctx.moveTo(cx + Math.cos(ang) * rIn, cy + Math.sin(ang) * rIn);
+        sctx.lineTo(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut);
+        sctx.strokeStyle = i >= 7 ? 'rgba(239, 68, 68, 0.85)' : 'rgba(255, 255, 255, 0.45)';
+        sctx.lineWidth = 2.5;
+        sctx.stroke();
+      }
+
+      applyCleanTextShadow(sctx, style);
+      sctx.textAlign = 'center';
+      sctx.textBaseline = 'middle';
+      sctx.font = `800 19px ${FONT_DISPLAY}`;
+      sctx.fillStyle = '#FACC15';
+      drawCrispText(sctx, 'KM/H', cx, cy + 40, style, 3.2);
+      sctx.restore();
+
+      speedoBaseCanvas = surf.surface;
+    }
+  }
+
+  // 7. G-Force meter static base
+  let gForceBaseCanvas: ExportLayerSurface | null = null;
+  if (state.overlays.hudGForce?.visible) {
+    const surf = createExportSurface(250 * exportScale, 250 * exportScale);
+    if (surf) {
+      const gctx = surf.ctx;
+      const w = 250;
+      const h = 250;
+      const cx = w / 2;
+      const cy = h / 2 - 6;
+      const plotR = 76;
+      const style = state.overlays.hudGForce.bgStyle;
+
+      gctx.setTransform(exportScale, 0, 0, exportScale, 0, 0);
+      if (style === 'card') {
+        gctx.save();
+        gctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+        gctx.shadowBlur = 24;
+        gctx.shadowOffsetY = 8;
+        roundRectPath(gctx, 4, 4, w - 8, h - 8, 28);
+        gctx.fillStyle = 'rgba(10, 10, 14, 0.82)';
+        gctx.fill();
+        resetShadow(gctx);
+        gctx.lineWidth = 1.8;
+        gctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+        gctx.stroke();
+        gctx.restore();
+      }
+
+      gctx.save();
+      applyCleanTextShadow(gctx, style);
+      gctx.font = `900 16px ${FONT_DISPLAY}`;
+      gctx.fillStyle = '#E4E4E7';
+      gctx.textAlign = 'left';
+      gctx.textBaseline = 'top';
+      drawCrispText(gctx, 'FORÇA G', 18, 14, style, 3);
+      resetShadow(gctx);
+
+      [0.33, 0.66, 1].forEach((mul, idx) => {
+        gctx.beginPath();
+        gctx.arc(cx, cy, plotR * mul, 0, Math.PI * 2);
+        gctx.strokeStyle =
+          idx === 2 ? 'rgba(255, 255, 255, 0.35)' : 'rgba(255, 255, 255, 0.16)';
+        gctx.lineWidth = idx === 2 ? 2 : 1.2;
+        gctx.stroke();
+      });
+
+      gctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      gctx.lineWidth = 1.2;
+      gctx.beginPath();
+      gctx.moveTo(cx - plotR, cy);
+      gctx.lineTo(cx + plotR, cy);
+      gctx.moveTo(cx, cy - plotR);
+      gctx.lineTo(cx, cy + plotR);
+      gctx.stroke();
+      gctx.restore();
+
+      gForceBaseCanvas = surf.surface;
+    }
+  }
+
+  // 8. Time & Delta static base
+  let timeDeltaBaseCanvas: ExportLayerSurface | null = null;
+  if (state.overlays.hudTimeDelta?.visible) {
+    const surf = createExportSurface(370 * exportScale, 126 * exportScale);
+    if (surf) {
+      const tdctx = surf.ctx;
+      const w = 370;
+      const h = 126;
+      const rightX = 248;
+      const style = state.overlays.hudTimeDelta.bgStyle;
+      tdctx.setTransform(exportScale, 0, 0, exportScale, 0, 0);
+      drawOverlaySurface(tdctx, 0, 0, w, h, style, 18);
+
+      tdctx.save();
+      applyCleanTextShadow(tdctx, style);
+      tdctx.fillStyle = '#DC2626';
+      tdctx.fillRect(16, 18, 6, h - 36);
+
+      const sepColor = style === 'card' ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.38)';
+      tdctx.fillStyle = sepColor;
+      tdctx.fillRect(rightX - 14, 20, 1.5, h - 40);
+
+      tdctx.font = `800 13px ${FONT_SANS}`;
+      tdctx.fillStyle = style === 'card' ? '#A1A1AA' : '#E4E4E7';
+      tdctx.textBaseline = 'top';
+      drawCrispText(tdctx, 'DELTA', rightX, 20, style, 2.8);
+      tdctx.restore();
+
+      timeDeltaBaseCanvas = surf.surface;
+    }
+  }
+
+  return {
+    exportScale,
+    canvasW,
+    canvasH,
+    staticSceneCanvas,
+    bakedOverlayIds,
+    staticTopCanvas,
+    bakedTopOverlayIds,
+    bakedFreeTextIds,
+    bakedSponsorBar,
+    minimapBaseCanvas,
+    minimapProjectedActive,
+    hudFooterBaseCanvas,
+    hudFooterMinimapProjected,
+    hudFooterSepColor,
+    elevationBaseCanvas,
+    elevationCoords,
+    elevationMinE,
+    elevationMaxE,
+    speedoBaseCanvas,
+    gForceBaseCanvas,
+    timeDeltaBaseCanvas,
+    dispose: () => {
+      disposeExportSurface(staticSceneCanvas);
+      disposeExportSurface(staticTopCanvas);
+      disposeExportSurface(minimapBaseCanvas);
+      disposeExportSurface(hudFooterBaseCanvas);
+      disposeExportSurface(elevationBaseCanvas);
+      disposeExportSurface(speedoBaseCanvas);
+      disposeExportSurface(gForceBaseCanvas);
+      disposeExportSurface(timeDeltaBaseCanvas);
+    },
+  };
 }
 
 export function getOverlayBaseSize(

@@ -7,9 +7,11 @@ import type {
   TimelineClip,
 } from '../types/studio';
 import {
+  createStaticExportLayerCache,
   getCanvasDimensions,
   renderStudioFrame,
   type RenderFrameOptions,
+  type StaticExportLayerCache,
 } from './canvasRenderer';
 import { getClipSegments, getTotalTimelineDuration, resolveClipAtTime } from './timeline';
 
@@ -40,6 +42,8 @@ export interface VideoExportProgressMeta {
   exportHeight?: number;
   currentFrame?: number;
   totalFrames?: number;
+  audioActive?: boolean;
+  audioCodecLabel?: string;
 }
 
 export interface DiskVideoStreamHandle {
@@ -59,8 +63,17 @@ interface SaveFilePickerFn {
   }): Promise<FileSystemFileHandle>;
 }
 
+interface MediaStreamTrackProcessorLike {
+  new (init: { track: MediaStreamTrack }): {
+    readable: ReadableStream<AudioData>;
+  };
+}
+
 const MAX_VIDEO_EXPORT_SEC = 1800; // 30 minutes
 const DEFAULT_AUDIO_SAMPLE_RATE = 48000;
+const DEFAULT_AUDIO_CHANNELS = 2;
+const DEFAULT_AUDIO_BITRATE = 192_000;
+const MAX_ARRAYBUFFER_DECODE_BYTES = 750 * 1024 * 1024; // 750 MB safety threshold before streaming video audio fallback
 
 export function buildExportVideoFilename(
   state: StudioState,
@@ -446,12 +459,13 @@ function seekVideoElement(
 interface OfflineVideoEncoderSpec {
   codec: string;
   muxerCodec: 'avc' | 'vp9';
+  hardwareAcceleration: 'prefer-hardware' | 'no-preference';
 }
 
 /**
- * Picks supported WebCodecs configuration using hardwareAcceleration: 'no-preference'
- * starting with universal H.264/AVC ('avc1.640033' / 'avc1.4d0032') for MP4 compatibility,
- * with VP9 fallback if the environment doesn't expose 4K AVC encoding.
+ * Picks supported WebCodecs configuration prioritizing GPU hardware acceleration
+ * ('prefer-hardware', throughput mode for NVENC/QuickSync/AMF) with automatic
+ * 'no-preference' fallback, starting with H.264/AVC for universal MP4 playback.
  */
 async function pickOfflineEncoderSpecs(
   width: number,
@@ -462,7 +476,7 @@ async function pickOfflineEncoderSpecs(
   if (typeof VideoEncoder === 'undefined') return [];
 
   const highRes = width * height > 2_500_000;
-  const candidates: OfflineVideoEncoderSpec[] = highRes
+  const codecCandidates: Array<{ codec: string; muxerCodec: 'avc' | 'vp9' }> = highRes
     ? [
         { codec: 'avc1.640033', muxerCodec: 'avc' }, // H.264 High Level 5.1 (4K)
         { codec: 'avc1.4d0033', muxerCodec: 'avc' }, // H.264 Main Level 5.1
@@ -485,21 +499,33 @@ async function pickOfflineEncoderSpecs(
       ];
 
   const supported: OfflineVideoEncoderSpec[] = [];
-  for (const spec of candidates) {
-    try {
-      const check = await VideoEncoder.isConfigSupported({
-        codec: spec.codec,
-        width,
-        height,
-        bitrate,
-        framerate,
-        hardwareAcceleration: 'no-preference',
-      });
-      if (check.supported) {
-        supported.push(spec);
+  const hwModes: Array<'prefer-hardware' | 'no-preference'> = [
+    'prefer-hardware',
+    'no-preference',
+  ];
+
+  for (const hw of hwModes) {
+    for (const cand of codecCandidates) {
+      try {
+        const check = await VideoEncoder.isConfigSupported({
+          codec: cand.codec,
+          width,
+          height,
+          bitrate,
+          framerate,
+          hardwareAcceleration: hw,
+          latencyMode: 'quality',
+        });
+        if (check.supported) {
+          supported.push({
+            codec: cand.codec,
+            muxerCodec: cand.muxerCodec,
+            hardwareAcceleration: hw,
+          });
+        }
+      } catch {
+        // try next candidate
       }
-    } catch {
-      // try next candidate
     }
   }
   return supported;
@@ -593,11 +619,227 @@ async function preloadClipMediaElements(
   };
 }
 
+/**
+ * Fallback audio extraction for huge 4K GoPro files where decodeAudioData fails or exceeds RAM:
+ * captures audio stream from a hidden <video> element via captureStream().getAudioTracks()
+ * and MediaStreamTrackProcessor, returning an AudioBuffer ready for OfflineAudioContext resampling.
+ */
+async function captureVideoAudioViaTrackProcessor(
+  src: string,
+  trimStartSec: number,
+  trimEndSec: number,
+  abortSignal?: AbortSignal
+): Promise<AudioBuffer | null> {
+  const ProcessorCtor = (
+    window as unknown as { MediaStreamTrackProcessor?: MediaStreamTrackProcessorLike }
+  ).MediaStreamTrackProcessor;
+  if (typeof ProcessorCtor !== 'function') return null;
+
+  const vid = document.createElement('video') as HTMLVideoElement & {
+    captureStream?: () => MediaStream;
+    mozCaptureStream?: () => MediaStream;
+  };
+  vid.crossOrigin = 'anonymous';
+  vid.playsInline = true;
+  vid.muted = false;
+  vid.volume = 1;
+  vid.preload = 'auto';
+
+  let audioCtx: AudioContext | null = null;
+  let reader: ReadableStreamDefaultReader<AudioData> | null = null;
+  let audioTrack: MediaStreamTrack | null = null;
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      if (abortSignal?.aborted) {
+        reject(new Error('Exportação cancelada.'));
+        return;
+      }
+      const onLoaded = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = () => {
+        cleanup();
+        reject(new Error('Falha ao abrir vídeo para captura de áudio.'));
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new Error('Exportação cancelada.'));
+      };
+      const cleanup = () => {
+        vid.removeEventListener('loadeddata', onLoaded);
+        vid.removeEventListener('canplay', onLoaded);
+        vid.removeEventListener('error', onError);
+        abortSignal?.removeEventListener('abort', onAbort);
+      };
+      vid.addEventListener('loadeddata', onLoaded, { once: true });
+      vid.addEventListener('canplay', onLoaded, { once: true });
+      vid.addEventListener('error', onError, { once: true });
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+      vid.src = src;
+      window.setTimeout(() => {
+        cleanup();
+        resolve();
+      }, 10000);
+    });
+
+    const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : trimEndSec;
+    const safeStart = Math.max(0, Math.min(trimStartSec, Math.max(0, dur - 0.1)));
+    const safeEnd = Math.max(safeStart + 0.1, Math.min(trimEndSec, dur));
+    const spanSec = Math.max(0.1, safeEnd - safeStart);
+
+    if (safeStart > 0.05) {
+      await seekVideoElement(vid, safeStart, abortSignal);
+    }
+
+    // Route through silent MediaStreamAudioDestinationNode if available so speakers stay silent,
+    // or use vid.captureStream().getAudioTracks() directly.
+    const rawStream =
+      typeof vid.captureStream === 'function'
+        ? vid.captureStream()
+        : typeof vid.mozCaptureStream === 'function'
+        ? vid.mozCaptureStream()
+        : null;
+
+    try {
+      await vid.play();
+    } catch {
+      return null;
+    }
+
+    // Allow browser a brief moment to populate audio tracks on stream after play() starts
+    audioTrack = rawStream?.getAudioTracks()[0] || null;
+    if (!audioTrack && rawStream) {
+      await new Promise((r) => window.setTimeout(r, 80));
+      audioTrack = rawStream.getAudioTracks()[0] || null;
+    }
+
+    if (!audioTrack) {
+      try {
+        audioCtx = new AudioContext({ sampleRate: DEFAULT_AUDIO_SAMPLE_RATE });
+        const source = audioCtx.createMediaElementSource(vid);
+        const dest = audioCtx.createMediaStreamDestination();
+        source.connect(dest);
+        audioTrack = dest.stream.getAudioTracks()[0] || null;
+      } catch {
+        audioTrack = null;
+      }
+    }
+
+    if (!audioTrack) return null;
+
+    const processor = new ProcessorCtor({ track: audioTrack });
+    reader = processor.readable.getReader();
+
+    const chunksL: Float32Array[] = [];
+    const chunksR: Float32Array[] = [];
+    let capturedSampleRate = DEFAULT_AUDIO_SAMPLE_RATE;
+    let totalCapturedFrames = 0;
+
+    const readDeadlineMs = performance.now() + spanSec * 1000 + 2500;
+
+    while (!abortSignal?.aborted && performance.now() < readDeadlineMs) {
+      if (vid.ended || vid.currentTime >= safeEnd - 0.02) {
+        break;
+      }
+      const { value, done } = await Promise.race([
+        reader.read(),
+        new Promise<{ value: undefined; done: boolean }>((resolve) =>
+          window.setTimeout(() => resolve({ value: undefined, done: true }), 450)
+        ),
+      ]);
+      if (done || !value) break;
+
+      try {
+        capturedSampleRate = value.sampleRate || DEFAULT_AUDIO_SAMPLE_RATE;
+        const nFrames = value.numberOfFrames;
+        const nCh = Math.max(1, value.numberOfChannels);
+        const left = new Float32Array(nFrames);
+        const right = new Float32Array(nFrames);
+
+        if (value.format === 'f32-planar' || value.format === 's16-planar' || value.format === 's32-planar') {
+          value.copyTo(left, { planeIndex: 0, format: 'f32-planar' });
+          if (nCh >= 2) {
+            value.copyTo(right, { planeIndex: 1, format: 'f32-planar' });
+          } else {
+            right.set(left);
+          }
+        } else {
+          const interleaved = new Float32Array(nFrames * nCh);
+          value.copyTo(interleaved, { planeIndex: 0, format: 'f32' });
+          for (let f = 0; f < nFrames; f++) {
+            const lVal = interleaved[f * nCh];
+            const rVal = nCh >= 2 ? interleaved[f * nCh + 1] : lVal;
+            left[f] = lVal;
+            right[f] = rVal;
+          }
+        }
+
+        chunksL.push(left);
+        chunksR.push(right);
+        totalCapturedFrames += nFrames;
+      } finally {
+        value.close();
+      }
+    }
+
+    if (totalCapturedFrames <= 0) return null;
+
+    const outCtx = new OfflineAudioContext(
+      DEFAULT_AUDIO_CHANNELS,
+      totalCapturedFrames,
+      capturedSampleRate
+    );
+    const rawBuf = outCtx.createBuffer(
+      DEFAULT_AUDIO_CHANNELS,
+      totalCapturedFrames,
+      capturedSampleRate
+    );
+    const outL = rawBuf.getChannelData(0);
+    const outR = rawBuf.getChannelData(1);
+
+    let writePos = 0;
+    for (let i = 0; i < chunksL.length; i++) {
+      outL.set(chunksL[i], writePos);
+      outR.set(chunksR[i], writePos);
+      writePos += chunksL[i].length;
+    }
+
+    return rawBuf;
+  } catch (err) {
+    if (abortSignal?.aborted) throw err;
+    return null;
+  } finally {
+    if (reader) {
+      await reader.cancel().catch(() => undefined);
+    }
+    if (audioTrack) {
+      try {
+        audioTrack.stop();
+      } catch {
+        // ignore
+      }
+    }
+    vid.pause();
+    vid.removeAttribute('src');
+    vid.load();
+    if (audioCtx) {
+      await audioCtx.close().catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Extracts and mixes all audio tracks, strictly resampling via OfflineAudioContext(2, N, 48000)
+ * to guarantee exact 48000 Hz Stereo output compatible with MP4 AAC ('mp4a.40.2').
+ */
 async function extractMultiClipAudioBuffer(
   clips: TimelineClip[],
   totalDurationSec: number,
   soundtrack?: SoundtrackConfig,
-  secondarySplit?: SplitMediaConfig | null
+  secondarySplit?: SplitMediaConfig | null,
+  abortSignal?: AbortSignal
 ): Promise<AudioBuffer | null> {
   const segments = getClipSegments(clips);
   const videoSegs = segments.filter(
@@ -616,27 +858,46 @@ async function extractMultiClipAudioBuffer(
     return null;
   }
 
-  const decodedBySrc = new Map<string, AudioBuffer | null>();
+  const decodedBySrc = new Map<string, { buffer: AudioBuffer; trimAdjusted: boolean } | null>();
   let soundtrackBuffer: AudioBuffer | null = null;
   let secondaryBuffer: AudioBuffer | null = null;
   let tempCtx: AudioContext | null = null;
 
   const decodeAudioFromUrl = async (src: string, ctx: AudioContext): Promise<AudioBuffer | null> => {
     const res = await fetch(src);
-    const raw = await res.arrayBuffer();
+    const blob = await res.blob();
+    if (blob.size > MAX_ARRAYBUFFER_DECODE_BYTES) {
+      return null; // Trigger MediaStreamTrackProcessor fallback without exhausting RAM
+    }
+    const raw = await blob.arrayBuffer();
     return await ctx.decodeAudioData(raw);
   };
 
   try {
     tempCtx = new AudioContext({ sampleRate: DEFAULT_AUDIO_SAMPLE_RATE });
     for (const seg of videoSegs) {
+      if (abortSignal?.aborted) throw new Error('Exportação cancelada.');
       if (decodedBySrc.has(seg.clip.src)) continue;
+
+      let decoded: AudioBuffer | null = null;
+      let trimAdjusted = false;
       try {
-        const decoded = await decodeAudioFromUrl(seg.clip.src, tempCtx);
-        decodedBySrc.set(seg.clip.src, decoded);
+        decoded = await decodeAudioFromUrl(seg.clip.src, tempCtx);
       } catch {
-        decodedBySrc.set(seg.clip.src, null);
+        decoded = null;
       }
+
+      if (!decoded) {
+        decoded = await captureVideoAudioViaTrackProcessor(
+          seg.clip.src,
+          seg.clip.trimStart,
+          seg.clip.trimEnd,
+          abortSignal
+        );
+        trimAdjusted = Boolean(decoded);
+      }
+
+      decodedBySrc.set(seg.clip.src, decoded ? { buffer: decoded, trimAdjusted } : null);
     }
 
     if (hasSecondaryAudio && secondarySplit?.src) {
@@ -644,6 +905,14 @@ async function extractMultiClipAudioBuffer(
         secondaryBuffer = await decodeAudioFromUrl(secondarySplit.src, tempCtx);
       } catch {
         secondaryBuffer = null;
+      }
+      if (!secondaryBuffer) {
+        secondaryBuffer = await captureVideoAudioViaTrackProcessor(
+          secondarySplit.src,
+          0,
+          totalDurationSec,
+          abortSignal
+        );
       }
     }
 
@@ -666,14 +935,16 @@ async function extractMultiClipAudioBuffer(
     Boolean(secondaryBuffer);
   if (!hasAnyDecoded) return null;
 
+  // Resample & mix strictly to 48000 Hz Stereo via OfflineAudioContext
   const sampleRate = DEFAULT_AUDIO_SAMPLE_RATE;
   const totalSamples = Math.max(1, Math.ceil(totalDurationSec * sampleRate));
-  const offline = new OfflineAudioContext(2, totalSamples, sampleRate);
+  const offline = new OfflineAudioContext(DEFAULT_AUDIO_CHANNELS, totalSamples, sampleRate);
 
   for (const seg of videoSegs) {
-    const decoded = decodedBySrc.get(seg.clip.src);
-    if (!decoded) continue;
+    const entry = decodedBySrc.get(seg.clip.src);
+    if (!entry) continue;
 
+    const { buffer: decoded, trimAdjusted } = entry;
     const srcNode = offline.createBufferSource();
     srcNode.buffer = decoded;
     srcNode.playbackRate.setValueAtTime(seg.clip.speed || 1, seg.startSec);
@@ -684,18 +955,22 @@ async function extractMultiClipAudioBuffer(
     srcNode.connect(gain);
     gain.connect(offline.destination);
 
-    const trimOffset = Math.max(
-      0,
-      Math.min(seg.clip.trimStart, Math.max(0, decoded.duration - 0.05))
-    );
-    const sourceSpan = Math.max(
-      0.05,
-      Math.min(seg.clip.trimEnd - trimOffset, decoded.duration - trimOffset)
-    );
-    srcNode.start(seg.startSec, trimOffset, sourceSpan);
+    if (trimAdjusted) {
+      const span = Math.max(0.05, Math.min(seg.durationSec * (seg.clip.speed || 1), decoded.duration));
+      srcNode.start(seg.startSec, 0, span);
+    } else {
+      const trimOffset = Math.max(
+        0,
+        Math.min(seg.clip.trimStart, Math.max(0, decoded.duration - 0.05))
+      );
+      const sourceSpan = Math.max(
+        0.05,
+        Math.min(seg.clip.trimEnd - trimOffset, decoded.duration - trimOffset)
+      );
+      srcNode.start(seg.startSec, trimOffset, sourceSpan);
+    }
   }
 
-  // Release per-clip decoded buffers immediately before offline mix render
   decodedBySrc.clear();
 
   if (secondaryBuffer && secondarySplit) {
@@ -733,9 +1008,9 @@ async function extractMultiClipAudioBuffer(
 }
 
 async function pickSupportedMuxerAudioCodec(
-  sampleRate: number,
-  numberOfChannels: number,
-  bitrate: number
+  sampleRate = DEFAULT_AUDIO_SAMPLE_RATE,
+  numberOfChannels = DEFAULT_AUDIO_CHANNELS,
+  bitrate = DEFAULT_AUDIO_BITRATE
 ): Promise<{ webCodec: 'mp4a.40.2' | 'opus'; muxerCodec: 'aac' | 'opus' } | null> {
   if (typeof AudioEncoder === 'undefined') return null;
   const candidates: Array<{ webCodec: 'mp4a.40.2' | 'opus'; muxerCodec: 'aac' | 'opus' }> = [
@@ -763,13 +1038,13 @@ async function encodeAudioBufferToMuxer(
   audioBuffer: AudioBuffer,
   muxer: Muxer<ArrayBufferTarget | StreamTarget>,
   codec: 'mp4a.40.2' | 'opus',
-  bitrate = 192_000,
+  bitrate = DEFAULT_AUDIO_BITRATE,
   abortSignal?: AbortSignal
 ): Promise<boolean> {
   if (typeof AudioEncoder === 'undefined') return false;
   try {
-    const sampleRate = audioBuffer.sampleRate;
-    const numberOfChannels = Math.min(2, audioBuffer.numberOfChannels);
+    const sampleRate = DEFAULT_AUDIO_SAMPLE_RATE;
+    const numberOfChannels = DEFAULT_AUDIO_CHANNELS;
     const support = await AudioEncoder.isConfigSupported({
       codec,
       sampleRate,
@@ -794,7 +1069,7 @@ async function encodeAudioBufferToMuxer(
     });
 
     const totalFrames = audioBuffer.length;
-    const chunkSize = codec === 'opus' ? 960 : 4096;
+    const chunkSize = codec === 'opus' ? 960 : 1024; // 1024 frames = standard AAC-LC frame
 
     for (let offset = 0; offset < totalFrames; offset += chunkSize) {
       if (abortSignal?.aborted) {
@@ -807,7 +1082,8 @@ async function encodeAudioBufferToMuxer(
       const planar = new Float32Array(frames * numberOfChannels);
 
       for (let ch = 0; ch < numberOfChannels; ch++) {
-        const chData = audioBuffer.getChannelData(ch);
+        const srcCh = Math.min(ch, Math.max(0, audioBuffer.numberOfChannels - 1));
+        const chData = audioBuffer.getChannelData(srcCh);
         const destOffset = ch * frames;
         planar.set(chData.subarray(offset, offset + frames), destOffset);
       }
@@ -913,24 +1189,11 @@ export async function exportVerticalVideo(
     exportHeight,
     targetFps,
     videoBitsPerSecond,
-    audioBitsPerSecond,
     is4K,
   } = quality;
+  const audioBitsPerSecond = DEFAULT_AUDIO_BITRATE;
 
-  const buildMeta = (
-    etaSec: number | null,
-    currentFrame?: number,
-    totalFrames?: number
-  ): VideoExportProgressMeta => ({
-    elapsedSec: getElapsedSec(),
-    etaSec,
-    diskStreaming: Boolean(diskStream),
-    is4K,
-    exportWidth,
-    exportHeight,
-    currentFrame,
-    totalFrames,
-  });
+  let staticExportCache: StaticExportLayerCache | null = null;
 
   try {
     const encoderSpecs = await pickOfflineEncoderSpecs(
@@ -948,7 +1211,7 @@ export async function exportVerticalVideo(
     const totalFrames = Math.max(1, Math.floor(durationSec * targetFps));
     const frameDurationUs = Math.round(1_000_000 / targetFps);
 
-    // 1. Extract and mix original audio track via OfflineAudioContext / decodeAudioData
+    // 1. Extract and mix original audio track strictly at 48000 Hz Stereo (AAC 192 kbps)
     let multiAudioBuffer: AudioBuffer | null = null;
     let audioCodecChoice: {
       webCodec: 'mp4a.40.2' | 'opus';
@@ -956,28 +1219,68 @@ export async function exportVerticalVideo(
     } | null = null;
 
     if (typeof AudioEncoder !== 'undefined') {
-      onProgress(4, 'Extraindo e sincronizando áudio original (AAC 192 kbps)...', buildMeta(null, 0, totalFrames));
-      multiAudioBuffer = await extractMultiClipAudioBuffer(
-        isTransparentMode ? [] : state.clips,
-        durationSec,
-        state.soundtrack,
-        activeSecondarySplit
+      onProgress(4, 'Extraindo e reamostrando áudio 48000 Hz Estéreo (AAC)...', {
+        elapsedSec: getElapsedSec(),
+        etaSec: null,
+        diskStreaming: Boolean(diskStream),
+        is4K,
+        exportWidth,
+        exportHeight,
+        currentFrame: 0,
+        totalFrames,
+      });
+
+      audioCodecChoice = await pickSupportedMuxerAudioCodec(
+        DEFAULT_AUDIO_SAMPLE_RATE,
+        DEFAULT_AUDIO_CHANNELS,
+        audioBitsPerSecond
       );
 
-      if (multiAudioBuffer) {
-        audioCodecChoice = await pickSupportedMuxerAudioCodec(
-          multiAudioBuffer.sampleRate,
-          Math.min(2, multiAudioBuffer.numberOfChannels),
-          audioBitsPerSecond
+      if (audioCodecChoice) {
+        multiAudioBuffer = await extractMultiClipAudioBuffer(
+          isTransparentMode ? [] : state.clips,
+          durationSec,
+          state.soundtrack,
+          activeSecondarySplit,
+          abortSignal
         );
       }
     }
 
     const includeAudio = Boolean(multiAudioBuffer && audioCodecChoice);
+    const audioCodecLabel = includeAudio
+      ? audioCodecChoice?.muxerCodec === 'aac'
+        ? 'Áudio AAC Ativo'
+        : 'Áudio Opus Ativo'
+      : undefined;
+
+    const buildMeta = (
+      etaSec: number | null,
+      currentFrame?: number,
+      total?: number
+    ): VideoExportProgressMeta => ({
+      elapsedSec: getElapsedSec(),
+      etaSec,
+      diskStreaming: Boolean(diskStream),
+      is4K,
+      exportWidth,
+      exportHeight,
+      currentFrame,
+      totalFrames: total,
+      audioActive: includeAudio,
+      audioCodecLabel,
+    });
+
     const audioWeight = includeAudio ? 8 : 0;
     const videoWeight = 98 - audioWeight;
 
-    // Select best working encoder spec (avc1 first for universal MP4, vp9 fallback if avc1 configure/encode fails)
+    // Pre-render all static overlays/backgrounds/tracks once onto OffscreenCanvas layers
+    staticExportCache = createStaticExportLayerCache(state, logoEl, {
+      watermarkCanvas: watermarkEl,
+      sponsorCanvases,
+      exportScale,
+    });
+
     let finalMp4Blob: Blob | null = null;
     let finalBytesWritten = 0;
     let chosenSpec: OfflineVideoEncoderSpec = encoderSpecs[0];
@@ -991,9 +1294,6 @@ export async function exportVerticalVideo(
       let bytesWritten = 0;
       let writeErr: Error | null = null;
       let writeQueue: Promise<void> = Promise.resolve();
-
-      // Only retry next codec if zero bytes have been committed to disk yet
-      const canRetrySpec = bytesWritten === 0 && specIdx < encoderSpecs.length - 1;
 
       try {
         const target = diskStream
@@ -1024,12 +1324,12 @@ export async function exportVerticalVideo(
             height: exportHeight,
             frameRate: targetFps,
           },
-          ...(includeAudio && multiAudioBuffer && audioCodecChoice
+          ...(includeAudio && audioCodecChoice
             ? {
                 audio: {
                   codec: audioCodecChoice.muxerCodec,
-                  sampleRate: multiAudioBuffer.sampleRate,
-                  numberOfChannels: Math.min(2, multiAudioBuffer.numberOfChannels),
+                  sampleRate: DEFAULT_AUDIO_SAMPLE_RATE,
+                  numberOfChannels: DEFAULT_AUDIO_CHANNELS,
                 },
               }
             : {}),
@@ -1058,7 +1358,8 @@ export async function exportVerticalVideo(
           height: exportHeight,
           bitrate: videoBitsPerSecond,
           framerate: targetFps,
-          hardwareAcceleration: 'no-preference',
+          hardwareAcceleration: spec.hardwareAcceleration,
+          latencyMode: 'quality',
         });
 
         const renderOpts: RenderFrameOptions = {
@@ -1068,11 +1369,12 @@ export async function exportVerticalVideo(
           sponsorCanvases,
           disableBgCache: true,
           exportScale,
+          staticExportCache,
         };
 
         const renderLoopStartMs = performance.now();
 
-        // 2. Deterministic Frame-by-Frame Offline Render Loop
+        // 2. Deterministic Frame-by-Frame Offline Render Loop (GPU queue <= 16)
         for (let i = 0; i < totalFrames; i++) {
           if (abortSignal?.aborted) {
             throw new Error('Exportação cancelada.');
@@ -1084,8 +1386,8 @@ export async function exportVerticalVideo(
             throw writeErr;
           }
 
-          // Backpressure guard: ensure encoder queue stays <= 5 before advancing
-          await waitForEncoderDrain(videoEncoder, 5, abortSignal, () => encoderErr);
+          // Parallel GPU pipeline: allow up to 16 frames queued concurrently on NVENC/QuickSync/AMF
+          await waitForEncoderDrain(videoEncoder, 16, abortSignal, () => encoderErr);
 
           const tSec = i / targetFps;
 
@@ -1121,7 +1423,7 @@ export async function exportVerticalVideo(
             }
           }
 
-          // Draw exact frame i onto offscreen canvas with telemetry synced at exact tSec
+          // Composite video frame + cached static layers + dynamic telemetry numbers/cursors
           renderStudioFrame(ctx, state, tSec, null, logoEl, renderOpts);
 
           const vf = new VideoFrame(offscreen, {
@@ -1136,8 +1438,7 @@ export async function exportVerticalVideo(
             vf.close();
           }
 
-          // Backpressure after queuing frame
-          await waitForEncoderDrain(videoEncoder, 5, abortSignal, () => encoderErr);
+          await waitForEncoderDrain(videoEncoder, 16, abortSignal, () => encoderErr);
 
           // Periodically sync pending disk writes so 4K multi-minute exports stay flat in RAM
           if (diskStream && i > 0 && i % 120 === 0) {
@@ -1158,7 +1459,6 @@ export async function exportVerticalVideo(
               `Renderizando Quadro ${i + 1} de ${totalFrames} (${pct}%) · ${resTag}`,
               buildMeta(etaSec, i + 1, totalFrames)
             );
-            // Yield cleanly to browser UI so Cancel stays instant
             await new Promise((r) => window.setTimeout(r, 0));
           }
         }
@@ -1167,11 +1467,11 @@ export async function exportVerticalVideo(
         videoEncoder.close();
         videoEncoder = null;
 
-        // 3. Encode synchronized AAC audio track (192 kbps) into same Mp4Muxer
+        // 3. Encode synchronized 48000 Hz Stereo AAC audio track (192 kbps) into same Mp4Muxer
         if (includeAudio && multiAudioBuffer && audioCodecChoice) {
           onProgress(
             Math.max(videoWeight, 90),
-            `Codificando áudio sincronizado (${audioCodecChoice.muxerCodec.toUpperCase()} 192 kbps)...`,
+            `Codificando áudio sincronizado (${audioCodecChoice.muxerCodec.toUpperCase()} 48 kHz · 192 kbps)...`,
             buildMeta(2, totalFrames, totalFrames)
           );
           await encodeAudioBufferToMuxer(
@@ -1207,6 +1507,7 @@ export async function exportVerticalVideo(
             // ignore
           }
         }
+        const canRetrySpec = bytesWritten === 0 && specIdx < encoderSpecs.length - 1;
         if (abortSignal?.aborted || !canRetrySpec) {
           if (diskStream) {
             await diskStream.abort();
@@ -1269,6 +1570,7 @@ export async function exportVerticalVideo(
       fps: targetFps,
     };
   } finally {
+    staticExportCache?.dispose();
     preloaded.dispose();
   }
 }

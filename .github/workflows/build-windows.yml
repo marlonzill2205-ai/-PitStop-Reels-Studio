@@ -1,0 +1,32 @@
+name: Build Windows Desktop (.exe)
+
+on:
+  push:
+    branches: [ main, master, principal ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Instalar dependências
+        run: npm install --legacy-peer-deps
+
+      - name: Compilar Web + Executável Windows (.exe)
+        run: npm run electron:build
+
+      - name: Disponibilizar Executável Windows (.exe)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PitStop-Reels-Studio-Windows
+          path: release/PitStop-Reels-Studio-Windows.exe
+          if-no-files-found: error
