@@ -847,7 +847,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
                     </div>
                   </div>
                 </>
-              ) : (
+              ) : dims.id === '4:5' || dims.id === '1:1' ? (
                 <div className="relative flex-1 m-[4.5%] rounded-xl border border-dashed border-amber-400/70 bg-amber-500/[0.04] p-2.5 flex flex-col justify-between">
                   <div className="flex items-center justify-between gap-2">
                     <span className="rounded bg-black/70 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
@@ -861,7 +861,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
                     Carrossel / Feed Instagram (sem corte nas bordas)
                   </span>
                 </div>
-              )}
+              ) : null}
             </div>
           )}
 

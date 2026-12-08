@@ -83,6 +83,18 @@ export const ASPECT_RATIO_OPTIONS: AspectRatioMeta[] = [
     previewH: 540,
     cssAspect: '1 / 1',
   },
+  {
+    id: '16:9',
+    label: 'Widescreen / YouTube 4K',
+    shortLabel: '16:9',
+    description: '1920×1080 / 4K 3840×2160',
+    width: 1920,
+    height: 1080,
+    previewScale: 0.5,
+    previewW: 960,
+    previewH: 540,
+    cssAspect: '16 / 9',
+  },
 ];
 
 export function getCanvasDimensions(aspectRatio?: AspectRatioId): AspectRatioMeta {
@@ -5020,6 +5032,44 @@ function clampSingleTransformToCanvas(
   };
 }
 
+const WIDESCREEN_16_9_LAYOUT: Record<
+  OverlayId,
+  { x: number; y: number; scale: number }
+> = {
+  eventHeader: { x: 0.5, y: 0.085, scale: 0.82 },
+  minimap: { x: 0.895, y: 0.22, scale: 0.7 },
+  stageStats: { x: 0.175, y: 0.285, scale: 0.78 },
+  crewBadge: { x: 0.155, y: 0.56, scale: 0.8 },
+  podiumSeal: { x: 0.915, y: 0.55, scale: 0.82 },
+  elevationChart: { x: 0.5, y: 0.885, scale: 0.82 },
+  gpsLocation: { x: 0.17, y: 0.115, scale: 0.78 },
+  stageSchedule: { x: 0.5, y: 0.48, scale: 0.74 },
+  stageIntro: { x: 0.5, y: 0.48, scale: 0.76 },
+  broadcastBar: { x: 0.5, y: 0.895, scale: 0.9 },
+  interviewHeadline: { x: 0.5, y: 0.835, scale: 0.84 },
+  eventWatermark: { x: 0.92, y: 0.13, scale: 0.74 },
+  eventSummary: { x: 0.5, y: 0.48, scale: 0.76 },
+  hudFooter: { x: 0.5, y: 0.9, scale: 0.9 },
+  hudSpeedometer: { x: 0.085, y: 0.855, scale: 0.78 },
+  hudGForce: { x: 0.915, y: 0.855, scale: 0.78 },
+  hudTimeDelta: { x: 0.5, y: 0.11, scale: 0.84 },
+};
+
+const PORTRAIT_DEFAULT_POSITIONS: Partial<Record<OverlayId, { x: number; y: number }>> = {
+  eventHeader: { x: 0.5, y: 0.095 },
+  minimap: { x: 0.74, y: 0.31 },
+  stageStats: { x: 0.32, y: 0.59 },
+  crewBadge: { x: 0.35, y: 0.735 },
+  podiumSeal: { x: 0.83, y: 0.735 },
+  elevationChart: { x: 0.5, y: 0.875 },
+  gpsLocation: { x: 0.42, y: 0.22 },
+  broadcastBar: { x: 0.5, y: 0.88 },
+  hudFooter: { x: 0.5, y: 0.875 },
+  hudSpeedometer: { x: 0.22, y: 0.72 },
+  hudGForce: { x: 0.78, y: 0.72 },
+  hudTimeDelta: { x: 0.5, y: 0.22 },
+};
+
 export function clampStudioElementsToAspectRatio(
   prev: StudioState,
   targetRatio: AspectRatioId
@@ -5028,8 +5078,11 @@ export function clampStudioElementsToAspectRatio(
   const nextDim = getCanvasDimensions(targetRatio);
   const nextStateBase: StudioState = { ...prev, aspectRatio: targetRatio };
 
+  const enteringWidescreen = prevDim.id !== '16:9' && nextDim.id === '16:9';
+  const leavingWidescreen = prevDim.id === '16:9' && nextDim.id !== '16:9';
+
   const heightScaleRatio = nextDim.height / prevDim.height;
-  // Slightly soften large card scales when jumping between 9:16 and 1:1 / 4:5
+  // Slightly soften large card scales when jumping between 9:16, 4:5, 1:1 and 16:9
   const gentleScaleAdjust =
     prevDim.id === '9:16' && nextDim.id === '1:1'
       ? 0.86
@@ -5043,41 +5096,64 @@ export function clampStudioElementsToAspectRatio(
       ? 0.93
       : prevDim.id === '1:1' && nextDim.id === '4:5'
       ? 1.07
+      : leavingWidescreen
+      ? 1.2
       : 1;
 
   const nextOverlays = { ...prev.overlays };
   (Object.keys(prev.overlays) as OverlayId[]).forEach((id) => {
     const tr = prev.overlays[id];
     const { baseW, baseH } = getOverlayBaseSize(id, nextStateBase);
-    const adjustedScale = clamp(
+
+    let targetX = tr.x;
+    let targetY = tr.y;
+    let adjustedScale = clamp(
       Number((tr.scale * gentleScaleAdjust).toFixed(2)),
-      0.6,
+      0.55,
       1.6
     );
-    // Keep top-edge & bottom-edge proportional padding feeling balanced
-    let targetY = tr.y;
-    if (heightScaleRatio < 1) {
-      if (tr.y < 0.22) {
-        targetY = Math.max(0.08, tr.y * 1.15);
-      } else if (tr.y > 0.78) {
-        targetY = Math.min(0.92, 1 - (1 - tr.y) * 1.15);
+
+    if (enteringWidescreen) {
+      const preset169 = WIDESCREEN_16_9_LAYOUT[id];
+      targetX = preset169.x;
+      targetY = preset169.y;
+      adjustedScale = preset169.scale;
+    } else if (leavingWidescreen) {
+      const portraitFallback = PORTRAIT_DEFAULT_POSITIONS[id];
+      if (portraitFallback) {
+        targetX = portraitFallback.x;
+        targetY = portraitFallback.y;
+      } else {
+        targetX = clamp(tr.x, 0.18, 0.82);
+        targetY = clamp(tr.y, 0.1, 0.9);
       }
-    } else if (heightScaleRatio > 1) {
-      if (tr.y < 0.22) {
-        targetY = Math.max(0.075, tr.y * 0.88);
-      } else if (tr.y > 0.78) {
-        targetY = Math.min(0.93, 1 - (1 - tr.y) * 0.88);
+      adjustedScale = clamp(Number((tr.scale * 1.18).toFixed(2)), 0.72, 1.25);
+    } else {
+      // Keep top-edge & bottom-edge proportional padding feeling balanced
+      if (heightScaleRatio < 1) {
+        if (tr.y < 0.22) {
+          targetY = Math.max(0.08, tr.y * 1.15);
+        } else if (tr.y > 0.78) {
+          targetY = Math.min(0.92, 1 - (1 - tr.y) * 1.15);
+        }
+      } else if (heightScaleRatio > 1) {
+        if (tr.y < 0.22) {
+          targetY = Math.max(0.075, tr.y * 0.88);
+        } else if (tr.y > 0.78) {
+          targetY = Math.min(0.93, 1 - (1 - tr.y) * 0.88);
+        }
       }
     }
 
     const clamped = clampSingleTransformToCanvas(
-      tr.x,
+      targetX,
       targetY,
       baseW,
       baseH,
       adjustedScale,
       nextDim.width,
-      nextDim.height
+      nextDim.height,
+      nextDim.id === '16:9' ? 24 : 18
     );
     nextOverlays[id] = {
       ...tr,
@@ -5088,16 +5164,19 @@ export function clampStudioElementsToAspectRatio(
   });
 
   const measureCtx = getMeasureCtx();
+  const freeTextScaleFactor = enteringWidescreen ? 0.78 : leavingWidescreen ? 1.22 : 1;
   const nextFreeTexts = prev.freeTexts.map((item) => {
     const { baseW, baseH } = getFreeTextMetrics(measureCtx, item);
+    const nextScale = clamp(Number((item.scale * freeTextScaleFactor).toFixed(2)), 0.55, 2.2);
     const clamped = clampSingleTransformToCanvas(
       item.x,
       item.y,
       baseW,
       baseH,
-      item.scale,
+      nextScale,
       nextDim.width,
-      nextDim.height
+      nextDim.height,
+      nextDim.id === '16:9' ? 24 : 18
     );
     return {
       ...item,

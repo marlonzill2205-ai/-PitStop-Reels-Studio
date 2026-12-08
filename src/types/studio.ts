@@ -20,7 +20,7 @@ export type OverlayId =
 export type EditorMode = 'quick' | 'timeline';
 export type MainMenuStep = 'home' | 'video' | 'dados';
 export type OverlayStyle = 'clean' | 'card';
-export type AspectRatioId = '9:16' | '4:5' | '1:1';
+export type AspectRatioId = '9:16' | '4:5' | '1:1' | '16:9';
 
 export type EnterAnimationType =
   | 'none'

@@ -96,6 +96,7 @@ import {
   type DiskVideoStreamHandle,
   type ExportedMediaAsset,
   type VideoExportProgressMeta,
+  type VideoQualityMode,
 } from './utils/exporter';
 import {
   SAMPLE_RALLY_KML,
@@ -432,7 +433,9 @@ function buildInitialState(): StudioState {
       ...baseState,
       ...cachedSession,
       aspectRatio:
-        cachedSession.aspectRatio === '4:5' || cachedSession.aspectRatio === '1:1'
+        cachedSession.aspectRatio === '4:5' ||
+        cachedSession.aspectRatio === '1:1' ||
+        cachedSession.aspectRatio === '16:9'
           ? cachedSession.aspectRatio
           : '9:16',
       stages: mergedStages,
@@ -690,6 +693,7 @@ export default function App() {
     }
   }, []);
 
+  const [exportQualityMode, setExportQualityMode] = useState<VideoQualityMode>('original');
   const [exportProgress, setExportProgress] = useState<{
     active: boolean;
     percent: number;
@@ -3001,7 +3005,8 @@ export default function App() {
         mediaMapRef.current,
         logoEl,
         watermarkEl,
-        sponsorCanvases
+        sponsorCanvases,
+        exportQualityMode
       );
       openReadyMediaModal(asset);
     } catch (err) {
@@ -3020,7 +3025,7 @@ export default function App() {
     // so chunks stream straight to disk without accumulating gigabytes in RAM.
     if (estDuration > 45) {
       const { ext } = pickPreferredRecorderMime();
-      const quality = resolveVideoExportQuality(state, mediaMapRef.current);
+      const quality = resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode);
       const suggested = buildExportVideoFilename(
         state,
         quality.exportWidth,
@@ -3066,7 +3071,8 @@ export default function App() {
         abort.signal,
         watermarkEl,
         sponsorCanvases,
-        diskStream
+        diskStream,
+        exportQualityMode
       );
       setExportProgress({
         active: false,
@@ -3413,7 +3419,7 @@ export default function App() {
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                 <div
                   role="group"
-                  aria-label="Proporção do Instagram"
+                  aria-label="Proporção do Vídeo / Arte"
                   className="hidden sm:inline-flex items-center rounded-lg border border-white/12 bg-zinc-950 p-0.5"
                 >
                   {ASPECT_RATIO_OPTIONS.map((opt) => {
@@ -3423,7 +3429,7 @@ export default function App() {
                         key={opt.id}
                         type="button"
                         onClick={() => handleChangeAspectRatio(opt.id)}
-                        title={`${opt.label} (${opt.width}×${opt.height})`}
+                        title={`${opt.label} (${opt.description})`}
                         className={`h-8 rounded-md px-2 font-mono-tabular text-[11px] font-bold transition whitespace-nowrap ${
                           active
                             ? 'bg-[#DC2626] text-white shadow-sm'
@@ -3438,11 +3444,37 @@ export default function App() {
 
                 <button
                   type="button"
+                  onClick={() =>
+                    setExportQualityMode((m) => (m === 'original' ? 'fast' : 'original'))
+                  }
+                  disabled={exportProgress.active}
+                  title={
+                    exportQualityMode === 'original'
+                      ? activeDims.id === '16:9'
+                        ? 'Qualidade Máxima / Original (4K UHD 3840×2160) — clique para Modo Rápido 1080p'
+                        : 'Qualidade Máxima / Original (até 4K 60fps) — clique para Modo Rápido 1080p'
+                      : activeDims.id === '16:9'
+                      ? 'Modo Rápido (1920×1080 30fps) — clique para Qualidade Máxima 4K UHD'
+                      : 'Modo Rápido (1080p 30fps) — clique para Qualidade Máxima / Original'
+                  }
+                  className={`hidden md:inline-flex h-10 items-center rounded-lg border px-2.5 font-mono-tabular text-[11px] font-bold transition whitespace-nowrap shrink-0 ${
+                    exportQualityMode === 'original'
+                      ? 'border-amber-400/40 bg-amber-500/12 text-[#FACC15] hover:border-amber-400/70'
+                      : 'border-white/15 bg-zinc-900 text-zinc-300 hover:border-white/30 hover:text-white'
+                  }`}
+                >
+                  {exportQualityMode === 'original' ? '4K Máx' : '1080p'}
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleExportPng}
                   disabled={exportProgress.active}
                   title={
                     state.media.backgroundMode === 'transparent'
-                      ? `Baixar PNG Transparente ${activeDims.width}×${activeDims.height}`
+                      ? `Baixar PNG Transparente`
+                      : activeDims.id === '16:9' && exportQualityMode === 'original'
+                      ? 'Baixar PNG 4K (3840×2160)'
                       : `Baixar PNG ${activeDims.width}×${activeDims.height}`
                   }
                   className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 px-2.5 sm:px-3.5 text-xs font-bold text-zinc-100 hover:border-white/30 hover:bg-zinc-800 disabled:opacity-50 transition whitespace-nowrap shrink-0"
@@ -3456,7 +3488,13 @@ export default function App() {
                   type="button"
                   onClick={handleExportVideo}
                   disabled={exportProgress.active}
-                  title={`Exportar Vídeo MP4 ${activeDims.shortLabel} (${activeDims.width}×${activeDims.height})`}
+                  title={
+                    activeDims.id === '16:9'
+                      ? exportQualityMode === 'original'
+                        ? 'Exportar Vídeo 16:9 em 4K UHD (3840×2160)'
+                        : 'Exportar Vídeo 16:9 em Full HD Rápido (1920×1080)'
+                      : `Exportar Vídeo MP4 ${activeDims.shortLabel} (${activeDims.width}×${activeDims.height})`
+                  }
                   className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#DC2626] px-2.5 sm:px-4 text-xs font-bold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
                 >
                   <Film className="h-4 w-4 shrink-0" />
@@ -3496,7 +3534,7 @@ export default function App() {
                 <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 pl-1">
                   Formato
                 </span>
-                <div className="grid grid-cols-3 gap-1 flex-1 max-w-[230px]">
+                <div className="grid grid-cols-4 gap-1 flex-1 max-w-[270px]">
                   {ASPECT_RATIO_OPTIONS.map((opt) => {
                     const active = opt.id === activeAspectRatio;
                     return (
@@ -4467,7 +4505,11 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setShowInstagramGuides((g) => !g)}
-                        title="Grid & Área Segura"
+                        title={
+                          activeDims.id === '16:9'
+                            ? 'Grade de Alinhamento (16:9)'
+                            : 'Grid & Área Segura'
+                        }
                         className={`flex h-9 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition shrink-0 whitespace-nowrap ${
                           showInstagramGuides
                             ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'

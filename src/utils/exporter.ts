@@ -29,6 +29,8 @@ export interface ExportedMediaAsset {
   savedToDisk?: boolean;
 }
 
+export type VideoQualityMode = 'original' | 'fast';
+
 export interface VideoExportProgressMeta {
   elapsedSec: number;
   etaSec: number | null;
@@ -109,7 +111,8 @@ export function buildExportVideoFilename(
  */
 export function resolveVideoExportQuality(
   state: StudioState,
-  liveMediaMap?: Map<string, HTMLImageElement | HTMLVideoElement>
+  liveMediaMap?: Map<string, HTMLImageElement | HTMLVideoElement>,
+  qualityMode: VideoQualityMode = 'original'
 ): {
   dims: ReturnType<typeof getCanvasDimensions>;
   exportScale: number;
@@ -149,9 +152,15 @@ export function resolveVideoExportQuality(
   let exportScale = 1;
   let videoBitsPerSecond = 20_000_000;
   let is4K = false;
+  let targetFps = hasVideoClip ? 60 : 30;
 
-  if (maxSide >= 3840 || minSide >= 2160) {
-    exportScale = 2; // Preserves 4K detail (e.g. 2160x3840 on 9:16)
+  if (qualityMode === 'fast') {
+    exportScale = 1; // 1920x1080 for 16:9, 1080x... for vertical/square
+    videoBitsPerSecond = 20_000_000;
+    targetFps = 30;
+    is4K = false;
+  } else if (dims.id === '16:9' || maxSide >= 3840 || minSide >= 2160) {
+    exportScale = 2; // 3840x2160 (4K UHD) in 16:9 or 2160x3840 for 4K 9:16
     videoBitsPerSecond = 50_000_000; // 50 Mbps (within 45-60 Mbps)
     is4K = true;
   } else if (maxSide >= 2560 || minSide >= 1440) {
@@ -162,7 +171,6 @@ export function resolveVideoExportQuality(
   // Video encoders require even pixel dimensions
   const exportWidth = Math.round((dims.width * exportScale) / 2) * 2;
   const exportHeight = Math.round((dims.height * exportScale) / 2) * 2;
-  const targetFps = hasVideoClip ? 60 : 30;
 
   return {
     dims,
@@ -299,18 +307,25 @@ export async function exportPng1080x1920(
   mediaMap: Map<string, HTMLImageElement | HTMLVideoElement>,
   logoEl: HTMLImageElement | null,
   watermarkEl: HTMLCanvasElement | HTMLImageElement | null = null,
-  sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>
+  sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>,
+  qualityMode: VideoQualityMode = 'original'
 ): Promise<ExportedMediaAsset> {
   if (document.fonts && document.fonts.ready) {
     await document.fonts.ready;
   }
 
   const dims = getCanvasDimensions(state.aspectRatio);
+  const pngScale = dims.id === '16:9' && qualityMode === 'original' ? 2 : 1;
+  const outW = dims.width * pngScale;
+  const outH = dims.height * pngScale;
   const canvas = document.createElement('canvas');
-  canvas.width = dims.width;
-  canvas.height = dims.height;
+  canvas.width = outW;
+  canvas.height = outH;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Contexto 2D indisponível para exportar PNG.');
+  if (pngScale !== 1) {
+    ctx.setTransform(pngScale, 0, 0, pngScale, 0, 0);
+  }
 
   const isTransparent = state.media.backgroundMode === 'transparent';
   const renderOpts: RenderFrameOptions = isTransparent
@@ -319,8 +334,15 @@ export async function exportPng1080x1920(
         watermarkCanvas: watermarkEl,
         sponsorCanvases,
         disableBgCache: true,
+        exportScale: pngScale,
       }
-    : { mediaMap, watermarkCanvas: watermarkEl, sponsorCanvases, disableBgCache: true };
+    : {
+        mediaMap,
+        watermarkCanvas: watermarkEl,
+        sponsorCanvases,
+        disableBgCache: true,
+        exportScale: pngScale,
+      };
 
   renderStudioFrame(ctx, state, currentTimeSec, null, logoEl, renderOpts);
 
@@ -336,7 +358,7 @@ export async function exportPng1080x1920(
     .replace(/^-|-$/g, '')
     .slice(0, 32);
 
-  const dimTag = `${dims.width}x${dims.height}`;
+  const dimTag = `${outW}x${outH}`;
   const suffix = isTransparent ? `overlay-transparente-${dimTag}` : dimTag;
   const filename = `pitstop-${slug || 'rally'}-${suffix}.png`;
   return {
@@ -347,8 +369,8 @@ export async function exportPng1080x1920(
     blob,
     previewUrl: URL.createObjectURL(blob),
     sizeBytes: blob.size,
-    width: dims.width,
-    height: dims.height,
+    width: outW,
+    height: outH,
     aspectRatio: dims.id,
     isTransparent,
   };
@@ -694,7 +716,8 @@ export async function exportVerticalVideo(
   abortSignal?: AbortSignal,
   watermarkEl: HTMLCanvasElement | HTMLImageElement | null = null,
   sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>,
-  diskStream: DiskVideoStreamHandle | null = null
+  diskStream: DiskVideoStreamHandle | null = null,
+  qualityMode: VideoQualityMode = 'original'
 ): Promise<ExportedMediaAsset> {
   if (document.fonts && document.fonts.ready) {
     await document.fonts.ready;
@@ -733,7 +756,7 @@ export async function exportVerticalVideo(
   const exportMediaMap =
     preloaded.mediaMap.size > 0 ? preloaded.mediaMap : liveMediaMap;
 
-  const quality = resolveVideoExportQuality(state, exportMediaMap);
+  const quality = resolveVideoExportQuality(state, exportMediaMap, qualityMode);
   const {
     dims,
     exportScale,
