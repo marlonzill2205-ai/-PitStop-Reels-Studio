@@ -7,7 +7,9 @@ import {
   Eye,
   Film,
   Grid,
+  HardDrive,
   Home,
+  Loader2,
   Map as MapIcon,
   Maximize2,
   Minimize2,
@@ -84,10 +86,16 @@ import {
 } from './utils/draftsStorage';
 import { enrichStageElevation } from './utils/elevation';
 import {
+  buildExportVideoFilename,
   exportPng1080x1920,
   exportVerticalVideo,
+  openDiskStreamForVideo,
+  pickPreferredRecorderMime,
+  resolveVideoExportQuality,
   shareExportedMedia,
+  type DiskVideoStreamHandle,
   type ExportedMediaAsset,
+  type VideoExportProgressMeta,
 } from './utils/exporter';
 import {
   SAMPLE_RALLY_KML,
@@ -152,6 +160,9 @@ function makeClip(
     panY: partial.panY ?? 0,
     zoom: partial.zoom ?? 1,
     kenBurns: partial.kenBurns ?? partial.type === 'image',
+    sourceWidth: partial.sourceWidth,
+    sourceHeight: partial.sourceHeight,
+    metadataResolved: partial.metadataResolved ?? partial.type === 'image',
   };
 }
 
@@ -664,12 +675,29 @@ export default function App() {
   const objectUrlsRef = useRef<string[]>([]);
   const soundtrackAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // Export & notifications
+  // Export, media loading overlay & notifications
+  const [mediaLoadingState, setMediaLoadingState] = useState<{
+    active: boolean;
+    fileName: string;
+  }>({ active: false, fileName: '' });
+  const loadingClipIdsRef = useRef<Set<string>>(new Set());
+  const markClipMediaReady = useCallback((clipId: string) => {
+    if (loadingClipIdsRef.current.has(clipId)) {
+      loadingClipIdsRef.current.delete(clipId);
+      if (loadingClipIdsRef.current.size === 0) {
+        setMediaLoadingState({ active: false, fileName: '' });
+      }
+    }
+  }, []);
+
   const [exportProgress, setExportProgress] = useState<{
     active: boolean;
     percent: number;
     label: string;
-  }>({ active: false, percent: 0, label: '' });
+    elapsedSec: number;
+    etaSec: number | null;
+    diskStreaming?: boolean;
+  }>({ active: false, percent: 0, label: '', elapsedSec: 0, etaSec: null, diskStreaming: false });
   const exportAbortRef = useRef<AbortController | null>(null);
   const [readyMediaAsset, setReadyMediaAsset] = useState<ExportedMediaAsset | null>(null);
   const readyMediaUrlRef = useRef<string | null>(null);
@@ -855,34 +883,68 @@ export default function App() {
         vid.muted = true;
         vid.preload = 'auto';
 
+        let initializedReady = false;
+        const safetyTimer = window.setTimeout(() => {
+          markClipMediaReady(clip.id);
+        }, 15000);
+
+        const finishVideoReady = () => {
+          window.clearTimeout(safetyTimer);
+          if (loadedSrcRef.current.get(clip.id) !== clip.src) return;
+          if (!initializedReady) {
+            initializedReady = true;
+            mediaMapRef.current.set(clip.id, vid);
+            vid.currentTime = Math.min(clip.trimStart, vid.duration || 0);
+            setMediaVersion((v) => v + 1);
+          }
+          markClipMediaReady(clip.id);
+        };
+
         vid.onloadedmetadata = () => {
           if (loadedSrcRef.current.get(clip.id) !== clip.src) return;
-          const origDur = Number.isFinite(vid.duration) && vid.duration > 0 ? Number(vid.duration.toFixed(2)) : null;
+          const rawOrig = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null;
+          if (rawOrig && rawOrig > 1800) {
+            showToast('Vídeo acima de 30 min: ajustado para os primeiros 30 minutos (1800s).');
+          }
+          const origDur = rawOrig ? Math.min(1800, Number(rawOrig.toFixed(2))) : null;
+          const srcW = vid.videoWidth > 0 ? vid.videoWidth : undefined;
+          const srcH = vid.videoHeight > 0 ? vid.videoHeight : undefined;
           if (origDur) {
             setState((prev) => ({
               ...prev,
               clips: prev.clips.map((c) => {
                 if (c.id !== clip.id) return c;
-                const needsInit = Math.abs(c.rawDuration - origDur) > 0.15;
-                if (!needsInit) return c;
-                const nextTrimEnd = Math.min(origDur, c.trimEnd > 0 && c.trimEnd < origDur ? c.trimEnd : origDur);
+                if (!c.metadataResolved) {
+                  return {
+                    ...c,
+                    rawDuration: origDur,
+                    trimStart: 0,
+                    trimEnd: Math.max(0.5, origDur),
+                    sourceWidth: srcW,
+                    sourceHeight: srcH,
+                    metadataResolved: true,
+                  };
+                }
+                const needsDurUpdate = Math.abs(c.rawDuration - origDur) > 0.15;
+                const needsDimUpdate = c.sourceWidth !== srcW || c.sourceHeight !== srcH;
+                if (!needsDurUpdate && !needsDimUpdate) return c;
+                const clampedEnd = Math.max(0.5, Math.min(origDur, c.trimEnd));
                 return {
                   ...c,
                   rawDuration: origDur,
-                  trimStart: Math.min(c.trimStart, Math.max(0, nextTrimEnd - 0.5)),
-                  trimEnd: Math.max(0.5, nextTrimEnd),
+                  trimStart: Math.min(c.trimStart, Math.max(0, clampedEnd - 0.5)),
+                  trimEnd: clampedEnd,
+                  sourceWidth: srcW,
+                  sourceHeight: srcH,
+                  metadataResolved: true,
                 };
               }),
             }));
           }
         };
 
-        vid.onloadeddata = () => {
-          if (loadedSrcRef.current.get(clip.id) !== clip.src) return;
-          mediaMapRef.current.set(clip.id, vid);
-          vid.currentTime = Math.min(clip.trimStart, vid.duration || 0);
-          setMediaVersion((v) => v + 1);
-        };
+        vid.onloadeddata = finishVideoReady;
+        vid.oncanplay = finishVideoReady;
 
         vid.onseeked = () => {
           if (loadedSrcRef.current.get(clip.id) === clip.src && !isPlayingRef.current) {
@@ -891,6 +953,8 @@ export default function App() {
         };
 
         vid.onerror = () => {
+          window.clearTimeout(safetyTimer);
+          markClipMediaReady(clip.id);
           if (loadedSrcRef.current.get(clip.id) === clip.src) {
             showToast(`Formato de vídeo "${clip.fileName}" não suportado.`, 'error');
           }
@@ -899,7 +963,7 @@ export default function App() {
         vid.src = clip.src;
       }
     }
-  }, [state.clips, showToast]);
+  }, [state.clips, showToast, markClipMediaReady]);
 
   // Sync loaded secondary media element for Split Screen ('split-secondary')
   useEffect(() => {
@@ -960,7 +1024,7 @@ export default function App() {
         if (loadedSrcRef.current.get('split-secondary') !== sec.src) return;
         const origDur =
           Number.isFinite(vid.duration) && vid.duration > 0
-            ? Number(vid.duration.toFixed(2))
+            ? Math.min(1800, Number(vid.duration.toFixed(2)))
             : null;
         if (origDur) {
           setState((prev) => {
@@ -980,12 +1044,18 @@ export default function App() {
         }
       };
 
-      vid.onloadeddata = () => {
+      const finishSplitReady = () => {
         if (loadedSrcRef.current.get('split-secondary') !== sec.src) return;
-        mediaMapRef.current.set('split-secondary', vid);
-        vid.currentTime = 0;
-        setMediaVersion((v) => v + 1);
+        if (!mediaMapRef.current.has('split-secondary')) {
+          mediaMapRef.current.set('split-secondary', vid);
+          vid.currentTime = 0;
+          setMediaVersion((v) => v + 1);
+        }
+        markClipMediaReady('split-secondary');
       };
+
+      vid.onloadeddata = finishSplitReady;
+      vid.oncanplay = finishSplitReady;
 
       vid.onseeked = () => {
         if (loadedSrcRef.current.get('split-secondary') === sec.src && !isPlayingRef.current) {
@@ -994,6 +1064,7 @@ export default function App() {
       };
 
       vid.onerror = () => {
+        markClipMediaReady('split-secondary');
         if (loadedSrcRef.current.get('split-secondary') === sec.src) {
           showToast(`Formato da 2ª mídia "${sec.fileName}" não suportado.`, 'error');
         }
@@ -1001,7 +1072,7 @@ export default function App() {
 
       vid.src = sec.src;
     }
-  }, [state.splitScreen?.secondaryMedia?.src, state.splitScreen?.secondaryMedia?.type, showToast]);
+  }, [state.splitScreen?.secondaryMedia?.src, state.splitScreen?.secondaryMedia?.type, showToast, markClipMediaReady]);
 
   // Load header logo image whenever logoSrc changes
   useEffect(() => {
@@ -1832,8 +1903,17 @@ export default function App() {
         trimStart: 0,
         trimEnd: isVideo ? 15 : 5,
         kenBurns: !isVideo,
+        metadataResolved: !isVideo,
       });
     });
+
+    const firstVideoClip = newClips.find((c) => c.type === 'video');
+    if (firstVideoClip) {
+      newClips.forEach((c) => {
+        if (c.type === 'video') loadingClipIdsRef.current.add(c.id);
+      });
+      setMediaLoadingState({ active: true, fileName: firstVideoClip.fileName });
+    }
 
     commitState((prev) => {
       // If the project only has the untouched default rally photo, replace it when user adds their first clip(s)
@@ -1861,13 +1941,19 @@ export default function App() {
     const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(file.name);
     setIsPlaying(false);
 
+    const targetId = state.activeClipId || state.clips[0]?.id;
+    if (isVideo && targetId) {
+      loadingClipIdsRef.current.add(targetId);
+      setMediaLoadingState({ active: true, fileName: file.name });
+    }
+
     commitState((prev) => {
-      const targetId = prev.activeClipId || prev.clips[0]?.id;
+      const resolvedTargetId = prev.activeClipId || prev.clips[0]?.id;
       return {
         ...prev,
         media: { ...prev.media, backgroundMode: 'media' },
         clips: prev.clips.map((c) =>
-          c.id === targetId
+          c.id === resolvedTargetId
             ? {
                 ...c,
                 type: isVideo ? 'video' : 'image',
@@ -1880,6 +1966,9 @@ export default function App() {
                 panY: 0,
                 zoom: 1,
                 kenBurns: !isVideo,
+                sourceWidth: undefined,
+                sourceHeight: undefined,
+                metadataResolved: !isVideo,
               }
             : c
         ),
@@ -2264,6 +2353,10 @@ export default function App() {
       }
       const url = URL.createObjectURL(file);
       objectUrlsRef.current.push(url);
+      if (isVideo) {
+        loadingClipIdsRef.current.add('split-secondary');
+        setMediaLoadingState({ active: true, fileName: file.name });
+      }
       commitState((prev) => {
         const curSplit = prev.splitScreen ?? DEFAULT_SPLIT_SCREEN;
         return {
@@ -2437,8 +2530,17 @@ export default function App() {
         trimStart: 0,
         trimEnd: isVideo ? 15 : 5,
         kenBurns: !isVideo,
+        metadataResolved: !isVideo,
       });
     });
+
+    const firstVideoClip = newClips.find((c) => c.type === 'video');
+    if (firstVideoClip) {
+      newClips.forEach((c) => {
+        if (c.type === 'video') loadingClipIdsRef.current.add(c.id);
+      });
+      setMediaLoadingState({ active: true, fileName: firstVideoClip.fileName });
+    }
 
     const fresh = buildBaseTemplateState(state.crewBadge);
     setState({
@@ -2910,24 +3012,80 @@ export default function App() {
   const handleExportVideo = async () => {
     setIsPlaying(false);
     setSelectedElement(null);
+
+    const estDuration = getTotalTimelineDuration(state);
+    let diskStream: DiskVideoStreamHandle | null = null;
+
+    // For long videos (> 45s up to 30 min), request File System disk stream synchronously on click
+    // so chunks stream straight to disk without accumulating gigabytes in RAM.
+    if (estDuration > 45) {
+      const { ext } = pickPreferredRecorderMime();
+      const quality = resolveVideoExportQuality(state, mediaMapRef.current);
+      const suggested = buildExportVideoFilename(
+        state,
+        quality.exportWidth,
+        quality.exportHeight,
+        ext
+      );
+      try {
+        diskStream = await openDiskStreamForVideo(suggested, ext);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+
     const abort = new AbortController();
     exportAbortRef.current = abort;
-    setExportProgress({ active: true, percent: 1, label: 'Iniciando renderização...' });
+    setExportProgress({
+      active: true,
+      percent: 1,
+      label: diskStream
+        ? 'Preparando gravação direto no disco...'
+        : 'Iniciando renderização...',
+      elapsedSec: 0,
+      etaSec: estDuration > 45 ? estDuration : null,
+      diskStreaming: Boolean(diskStream),
+    });
 
     try {
       const asset = await exportVerticalVideo(
         state,
         mediaMapRef.current,
         logoEl,
-        (percent, label) => setExportProgress({ active: true, percent, label }),
+        (percent, label, meta?: VideoExportProgressMeta) =>
+          setExportProgress({
+            active: true,
+            percent,
+            label,
+            elapsedSec: meta?.elapsedSec ?? 0,
+            etaSec: meta?.etaSec ?? null,
+            diskStreaming: meta?.diskStreaming ?? Boolean(diskStream),
+          }),
         abort.signal,
         watermarkEl,
-        sponsorCanvases
+        sponsorCanvases,
+        diskStream
       );
-      setExportProgress({ active: false, percent: 100, label: '' });
+      setExportProgress({
+        active: false,
+        percent: 100,
+        label: '',
+        elapsedSec: 0,
+        etaSec: null,
+        diskStreaming: false,
+      });
       openReadyMediaModal(asset);
     } catch (err) {
-      setExportProgress({ active: false, percent: 0, label: '' });
+      setExportProgress({
+        active: false,
+        percent: 0,
+        label: '',
+        elapsedSec: 0,
+        etaSec: null,
+        diskStreaming: false,
+      });
       if (!abort.signal.aborted) {
         showToast(err instanceof Error ? err.message : 'Falha na exportação de vídeo.', 'error');
       }
@@ -4351,15 +4509,47 @@ export default function App() {
         </>
       )}
 
+      {/* MEDIA LOADING OVERLAY (HIGH-RES 4K / LONG VIDEO) */}
+      {mediaLoadingState.active && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[#080B10]/85 p-4 backdrop-blur-md">
+          <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#11151D] p-6 text-center shadow-2xl space-y-4">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-[#DC2626]/35 bg-[#DC2626]/15">
+              <Loader2 className="h-8 w-8 animate-spin text-[#DC2626]" />
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-display text-2xl font-extrabold tracking-wide text-white">
+                Carregando mídia em alta resolução...
+              </h3>
+              <p className="text-xs leading-relaxed text-zinc-300">
+                Aguarde enquanto preparamos o vídeo e a telemetria
+              </p>
+            </div>
+            {mediaLoadingState.fileName && (
+              <div className="mx-auto max-w-full truncate rounded-lg border border-white/10 bg-black/40 px-3 py-1.5 font-mono-tabular text-[11px] font-medium text-zinc-400">
+                {mediaLoadingState.fileName}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* EXPORT VIDEO PROGRESS MODAL */}
       {exportProgress.active && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-2xl border border-white/15 bg-[#111114] p-5 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-xl font-bold text-white">
-                Exportando Vídeo ({activeDims.shortLabel})
-              </h3>
-              <span className="font-mono-tabular text-sm font-bold text-[#DC2626]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="font-display text-xl font-bold text-white truncate">
+                  Exportando Vídeo ({activeDims.shortLabel})
+                </h3>
+                {exportProgress.diskStreaming && (
+                  <div className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
+                    <HardDrive className="h-3 w-3 shrink-0" />
+                    <span>Gravando direto no disco (zero estouro de RAM)</span>
+                  </div>
+                )}
+              </div>
+              <span className="font-mono-tabular text-sm font-bold text-[#DC2626] shrink-0">
                 {exportProgress.percent}%
               </span>
             </div>
@@ -4372,6 +4562,25 @@ export default function App() {
             </div>
 
             <p className="text-xs text-zinc-300">{exportProgress.label}</p>
+
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-zinc-950/75 px-3 py-2 text-[11px]">
+              <div>
+                <span className="block text-[10px] uppercase tracking-wider text-zinc-500">
+                  Tempo decorrido
+                </span>
+                <span className="font-mono-tabular font-bold text-zinc-100">
+                  {formatClock(exportProgress.elapsedSec)}
+                </span>
+              </div>
+              <div className="text-right">
+                <span className="block text-[10px] uppercase tracking-wider text-zinc-500">
+                  Restante estimado
+                </span>
+                <span className="font-mono-tabular font-bold text-[#FACC15]">
+                  {exportProgress.etaSec !== null ? formatClock(exportProgress.etaSec) : '--:--'}
+                </span>
+              </div>
+            </div>
 
             <button
               type="button"
@@ -4401,6 +4610,7 @@ export default function App() {
                     : readyMediaAsset.format === 'mp4'
                     ? `Vídeo MP4 (H.264/AAC) · ${readyMediaAsset.width}×${readyMediaAsset.height}`
                     : `Vídeo WebM · ${readyMediaAsset.width}×${readyMediaAsset.height}`}{' '}
+                  {readyMediaAsset.fps ? `· ${readyMediaAsset.fps}fps ` : ''}
                   ·{' '}
                   {readyMediaAsset.sizeBytes >= 1024 * 1024
                     ? `${(readyMediaAsset.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
@@ -4417,81 +4627,114 @@ export default function App() {
               </button>
             </div>
 
-            <div className="flex flex-1 min-h-0 items-center justify-center bg-[#09090B] p-4">
-              <div
-                style={{ aspectRatio: `${readyMediaAsset.width} / ${readyMediaAsset.height}` }}
-                className={`relative h-[44dvh] max-h-[420px] max-w-full w-auto overflow-hidden rounded-xl border border-white/12 shadow-xl ${
-                  readyMediaAsset.isTransparent ? 'studio-checkerboard' : 'bg-black'
-                }`}
-              >
-                {readyMediaAsset.kind === 'image' ? (
-                  <img
-                    src={readyMediaAsset.previewUrl}
-                    alt={`Preview exportado ${readyMediaAsset.width}x${readyMediaAsset.height}`}
-                    className="h-full w-full object-contain"
-                  />
-                ) : (
-                  <video
-                    src={readyMediaAsset.previewUrl}
-                    controls
-                    playsInline
-                    autoPlay
-                    loop
-                    muted
-                    className="h-full w-full object-contain"
-                  />
-                )}
+            {readyMediaAsset.savedToDisk ? (
+              <div className="flex flex-col items-center justify-center gap-3 bg-[#09090B] p-6 text-center">
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-500/35 bg-emerald-500/15">
+                  <HardDrive className="h-7 w-7 text-emerald-400" />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-center gap-1.5 text-sm font-bold text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>Arquivo gravado diretamente no disco!</span>
+                  </div>
+                  <p className="font-mono-tabular text-xs text-zinc-300 break-all">
+                    {readyMediaAsset.filename}
+                  </p>
+                  <p className="text-[11px] text-zinc-400 leading-relaxed pt-1">
+                    O vídeo foi salvo em streaming contínuo diretamente na pasta escolhida, preservando qualidade original sem consumir memória RAM.
+                  </p>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="flex flex-1 min-h-0 items-center justify-center bg-[#09090B] p-4">
+                <div
+                  style={{ aspectRatio: `${readyMediaAsset.width} / ${readyMediaAsset.height}` }}
+                  className={`relative h-[44dvh] max-h-[420px] max-w-full w-auto overflow-hidden rounded-xl border border-white/12 shadow-xl ${
+                    readyMediaAsset.isTransparent ? 'studio-checkerboard' : 'bg-black'
+                  }`}
+                >
+                  {readyMediaAsset.kind === 'image' ? (
+                    <img
+                      src={readyMediaAsset.previewUrl}
+                      alt={`Preview exportado ${readyMediaAsset.width}x${readyMediaAsset.height}`}
+                      className="h-full w-full object-contain"
+                    />
+                  ) : (
+                    <video
+                      src={readyMediaAsset.previewUrl}
+                      controls
+                      playsInline
+                      autoPlay
+                      loop
+                      muted
+                      className="h-full w-full object-contain"
+                    />
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="space-y-2.5 border-t border-white/10 p-4 bg-[#111114]">
-              <button
-                type="button"
-                disabled={isSharingMedia}
-                onClick={async () => {
-                  setIsSharingMedia(true);
-                  try {
-                    const res = await shareExportedMedia(readyMediaAsset);
-                    if (res === 'shared') {
-                      showToast('Salvo / compartilhado com sucesso!');
-                    } else if (res === 'downloaded') {
-                      showToast('Arquivo baixado para Downloads (menu de compartilhamento indisponível).');
-                    }
-                  } catch (err) {
-                    showToast(
-                      err instanceof Error ? err.message : 'Não foi possível compartilhar.',
-                      'error'
-                    );
-                  } finally {
-                    setIsSharingMedia(false);
-                  }
-                }}
-                className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-extrabold tracking-wide text-white shadow-lg shadow-[#DC2626]/30 hover:bg-[#B91C1C] disabled:opacity-60 transition"
-              >
-                <Share2 className="h-5 w-5 shrink-0" />
-                <span>
-                  {isSharingMedia
-                    ? 'Abrindo menu do aparelho...'
-                    : 'SALVAR NA GALERIA / FOTOS'}
-                </span>
-              </button>
+              {readyMediaAsset.savedToDisk ? (
+                <button
+                  type="button"
+                  onClick={closeReadyMediaModal}
+                  className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-extrabold tracking-wide text-white shadow-lg shadow-[#DC2626]/30 hover:bg-[#B91C1C] transition"
+                >
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  <span>Concluir e Voltar ao Estúdio</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={isSharingMedia}
+                    onClick={async () => {
+                      setIsSharingMedia(true);
+                      try {
+                        const res = await shareExportedMedia(readyMediaAsset);
+                        if (res === 'shared') {
+                          showToast('Salvo / compartilhado com sucesso!');
+                        } else if (res === 'downloaded') {
+                          showToast('Arquivo baixado para Downloads (menu de compartilhamento indisponível).');
+                        }
+                      } catch (err) {
+                        showToast(
+                          err instanceof Error ? err.message : 'Não foi possível compartilhar.',
+                          'error'
+                        );
+                      } finally {
+                        setIsSharingMedia(false);
+                      }
+                    }}
+                    className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-extrabold tracking-wide text-white shadow-lg shadow-[#DC2626]/30 hover:bg-[#B91C1C] disabled:opacity-60 transition"
+                  >
+                    <Share2 className="h-5 w-5 shrink-0" />
+                    <span>
+                      {isSharingMedia
+                        ? 'Abrindo menu do aparelho...'
+                        : 'SALVAR NA GALERIA / FOTOS'}
+                    </span>
+                  </button>
 
-              <p className="text-center text-[11px] font-medium text-[#CBD5E1] leading-snug px-1">
-                No iPhone: toque em &ldquo;Salvar Vídeo&rdquo; ou &ldquo;Salvar Imagem&rdquo; no menu que abrir para enviar direto para suas Fotos.
-              </p>
+                  <p className="text-center text-[11px] font-medium text-[#CBD5E1] leading-snug px-1">
+                    No iPhone: toque em &ldquo;Salvar Vídeo&rdquo; ou &ldquo;Salvar Imagem&rdquo; no menu que abrir para enviar direto para suas Fotos.
+                  </p>
 
-              <a
-                href={readyMediaAsset.previewUrl}
-                download={readyMediaAsset.filename}
-                rel="noopener"
-                onClick={() => {
-                  showToast(`"${readyMediaAsset.filename}" baixado!`);
-                }}
-                className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 text-sm font-bold text-white hover:border-white/30 hover:bg-zinc-800 transition"
-              >
-                <Download className="h-4 w-4 shrink-0 text-[#DC2626]" />
-                <span>Baixar Arquivo</span>
-              </a>
+                  <a
+                    href={readyMediaAsset.previewUrl}
+                    download={readyMediaAsset.filename}
+                    rel="noopener"
+                    onClick={() => {
+                      showToast(`"${readyMediaAsset.filename}" baixado!`);
+                    }}
+                    className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 text-sm font-bold text-white hover:border-white/30 hover:bg-zinc-800 transition"
+                  >
+                    <Download className="h-4 w-4 shrink-0 text-[#DC2626]" />
+                    <span>Baixar Arquivo</span>
+                  </a>
+                </>
+              )}
             </div>
           </div>
         </div>

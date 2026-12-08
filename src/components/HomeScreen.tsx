@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Award,
   Check,
   ChevronDown,
-  Clapperboard,
   Copy,
   Download,
   Edit3,
   FolderOpen,
+  Gauge,
   Plus,
   Save,
   Trash2,
@@ -92,6 +93,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 }) => {
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
+  const videoOnlyInputRef = useRef<HTMLInputElement | null>(null);
+  const photoOnlyInputRef = useRef<HTMLInputElement | null>(null);
 
   const [logoFailed, setLogoFailed] = useState(false);
   const [isDragActive, setIsDragActive] = useState(false);
@@ -141,11 +144,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   const modelAndCategory = [crewBadge.carModel?.trim(), crewBadge.category?.trim()]
     .filter(Boolean)
-    .join(' · ')
+    .join(' - ')
     .toUpperCase();
 
   return (
-    <div className="relative flex min-h-full w-full flex-col justify-between bg-[#0B0F17] px-4 py-6 sm:px-8 sm:py-8">
+    <div className="relative flex min-h-full w-full flex-col justify-between overflow-x-hidden bg-[#080B10] px-4 py-5 sm:px-8 sm:py-7 bg-[radial-gradient(ellipse_at_center,rgba(220,38,38,0.12)_0%,transparent_62%),linear-gradient(to_right,rgba(255,255,255,0.025)_1px,transparent_1px),linear-gradient(to_bottom,rgba(255,255,255,0.025)_1px,transparent_1px)] [background-size:100%_100%,32px_32px,32px_32px]">
       <input
         ref={backupInputRef}
         type="file"
@@ -170,102 +173,192 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           e.target.value = '';
         }}
       />
+      <input
+        ref={videoOnlyInputRef}
+        type="file"
+        accept="video/*,.mp4,.mov,.webm"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            onCreateProjectWithFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={photoOnlyInputRef}
+        type="file"
+        accept="image/*,.jpg,.jpeg,.png,.webp"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            onCreateProjectWithFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
 
-      <div className="mx-auto my-auto flex w-full max-w-6xl xl:max-w-7xl flex-col gap-6 py-2">
-        {/* TOP HEADER ROW: LARGE LOGO + TITLE LEFT */}
-        <header className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
+      <div className="mx-auto flex w-full max-w-6xl flex-1 flex-col justify-between gap-6">
+        {/* TOP HEADER ROW: 44px LOGO + TITLE + MOTORSPORT EDITION LEFT | CREW PROFILE PILL RIGHT */}
+        <header className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-center gap-3.5 min-w-0">
             {!logoFailed ? (
               <img
                 src={HORIZONTAL_LOGO_SRC}
                 alt="PitStop Reels Studio"
                 referrerPolicy="no-referrer"
                 onError={() => setLogoFailed(true)}
-                className="h-14 sm:h-16 w-auto max-w-[260px] shrink-0 object-contain mix-blend-lighten select-none"
+                className="h-[44px] w-auto max-w-[210px] shrink-0 object-contain mix-blend-lighten select-none"
               />
             ) : (
-              <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-[#DC2626] font-display text-2xl font-extrabold text-white">
+              <div className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl bg-[#DC2626] font-display text-xl font-extrabold text-white">
                 PS
               </div>
             )}
-            <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-wide text-white leading-none truncate">
-              PitStop Reels Studio
-            </h1>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-baseline gap-2.5">
+                <h1 className="font-display text-2xl sm:text-[26px] font-extrabold tracking-wide text-white leading-none truncate">
+                  PitStop Reels Studio
+                </h1>
+                <span className="font-mono-tabular text-[10px] font-bold tracking-[0.22em] text-[#DC2626] uppercase whitespace-nowrap">
+                  MOTORSPORT EDITION
+                </span>
+              </div>
+            </div>
           </div>
 
-          {!isInstalled && (isInstallable || isIOS) && (
+          <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+            {!isInstalled && (isInstallable || isIOS) && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isInstallable) {
+                    void install();
+                  } else {
+                    setShowIOSGuide(true);
+                  }
+                }}
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-full border border-white/10 bg-[#0F141D]/90 px-3.5 text-xs font-semibold text-zinc-200 hover:border-[#DC2626] hover:text-white transition whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5 text-[#DC2626]" />
+                <span>{isInstallable ? 'Instalar App' : 'Instalar iOS'}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
-                if (isInstallable) {
-                  void install();
-                } else {
-                  setShowIOSGuide(true);
-                }
+                setDraftCrew(normalizeCrewBadge(crewBadge));
+                setShowCrewModal(true);
               }}
-              className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#121824] px-4 text-xs font-semibold text-zinc-200 hover:border-[#DC2626] hover:text-white transition whitespace-nowrap"
+              title="Editar Perfil da Dupla e Carro"
+              className="group inline-flex max-w-full items-center gap-2.5 rounded-full border border-white/10 bg-[#0F141D]/95 py-1.5 pl-2 pr-3.5 text-left hover:border-[#DC2626]/70 hover:bg-[#131926] transition"
             >
-              <Download className="h-4 w-4 text-[#DC2626]" />
-              <span>
-                {isInstallable ? 'Instalar Aplicativo' : 'Instalar no iPhone / iPad'}
+              <span className="inline-flex h-7 min-w-[36px] shrink-0 items-center justify-center rounded-full bg-[#DC2626] px-2 font-mono-tabular text-xs font-extrabold text-white">
+                #{crewBadge.carNumber || '00'}
+              </span>
+              <span className="truncate text-xs text-zinc-200">
+                <strong className="font-bold text-white">
+                  {crewBadge.driver || 'Piloto'} / {crewBadge.coDriver || 'Navegador'}
+                </strong>
+                {(modelAndCategory || crewBadge.category) && (
+                  <span className="text-[#FACC15] font-semibold">
+                    {' · '}
+                    {modelAndCategory || crewBadge.category}
+                  </span>
+                )}
+              </span>
+              <span className="inline-flex shrink-0 items-center gap-1 border-l border-white/15 pl-2.5 text-[11px] font-bold text-zinc-300 group-hover:text-white">
+                <Edit3 className="h-3 w-3 text-[#DC2626]" />
+                <span>Editar</span>
               </span>
             </button>
-          )}
+          </div>
         </header>
 
-        {/* BALANCED 2-COLUMN DESKTOP WORKSPACE */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-          {/* LEFT COLUMN: INTERACTIVE DROPZONE + ACTIVE CREW PROFILE */}
-          <div className="lg:col-span-5 flex flex-col gap-5">
-            {/* INTERACTIVE PC DROPZONE */}
-            <section
-              role="button"
-              tabIndex={0}
-              aria-label="Área para criar novo projeto ou soltar vídeo GoPro ou foto"
-              onClick={() => mediaInputRef.current?.click()}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  mediaInputRef.current?.click();
-                }
-              }}
-              onDragEnter={(e) => {
+        {/* CENTER WORKSPACE: COCKPIT COMMAND PANEL + COMPACT DRAFTS STRIP */}
+        <main className="mx-auto my-auto flex w-full max-w-4xl flex-col gap-4 py-2">
+          {/* CENTRAL COMMAND PANEL (SPEED DROPZONE) */}
+          <section
+            role="button"
+            tabIndex={0}
+            aria-label="Painel central para criar novo projeto ou soltar vídeo GoPro ou foto"
+            onClick={() => mediaInputRef.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
-                e.stopPropagation();
-                setIsDragActive(true);
-              }}
-              onDragOver={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (!isDragActive) setIsDragActive(true);
-              }}
-              onDragLeave={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (e.currentTarget === e.target) {
-                  setIsDragActive(false);
-                }
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
+                mediaInputRef.current?.click();
+              }
+            }}
+            onDragEnter={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDragActive(true);
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!isDragActive) setIsDragActive(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.currentTarget === e.target) {
                 setIsDragActive(false);
-                handleDroppedFiles(e.dataTransfer.files);
-              }}
-              className={`group flex flex-1 min-h-[290px] sm:min-h-[330px] flex-col items-center justify-center rounded-2xl border-2 border-dashed p-6 sm:p-8 text-center cursor-pointer transition select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] ${
-                isDragActive
-                  ? 'border-[#DC2626] bg-[#DC2626]/12 shadow-xl shadow-[#DC2626]/15 scale-[1.01]'
-                  : 'border-white/20 bg-[#121824] hover:border-[#DC2626]/70 hover:bg-[#151D2B]'
-              }`}
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDragActive(false);
+              handleDroppedFiles(e.dataTransfer.files);
+            }}
+            className={`group relative overflow-hidden rounded-2xl border p-6 sm:p-8 cursor-pointer transition select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] ${
+              isDragActive
+                ? 'border-[#DC2626] bg-[#141118]/95 shadow-[0_0_45px_rgba(220,38,38,0.22)]'
+                : 'border-white/10 bg-[#0D1119]/95 shadow-2xl hover:border-[#DC2626]/55'
+            }`}
+          >
+            {/* Subtle Track Curve & Telemetry Waveform Vector Background */}
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 800 320"
+              fill="none"
+              className="pointer-events-none absolute inset-0 h-full w-full opacity-25"
+              preserveAspectRatio="none"
             >
+              <path
+                d="M-20 260 C 120 250, 175 115, 310 130 C 425 142, 465 235, 590 190 C 685 156, 735 72, 830 48"
+                stroke="#DC2626"
+                strokeWidth="2.5"
+                strokeOpacity="0.65"
+              />
+              <path
+                d="M-20 288 C 145 275, 225 182, 345 192 C 470 202, 515 268, 640 228 C 725 202, 770 120, 830 96"
+                stroke="#DC2626"
+                strokeWidth="1.25"
+                strokeDasharray="6 6"
+                strokeOpacity="0.45"
+              />
+              <path
+                d="M 40 64 L 140 64 L 180 42 L 265 88 L 340 50 L 420 50 L 465 26 L 560 72 L 660 36 L 770 36"
+                stroke="#DC2626"
+                strokeWidth="1.2"
+                strokeOpacity="0.3"
+              />
+            </svg>
+
+            <div className="relative z-10 flex flex-col items-center text-center">
               <div
-                className={`mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border transition ${
+                className={`mb-4 flex h-12 w-12 items-center justify-center rounded-xl border transition ${
                   isDragActive
-                    ? 'border-[#DC2626] bg-[#DC2626]/20 text-white'
-                    : 'border-[#DC2626]/30 bg-[#DC2626]/10 text-[#DC2626] group-hover:border-[#DC2626]/60'
+                    ? 'border-[#DC2626] bg-[#DC2626]/25 text-white'
+                    : 'border-[#DC2626]/35 bg-[#DC2626]/10 text-[#DC2626]'
                 }`}
               >
-                <Upload className="h-6 w-6" />
+                <Upload className="h-5 w-5" />
               </div>
 
               <button
@@ -274,116 +367,145 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   e.stopPropagation();
                   onStartNewProject();
                 }}
-                className="inline-flex min-h-[54px] items-center justify-center gap-2.5 rounded-xl bg-[#DC2626] px-7 py-3 text-white shadow-lg shadow-[#DC2626]/25 hover:bg-[#B91C1C] active:scale-[0.98] transition"
+                className="inline-flex min-h-[54px] items-center justify-center gap-2.5 rounded-xl bg-[#DC2626] px-8 py-3 text-white shadow-[0_10px_28px_rgba(220,38,38,0.3)] hover:bg-[#B91C1C] hover:shadow-[0_12px_34px_rgba(220,38,38,0.48)] active:scale-[0.98] transition"
               >
                 <Plus className="h-5 w-5 shrink-0" />
-                <span className="font-display text-lg sm:text-xl font-extrabold tracking-wide uppercase whitespace-nowrap">
-                  + Novo Projeto
+                <span className="font-display text-lg sm:text-xl font-extrabold tracking-wider uppercase whitespace-nowrap">
+                  NOVO PROJETO
                 </span>
               </button>
 
-              <p className="mt-4 max-w-xs text-sm text-zinc-300 leading-relaxed">
-                Clique para selecionar ou arraste seu vídeo GoPro ou foto para cá
-              </p>
-
-              <div className="mt-3 flex items-center justify-center gap-1.5 text-xs text-zinc-500">
-                <kbd className="rounded-md border border-white/15 bg-[#0B0F17] px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-zinc-300">
+              <p className="mt-4 text-sm text-zinc-300">
+                Arraste seu vídeo GoPro ou foto para cá, ou pressione{' '}
+                <kbd className="mx-0.5 rounded border border-white/15 bg-[#080B10] px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-zinc-200">
                   Ctrl + O
                 </kbd>
-                <span>para abrir mídia</span>
-              </div>
-            </section>
+              </p>
 
-            {/* ACTIVE CREW / PROFILE CARD */}
-            <section className="rounded-2xl border border-white/10 bg-[#121824] p-4 sm:p-5 space-y-2.5">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Perfil / Equipe Ativa (Aplicado nos Overlays)
-              </div>
-
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <span className="inline-flex h-8 min-w-[40px] shrink-0 items-center justify-center rounded-lg bg-[#DC2626] px-2 font-mono-tabular text-xs font-extrabold text-white">
-                    #{crewBadge.carNumber || '00'}
-                  </span>
-                  <div className="truncate text-xs sm:text-sm">
-                    <span className="font-bold text-white">
-                      {crewBadge.driver || 'Piloto'} / {crewBadge.coDriver || 'Navegador'}
-                    </span>
-                    {(modelAndCategory || crewBadge.category) && (
-                      <span className="font-display font-bold uppercase tracking-wide text-[#FACC15]">
-                        {' · '}
-                        {modelAndCategory || crewBadge.category}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
+              {/* 3 QUICK ENTRY SHORTCUTS */}
+              <div className="mt-7 grid w-full grid-cols-1 gap-3 text-left sm:grid-cols-3">
                 <button
                   type="button"
-                  onClick={() => {
-                    setDraftCrew(normalizeCrewBadge(crewBadge));
-                    setShowCrewModal(true);
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    videoOnlyInputRef.current?.click();
                   }}
-                  className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/15 bg-[#0B0F17] px-3.5 text-xs font-semibold text-zinc-100 hover:border-[#DC2626] transition whitespace-nowrap"
+                  className="group/item flex items-start gap-3 rounded-xl border border-white/10 bg-[#080B10]/85 p-3.5 hover:border-[#DC2626]/70 hover:bg-[#111722] transition"
                 >
-                  <Edit3 className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" />
-                  <span>Editar</span>
-                </button>
-              </div>
-            </section>
-          </div>
-
-          {/* RIGHT COLUMN: SAVED DRAFTS */}
-          <section className="lg:col-span-7 flex flex-col rounded-2xl border border-white/10 bg-[#121824] p-5 sm:p-6 gap-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3.5">
-              <div className="flex items-center gap-2.5">
-                <FolderOpen className="h-4 w-4 text-[#DC2626] shrink-0" />
-                <h2 className="text-base font-bold text-white">Rascunhos Salvos</h2>
-                <span className="font-mono-tabular text-xs font-semibold text-zinc-400">
-                  {drafts.length}/10
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={!hasActiveProject}
-                  onClick={onSaveCurrentDraft}
-                  title={
-                    hasActiveProject
-                      ? 'Salvar projeto atual nos rascunhos'
-                      : 'Crie ou abra um projeto para salvar um rascunho'
-                  }
-                  className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-[#0B0F17] px-3 text-xs font-semibold text-zinc-200 hover:border-white/35 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:border-white/15 disabled:hover:text-zinc-200 transition whitespace-nowrap"
-                >
-                  <Save className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" />
-                  <span>Salvar Atual</span>
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#DC2626]/30 bg-[#DC2626]/12 text-[#DC2626]">
+                    <Gauge className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white group-hover/item:text-[#DC2626] transition">
+                      Onboard + Telemetria
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-snug text-zinc-400">
+                      Vídeo GoPro com velocímetro e traçado GPS
+                    </p>
+                  </div>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => backupInputRef.current?.click()}
-                  className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-[#0B0F17] px-3 text-xs font-semibold text-white hover:border-[#DC2626] transition whitespace-nowrap"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    photoOnlyInputRef.current?.click();
+                  }}
+                  className="group/item flex items-start gap-3 rounded-xl border border-white/10 bg-[#080B10]/85 p-3.5 hover:border-[#DC2626]/70 hover:bg-[#111722] transition"
                 >
-                  <Upload className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" />
-                  <span>Importar Arquivo (.pitstop / .json)</span>
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-amber-400/25 bg-amber-400/10 text-[#FACC15]">
+                    <Award className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white group-hover/item:text-[#FACC15] transition">
+                      Foto / Card de Pódio
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-snug text-zinc-400">
+                      Arte oficial de etapa e classificação
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    backupInputRef.current?.click();
+                  }}
+                  className="group/item flex items-start gap-3 rounded-xl border border-white/10 bg-[#080B10]/85 p-3.5 hover:border-[#DC2626]/70 hover:bg-[#111722] transition"
+                >
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/15 bg-zinc-900 text-zinc-200">
+                    <FolderOpen className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white group-hover/item:text-white transition">
+                      Importar Projeto
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-snug text-zinc-400">
+                      Abrir rascunho .pitstop ou sessão .json
+                    </p>
+                  </div>
                 </button>
               </div>
             </div>
+          </section>
 
-            {drafts.length === 0 ? (
-              <div className="flex flex-1 min-h-[260px] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-white/10 bg-[#0B0F17]/55 px-6 py-10 text-center">
-                <Clapperboard className="h-10 w-10 text-zinc-600" />
-                <p className="max-w-sm text-sm text-zinc-400 leading-relaxed">
-                  Nenhum rascunho salvo offline ainda. Seus projetos aparecerão aqui para edição rápida.
-                </p>
+          {/* COMPACT SAVED DRAFTS STRIP */}
+          {drafts.length === 0 ? (
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0D1119]/85 px-4 py-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FolderOpen className="h-4 w-4 text-[#DC2626] shrink-0" />
+                <span className="text-xs font-bold text-white whitespace-nowrap">
+                  Rascunhos Salvos
+                </span>
+                <span className="font-mono-tabular text-xs text-zinc-500">0/10</span>
+                <span className="hidden sm:inline text-zinc-600" aria-hidden="true">
+                  ·
+                </span>
+                <span className="truncate text-xs text-zinc-400">
+                  Nenhum rascunho salvo offline · Seus projetos aparecerão aqui
+                </span>
               </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 content-start">
+
+              {hasActiveProject && (
+                <button
+                  type="button"
+                  onClick={onSaveCurrentDraft}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-[#080B10] px-3 text-xs font-semibold text-zinc-200 hover:border-[#DC2626] hover:text-white transition whitespace-nowrap"
+                >
+                  <Save className="h-3.5 w-3.5 text-[#DC2626]" />
+                  <span>Salvar Atual</span>
+                </button>
+              )}
+            </section>
+          ) : (
+            <section className="rounded-xl border border-white/10 bg-[#0D1119]/90 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                <div className="flex items-center gap-2">
+                  <FolderOpen className="h-4 w-4 text-[#DC2626] shrink-0" />
+                  <h2 className="text-sm font-bold text-white">Rascunhos Salvos</h2>
+                  <span className="font-mono-tabular text-xs font-semibold text-zinc-400">
+                    {drafts.length}/10
+                  </span>
+                </div>
+
+                {hasActiveProject && (
+                  <button
+                    type="button"
+                    onClick={onSaveCurrentDraft}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/15 bg-[#080B10] px-3 text-xs font-semibold text-zinc-200 hover:border-[#DC2626] hover:text-white transition whitespace-nowrap"
+                  >
+                    <Save className="h-3.5 w-3.5 text-[#DC2626]" />
+                    <span>Salvar Atual</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {drafts.map((draft) => (
                   <div
                     key={draft.id}
-                    className="flex flex-col justify-between gap-2.5 rounded-xl border border-white/10 bg-[#0B0F17] p-3.5 hover:border-white/20 transition"
+                    className="flex flex-col justify-between gap-2 rounded-xl border border-white/10 bg-[#080B10] p-3 hover:border-white/20 transition"
                   >
                     <div className="min-w-0">
                       <div className="flex items-start justify-between gap-2">
@@ -399,11 +521,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 pt-2 border-t border-white/8">
+                    <div className="flex items-center gap-1.5 pt-1.5 border-t border-white/8">
                       <button
                         type="button"
                         onClick={() => onOpenDraft(draft)}
-                        className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#DC2626] px-3 text-xs font-bold text-white hover:bg-[#B91C1C] transition whitespace-nowrap"
+                        className="inline-flex min-h-[36px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#DC2626] px-3 text-xs font-bold text-white hover:bg-[#B91C1C] transition whitespace-nowrap"
                       >
                         <FolderOpen className="h-3.5 w-3.5 shrink-0" />
                         <span>Abrir</span>
@@ -413,7 +535,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         type="button"
                         onClick={() => onDownloadDraftBackup(draft)}
                         title="Baixar Backup (.pitstop)"
-                        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-zinc-900 px-2.5 text-xs font-semibold text-zinc-200 hover:border-white/30 hover:text-white transition whitespace-nowrap"
+                        className="inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-zinc-900 px-2.5 text-xs font-semibold text-zinc-200 hover:border-white/30 hover:text-white transition whitespace-nowrap"
                       >
                         <Download className="h-3.5 w-3.5 text-[#FACC15]" />
                         <span>.pitstop</span>
@@ -424,7 +546,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         onClick={() => onDuplicateDraft(draft.id)}
                         title="Duplicar rascunho"
                         aria-label="Duplicar rascunho"
-                        className="flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl border border-white/12 bg-zinc-900 text-zinc-300 hover:border-white/30 hover:text-white transition"
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-zinc-900 text-zinc-300 hover:border-white/30 hover:text-white transition"
                       >
                         <Copy className="h-3.5 w-3.5" />
                       </button>
@@ -434,7 +556,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         onClick={() => onDeleteDraft(draft.id)}
                         title="Excluir rascunho"
                         aria-label="Excluir rascunho"
-                        className="flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-xl border border-white/12 bg-zinc-900 text-zinc-400 hover:text-[#DC2626] transition"
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-zinc-900 text-zinc-400 hover:text-[#DC2626] transition"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -442,17 +564,17 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   </div>
                 ))}
               </div>
-            )}
-          </section>
-        </div>
-      </div>
+            </section>
+          )}
+        </main>
 
-      {/* MINIMALIST CENTERED FOOTER */}
-      <footer className="mx-auto mt-6 w-full max-w-6xl xl:max-w-7xl border-t border-white/8 pt-4 text-center">
-        <span className="text-xs font-medium text-zinc-400">
-          Desenvolvido por Márlon Zill · PitStop-Sports
-        </span>
-      </footer>
+        {/* MINIMALIST CENTERED FOOTER */}
+        <footer className="w-full border-t border-white/8 pt-3.5 text-center">
+          <span className="text-xs font-medium text-zinc-400">
+            Desenvolvido por Márlon Zill · PitStop-Sports
+          </span>
+        </footer>
+      </div>
 
       {/* CREW PROFILE MODAL */}
       {showCrewModal && (

@@ -94,7 +94,7 @@ export interface TimelineClip {
   type: 'image' | 'video';
   src: string;
   fileName: string;
-  rawDuration: number; // Max duration of source (video length or 60s for image)
+  rawDuration: number; // Max duration of source (video length up to 1800s or image duration)
   trimStart: number; // Source start sec
   trimEnd: number; // Source end sec
   speed: ClipSpeed;
@@ -104,6 +104,9 @@ export interface TimelineClip {
   panY: number; // -1.25..1.25
   zoom: number; // 1..3
   kenBurns: boolean;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  metadataResolved?: boolean;
 }
 
 export interface TrackPoint {

@@ -13,6 +13,8 @@ import {
   Trash2,
   Type,
   Volume2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type {
   ClipSpeed,
@@ -75,8 +77,49 @@ const TRANSITION_OPTIONS: Array<{ id: ClipTransitionType; label: string; title: 
   { id: 'fade', label: 'Fade Escuro', title: 'Fade Escuro suave' },
 ];
 
-function formatShortSec(sec: number): string {
+function formatTimelineReadout(sec: number, totalDuration: number): string {
+  if (totalDuration >= 60) {
+    const s = Math.max(0, Math.floor(sec));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
   return `${sec.toFixed(1)}s`;
+}
+
+function formatRulerTick(sec: number, totalDuration: number): string {
+  if (totalDuration >= 60) {
+    const s = Math.max(0, Math.round(sec));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
+  return `${Number(sec.toFixed(1))}s`;
+}
+
+function formatClipDurationLabel(sec: number, showDecimal = true): string {
+  if (sec >= 60) {
+    const whole = Math.floor(sec);
+    const m = Math.floor(whole / 60);
+    const s = whole % 60;
+    if (showDecimal) {
+      const dec = Math.floor((sec - whole) * 10);
+      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${dec}`;
+    }
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${sec.toFixed(1)}s`;
+}
+
+function getResolutionBadge(clip: TimelineClip): string | null {
+  if (clip.type !== 'video' || !clip.sourceWidth || !clip.sourceHeight) return null;
+  const maxDim = Math.max(clip.sourceWidth, clip.sourceHeight);
+  const minDim = Math.min(clip.sourceWidth, clip.sourceHeight);
+  if (maxDim >= 3840 || minDim >= 2160) return '4K';
+  if (maxDim >= 2560 || minDim >= 1440) return '2.7K';
+  if (maxDim >= 1920 || minDim >= 1080) return '1080p';
+  if (maxDim >= 1280 || minDim >= 720) return '720p';
+  return `${clip.sourceWidth}×${clip.sourceHeight}`;
 }
 
 export const TimelineStudio: React.FC<TimelineStudioProps> = ({
@@ -106,6 +149,7 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
   const needleLineRef = useRef<HTMLDivElement | null>(null);
   const [showOverlayTracks, setShowOverlayTracks] = useState(true);
   const [showClipInspector, setShowClipInspector] = useState(compactMode || !videoOnlyMode);
+  const [timelineZoom, setTimelineZoom] = useState(1);
 
   const totalDuration = useMemo(() => getTotalTimelineDuration(state), [state]);
   const segments = useMemo(() => getClipSegments(state.clips), [state.clips]);
@@ -113,8 +157,25 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
     state.clips.find((c) => c.id === selectedClipId) || state.clips[0] || null;
   const selectedSeg = segments.find((s) => s.clip.id === selectedClip?.id) || segments[0] || null;
 
-  // Compute ruler ticks
-  const rulerStep = totalDuration <= 12 ? 1 : totalDuration <= 30 ? 2 : totalDuration <= 60 ? 5 : 10;
+  // Compute adaptive ruler ticks based on total duration and zoom factor
+  const effectiveSpan = totalDuration / Math.max(1, timelineZoom);
+  const rulerStep =
+    effectiveSpan <= 12
+      ? 1
+      : effectiveSpan <= 30
+      ? 2
+      : effectiveSpan <= 60
+      ? 5
+      : effectiveSpan <= 150
+      ? 10
+      : effectiveSpan <= 300
+      ? 15
+      : effectiveSpan <= 600
+      ? 30
+      : effectiveSpan <= 1200
+      ? 60
+      : 120;
+
   const ticks = useMemo(() => {
     const arr: number[] = [];
     for (let t = 0; t <= totalDuration + 0.01; t += rulerStep) {
@@ -354,10 +415,53 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          {/* Timeline Zoom Controls for long videos up to 30 min */}
+          <div className="hidden sm:flex items-center gap-1 rounded-lg border border-white/10 bg-zinc-900/90 px-1.5 py-0.5">
+            <button
+              type="button"
+              onClick={() => setTimelineZoom((z) => Math.max(1, Number((z - 1).toFixed(1))))}
+              title="Diminuir zoom da timeline"
+              aria-label="Diminuir zoom da timeline"
+              className="flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:text-white transition"
+            >
+              <ZoomOut className="h-3 w-3" />
+            </button>
+            <input
+              type="range"
+              min={1}
+              max={30}
+              step={0.5}
+              value={timelineZoom}
+              onChange={(e) => setTimelineZoom(Number.parseFloat(e.target.value) || 1)}
+              aria-label="Zoom da linha do tempo"
+              className="studio-slider w-16"
+            />
+            <button
+              type="button"
+              onClick={() => setTimelineZoom((z) => Math.min(30, Number((z + 1).toFixed(1))))}
+              title="Aumentar zoom da timeline"
+              aria-label="Aumentar zoom da timeline"
+              className="flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:text-white transition"
+            >
+              <ZoomIn className="h-3 w-3" />
+            </button>
+            {timelineZoom > 1 && (
+              <button
+                type="button"
+                onClick={() => setTimelineZoom(1)}
+                title="Ajustar timeline na tela (1x)"
+                className="rounded px-1 font-mono-tabular text-[10px] font-bold text-[#FACC15] hover:bg-white/10 transition"
+              >
+                {timelineZoom.toFixed(timelineZoom % 1 === 0 ? 0 : 1)}x
+              </button>
+            )}
+          </div>
+
           <span className="font-mono-tabular text-[11px] font-semibold text-zinc-200 whitespace-nowrap">
-            {formatShortSec(currentTime)} <span className="text-zinc-500">/</span>{' '}
-            {formatShortSec(totalDuration)}
+            {formatTimelineReadout(currentTime, totalDuration)}{' '}
+            <span className="text-zinc-500">/</span>{' '}
+            {formatTimelineReadout(totalDuration, totalDuration)}
           </span>
 
           {videoOnlyMode && !compactMode && selectedClip && !isTransparent && (
@@ -403,184 +507,155 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
               : 'max-h-[125px] overflow-y-auto studio-scroll'
           }`}
         >
-          {/* RULER + TRACKS CANVAS */}
-          <div className="relative rounded-xl border border-white/10 bg-zinc-950/90 p-1.5 pt-1">
-            {/* Seconds Ruler */}
-            <div
-              ref={rulerTrackRef}
-              onPointerDown={handleRulerPointerDown}
-              onPointerMove={handleRulerPointerMove}
-              className="relative h-5 w-full cursor-ew-resize touch-none border-b border-white/10"
-            >
-              {ticks.map((t) => {
-                const pct = (t / Math.max(0.1, totalDuration)) * 100;
-                return (
-                  <div
-                    key={t}
-                    style={{ left: `${pct}%` }}
-                    className="pointer-events-none absolute top-0 flex -translate-x-1/2 flex-col items-center"
-                  >
-                    <span className="font-mono-tabular text-[9px] font-medium text-zinc-400">
-                      {t}s
-                    </span>
-                    <span className="h-1 w-px bg-zinc-600" />
-                  </div>
-                );
-              })}
-
-              {/* Playhead Handle on Ruler */}
+          {/* RULER + TRACKS CANVAS (SCROLLABLE WHEN ZOOMED FOR LONG 30-MIN VIDEOS) */}
+          <div className="relative rounded-xl border border-white/10 bg-zinc-950/90 p-1.5 pt-1 overflow-x-auto studio-scroll">
+            <div style={{ width: `${timelineZoom * 100}%`, minWidth: '100%' }}>
+              {/* Adaptive Time Ruler */}
               <div
-                ref={rulerHandleRef}
-                style={{ left: `${needlePct}%` }}
-                className="pointer-events-none absolute top-0 bottom-0 z-30 -translate-x-1/2"
+                ref={rulerTrackRef}
+                onPointerDown={handleRulerPointerDown}
+                onPointerMove={handleRulerPointerMove}
+                className="relative h-5 w-full cursor-ew-resize touch-none border-b border-white/10"
               >
-                <div className="h-2.5 w-2.5 -translate-y-0.5 rounded-sm bg-[#DC2626] ring-2 ring-white/80 rotate-45 mx-auto" />
+                {ticks.map((t) => {
+                  const pct = (t / Math.max(0.1, totalDuration)) * 100;
+                  const alignClass =
+                    pct < 2
+                      ? 'translate-x-0 items-start'
+                      : pct > 97
+                      ? '-translate-x-full items-end'
+                      : '-translate-x-1/2 items-center';
+                  return (
+                    <div
+                      key={t}
+                      style={{ left: `${pct}%` }}
+                      className={`pointer-events-none absolute top-0 flex flex-col ${alignClass}`}
+                    >
+                      <span className="font-mono-tabular text-[9px] font-medium text-zinc-400">
+                        {formatRulerTick(t, totalDuration)}
+                      </span>
+                      <span className="h-1 w-px bg-zinc-600" />
+                    </div>
+                  );
+                })}
+
+                {/* Playhead Handle on Ruler */}
+                <div
+                  ref={rulerHandleRef}
+                  style={{ left: `${needlePct}%` }}
+                  className="pointer-events-none absolute top-0 bottom-0 z-30 -translate-x-1/2"
+                >
+                  <div className="h-2.5 w-2.5 -translate-y-0.5 rounded-sm bg-[#DC2626] ring-2 ring-white/80 rotate-45 mx-auto" />
+                </div>
               </div>
-            </div>
 
-            {/* Vertical Red Playhead Line across tracks */}
-            <div className="relative mt-1 space-y-1">
-              <div
-                ref={needleLineRef}
-                style={{ left: `${needlePct}%` }}
-                className="pointer-events-none absolute top-0 bottom-0 z-20 w-0.5 -translate-x-1/2 bg-[#DC2626] shadow-[0_0_8px_rgba(220,38,38,0.9)]"
-              />
+              {/* Vertical Red Playhead Line across tracks */}
+              <div className="relative mt-1 space-y-1">
+                <div
+                  ref={needleLineRef}
+                  style={{ left: `${needlePct}%` }}
+                  className="pointer-events-none absolute top-0 bottom-0 z-20 w-0.5 -translate-x-1/2 bg-[#DC2626] shadow-[0_0_8px_rgba(220,38,38,0.9)]"
+                />
 
-              {/* TRACK 1: MULTI-CLIP VIDEO / PHOTO SEQUENCE */}
-              {isTransparent ? (
-                <div className="flex h-9 items-center justify-center rounded-lg border border-dashed border-amber-400/30 bg-amber-500/5 text-[11px] font-medium text-amber-300">
-                  Modo Fundo Transparente (Strava) ativo — trilha de fundo desativada
-                </div>
-              ) : (
-                <div className="flex h-10 w-full items-stretch gap-0.5 rounded-lg bg-zinc-900/70 p-0.5">
-                  {segments.map((seg, idx) => {
-                    const widthPct = (seg.durationSec / Math.max(0.1, totalDuration)) * 100;
-                    const isSel = seg.clip.id === selectedClip?.id;
-                    const curTransIdx = TRANSITION_ORDER.indexOf(seg.clip.transitionIn);
-                    const nextTrans =
-                      TRANSITION_ORDER[(curTransIdx >= 0 ? curTransIdx + 1 : 1) % TRANSITION_ORDER.length];
+                {/* TRACK 1: MULTI-CLIP VIDEO / PHOTO SEQUENCE */}
+                {isTransparent ? (
+                  <div className="flex h-9 items-center justify-center rounded-lg border border-dashed border-amber-400/30 bg-amber-500/5 text-[11px] font-medium text-amber-300">
+                    Modo Fundo Transparente (Strava) ativo — trilha de fundo desativada
+                  </div>
+                ) : (
+                  <div className="flex h-10 w-full items-stretch gap-0.5 rounded-lg bg-zinc-900/70 p-0.5">
+                    {segments.map((seg, idx) => {
+                      const widthPct = (seg.durationSec / Math.max(0.1, totalDuration)) * 100;
+                      const isSel = seg.clip.id === selectedClip?.id;
+                      const curTransIdx = TRANSITION_ORDER.indexOf(seg.clip.transitionIn);
+                      const nextTrans =
+                        TRANSITION_ORDER[(curTransIdx >= 0 ? curTransIdx + 1 : 1) % TRANSITION_ORDER.length];
+                      const resBadge = getResolutionBadge(seg.clip);
 
-                    return (
-                      <div
-                        key={seg.clip.id}
-                        style={{ width: `${Math.max(4, widthPct)}%` }}
-                        onClick={() => {
-                          onSelectClip(seg.clip.id);
-                          if (currentTime < seg.startSec || currentTime > seg.endSec) {
-                            onSeek(Number((seg.startSec + 0.05).toFixed(2)));
-                          }
-                        }}
-                        className={`relative flex min-w-0 cursor-pointer items-center gap-1.5 overflow-hidden rounded-md border px-2 transition ${
-                          isSel
-                            ? 'border-white bg-zinc-800 ring-1 ring-[#DC2626]'
-                            : 'border-white/15 bg-zinc-900 hover:border-white/35'
-                        }`}
-                      >
-                        {idx > 0 && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onUpdateClip(seg.clip.id, { transitionIn: nextTrans });
-                            }}
-                            title="Alternar transição de entrada"
-                            className="shrink-0 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-300 border border-white/15 hover:border-[#DC2626]"
-                          >
-                            {TRANSITION_LABELS[seg.clip.transitionIn] || 'Corte'}
-                          </button>
-                        )}
-                        {seg.clip.type === 'video' ? (
-                          <Film className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" />
-                        ) : (
-                          <ImageIcon className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-[11px] font-bold text-white">
-                            {idx + 1}. {seg.clip.fileName}
-                          </div>
-                          <div className="flex items-center gap-1.5 font-mono-tabular text-[9px] text-zinc-400">
-                            <span>{seg.durationSec.toFixed(1)}s</span>
-                            {seg.clip.type === 'video' && seg.clip.speed !== 1 && (
-                              <span className="text-[#FACC15] font-bold">{seg.clip.speed}x</span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* TRACKS 2+: OVERLAYS & FREE TEXTS IN/OUT BARS */}
-              {!videoOnlyMode && showOverlayTracks && overlayTracks.length > 0 && (
-                <div className="space-y-1 pt-0.5 max-h-[120px] overflow-y-auto studio-scroll pr-0.5">
-                  {overlayTracks.map((track) => {
-                    const effEnd =
-                      track.endTime !== null
-                        ? Math.min(totalDuration, Math.max(track.startTime + 0.2, track.endTime))
-                        : totalDuration;
-                    const leftPct = (track.startTime / Math.max(0.1, totalDuration)) * 100;
-                    const widthPct = Math.max(
-                      4,
-                      ((effEnd - track.startTime) / Math.max(0.1, totalDuration)) * 100
-                    );
-                    const isSel =
-                      selectedElement?.kind === track.sel.kind &&
-                      selectedElement?.id === track.sel.id;
-
-                    return (
-                      <div
-                        key={`${track.sel.kind}-${track.sel.id}`}
-                        className="relative h-7 w-full rounded bg-zinc-900/50"
-                      >
+                      return (
                         <div
-                          style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                          onPointerDown={(e) =>
-                            handleOverlayBarPointerDown(
-                              track.sel,
-                              'move',
-                              track.startTime,
-                              effEnd,
-                              e
-                            )
-                          }
-                          onPointerMove={handleOverlayBarPointerMove}
-                          onPointerUp={handleOverlayBarPointerUp}
-                          className={`absolute top-0.5 bottom-0.5 flex items-center justify-between rounded border px-1.5 cursor-grab active:cursor-grabbing touch-none transition ${
-                            track.colorClass
-                          } ${isSel ? 'ring-1 ring-white' : ''}`}
+                          key={seg.clip.id}
+                          style={{ width: `${Math.max(4, widthPct)}%` }}
+                          onClick={() => {
+                            onSelectClip(seg.clip.id);
+                            if (currentTime < seg.startSec || currentTime > seg.endSec) {
+                              onSeek(Number((seg.startSec + 0.05).toFixed(2)));
+                            }
+                          }}
+                          className={`relative flex min-w-0 cursor-pointer items-center gap-1.5 overflow-hidden rounded-md border px-2 transition ${
+                            isSel
+                              ? 'border-white bg-zinc-800 ring-1 ring-[#DC2626]'
+                              : 'border-white/15 bg-zinc-900 hover:border-white/35'
+                          }`}
                         >
-                          {/* Left Trim In Handle */}
-                          <div
-                            onPointerDown={(e) =>
-                              handleOverlayBarPointerDown(
-                                track.sel,
-                                'start',
-                                track.startTime,
-                                effEnd,
-                                e
-                              )
-                            }
-                            onPointerMove={handleOverlayBarPointerMove}
-                            onPointerUp={handleOverlayBarPointerUp}
-                            title="Arrastar Entrada (In)"
-                            className="h-full w-2.5 shrink-0 cursor-ew-resize rounded-l bg-white/30 hover:bg-white"
-                          />
-
-                          <div className="flex min-w-0 flex-1 items-center gap-1 px-1 text-[10px] font-bold truncate">
-                            {track.isText && <Type className="h-2.5 w-2.5 shrink-0" />}
-                            <span className="truncate">{track.label}</span>
-                            <span className="ml-auto font-mono-tabular text-[9px] opacity-85 shrink-0">
-                              {track.startTime.toFixed(1)}–{effEnd.toFixed(1)}s
-                            </span>
+                          {idx > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onUpdateClip(seg.clip.id, { transitionIn: nextTrans });
+                              }}
+                              title="Alternar transição de entrada"
+                              className="shrink-0 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-300 border border-white/15 hover:border-[#DC2626]"
+                            >
+                              {TRANSITION_LABELS[seg.clip.transitionIn] || 'Corte'}
+                            </button>
+                          )}
+                          {seg.clip.type === 'video' ? (
+                            <Film className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" />
+                          ) : (
+                            <ImageIcon className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[11px] font-bold text-white">
+                              {idx + 1}. {seg.clip.fileName}
+                            </div>
+                            <div className="flex items-center gap-1.5 font-mono-tabular text-[9px] text-zinc-400">
+                              <span>{formatClipDurationLabel(seg.durationSec, false)}</span>
+                              {resBadge && (
+                                <span className="rounded bg-white/10 px-1 font-bold text-zinc-200">
+                                  {resBadge}
+                                </span>
+                              )}
+                              {seg.clip.type === 'video' && seg.clip.speed !== 1 && (
+                                <span className="text-[#FACC15] font-bold">{seg.clip.speed}x</span>
+                              )}
+                            </div>
                           </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
-                          {/* Right Trim Out Handle */}
+                {/* TRACKS 2+: OVERLAYS & FREE TEXTS IN/OUT BARS */}
+                {!videoOnlyMode && showOverlayTracks && overlayTracks.length > 0 && (
+                  <div className="space-y-1 pt-0.5 max-h-[120px] overflow-y-auto studio-scroll pr-0.5">
+                    {overlayTracks.map((track) => {
+                      const effEnd =
+                        track.endTime !== null
+                          ? Math.min(totalDuration, Math.max(track.startTime + 0.2, track.endTime))
+                          : totalDuration;
+                      const leftPct = (track.startTime / Math.max(0.1, totalDuration)) * 100;
+                      const widthPct = Math.max(
+                        4,
+                        ((effEnd - track.startTime) / Math.max(0.1, totalDuration)) * 100
+                      );
+                      const isSel =
+                        selectedElement?.kind === track.sel.kind &&
+                        selectedElement?.id === track.sel.id;
+
+                      return (
+                        <div
+                          key={`${track.sel.kind}-${track.sel.id}`}
+                          className="relative h-7 w-full rounded bg-zinc-900/50"
+                        >
                           <div
+                            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                             onPointerDown={(e) =>
                               handleOverlayBarPointerDown(
                                 track.sel,
-                                'end',
+                                'move',
                                 track.startTime,
                                 effEnd,
                                 e
@@ -588,15 +663,58 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                             }
                             onPointerMove={handleOverlayBarPointerMove}
                             onPointerUp={handleOverlayBarPointerUp}
-                            title="Arrastar Saída (Out)"
-                            className="h-full w-2.5 shrink-0 cursor-ew-resize rounded-r bg-white/30 hover:bg-white"
-                          />
+                            className={`absolute top-0.5 bottom-0.5 flex items-center justify-between rounded border px-1.5 cursor-grab active:cursor-grabbing touch-none transition ${
+                              track.colorClass
+                            } ${isSel ? 'ring-1 ring-white' : ''}`}
+                          >
+                            {/* Left Trim In Handle */}
+                            <div
+                              onPointerDown={(e) =>
+                                handleOverlayBarPointerDown(
+                                  track.sel,
+                                  'start',
+                                  track.startTime,
+                                  effEnd,
+                                  e
+                                )
+                              }
+                              onPointerMove={handleOverlayBarPointerMove}
+                              onPointerUp={handleOverlayBarPointerUp}
+                              title="Arrastar Entrada (In)"
+                              className="h-full w-2.5 shrink-0 cursor-ew-resize rounded-l bg-white/30 hover:bg-white"
+                            />
+
+                            <div className="flex min-w-0 flex-1 items-center gap-1 px-1 text-[10px] font-bold truncate">
+                              {track.isText && <Type className="h-2.5 w-2.5 shrink-0" />}
+                              <span className="truncate">{track.label}</span>
+                              <span className="ml-auto font-mono-tabular text-[9px] opacity-85 shrink-0">
+                                {formatClipDurationLabel(track.startTime, false)}–{formatClipDurationLabel(effEnd, false)}
+                              </span>
+                            </div>
+
+                            {/* Right Trim Out Handle */}
+                            <div
+                              onPointerDown={(e) =>
+                                handleOverlayBarPointerDown(
+                                  track.sel,
+                                  'end',
+                                  track.startTime,
+                                  effEnd,
+                                  e
+                                )
+                              }
+                              onPointerMove={handleOverlayBarPointerMove}
+                              onPointerUp={handleOverlayBarPointerUp}
+                              title="Arrastar Saída (Out)"
+                              className="h-full w-2.5 shrink-0 cursor-ew-resize rounded-r bg-white/30 hover:bg-white"
+                            />
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -754,104 +872,116 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                 <>
                   {selectedClip.type === 'video' ? (
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-mono-tabular text-zinc-300">
-                    <span>In: {selectedClip.trimStart.toFixed(1)}s</span>
-                    <span className="font-bold text-white">
-                      Corte: {selectedSeg?.durationSec.toFixed(1)}s (Orig {selectedClip.rawDuration.toFixed(1)}s)
-                    </span>
-                    <span>Out: {selectedClip.trimEnd.toFixed(1)}s</span>
-                  </div>
+                  {(() => {
+                    const nudgeStep = selectedClip.rawDuration > 120 ? 1.0 : 0.2;
+                    const nudgeLabel = nudgeStep >= 1 ? '1s' : '0.2s';
+                    return (
+                      <>
+                        <div className="flex items-center justify-between text-xs font-mono-tabular text-zinc-300">
+                          <span>In: {formatClipDurationLabel(selectedClip.trimStart)}</span>
+                          <span className="font-bold text-white">
+                            Corte: {formatClipDurationLabel(selectedSeg?.durationSec ?? 0)} (Orig{' '}
+                            {formatClipDurationLabel(selectedClip.rawDuration)})
+                          </span>
+                          <span>Out: {formatClipDurationLabel(selectedClip.trimEnd)}</span>
+                        </div>
 
-                  <div
-                    ref={trimBarRef}
-                    onPointerMove={handleTrimPointerMove}
-                    onPointerUp={handleTrimPointerUp}
-                    onPointerCancel={handleTrimPointerUp}
-                    className="relative h-8 w-full rounded-xl border border-white/15 bg-zinc-950 touch-none"
-                  >
-                    <div
-                      style={{
-                        left: `${(selectedClip.trimStart / Math.max(0.5, selectedClip.rawDuration)) * 100}%`,
-                        width: `${Math.max(
-                          4,
-                          ((selectedClip.trimEnd - selectedClip.trimStart) /
-                            Math.max(0.5, selectedClip.rawDuration)) *
-                            100
-                        )}%`,
-                      }}
-                      className="absolute top-0.5 bottom-0.5 rounded-lg bg-[#DC2626]/30 border-y-2 border-[#DC2626]"
-                    >
-                      <div
-                        onPointerDown={(e) => handleTrimPointerDown('in', e)}
-                        className="absolute -left-2.5 top-0 bottom-0 w-5 cursor-ew-resize rounded-l-lg bg-[#DC2626] flex items-center justify-center shadow"
-                      >
-                        <div className="h-4 w-0.5 bg-white rounded-full" />
-                      </div>
-                      <div
-                        onPointerDown={(e) => handleTrimPointerDown('out', e)}
-                        className="absolute -right-2.5 top-0 bottom-0 w-5 cursor-ew-resize rounded-r-lg bg-[#DC2626] flex items-center justify-center shadow"
-                      >
-                        <div className="h-4 w-0.5 bg-white rounded-full" />
-                      </div>
-                    </div>
-                  </div>
+                        <div
+                          ref={trimBarRef}
+                          onPointerMove={handleTrimPointerMove}
+                          onPointerUp={handleTrimPointerUp}
+                          onPointerCancel={handleTrimPointerUp}
+                          className="relative h-8 w-full rounded-xl border border-white/15 bg-zinc-950 touch-none"
+                        >
+                          <div
+                            style={{
+                              left: `${(selectedClip.trimStart / Math.max(0.5, selectedClip.rawDuration)) * 100}%`,
+                              width: `${Math.max(
+                                4,
+                                ((selectedClip.trimEnd - selectedClip.trimStart) /
+                                  Math.max(0.5, selectedClip.rawDuration)) *
+                                  100
+                              )}%`,
+                            }}
+                            className="absolute top-0.5 bottom-0.5 rounded-lg bg-[#DC2626]/30 border-y-2 border-[#DC2626]"
+                          >
+                            <div
+                              onPointerDown={(e) => handleTrimPointerDown('in', e)}
+                              className="absolute -left-2.5 top-0 bottom-0 w-5 cursor-ew-resize rounded-l-lg bg-[#DC2626] flex items-center justify-center shadow"
+                            >
+                              <div className="h-4 w-0.5 bg-white rounded-full" />
+                            </div>
+                            <div
+                              onPointerDown={(e) => handleTrimPointerDown('out', e)}
+                              className="absolute -right-2.5 top-0 bottom-0 w-5 cursor-ew-resize rounded-r-lg bg-[#DC2626] flex items-center justify-center shadow"
+                            >
+                              <div className="h-4 w-0.5 bg-white rounded-full" />
+                            </div>
+                          </div>
+                        </div>
 
-                  {/* Fine Touch Nudge Buttons */}
-                  <div className="grid grid-cols-4 gap-1.5 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateClip(selectedClip.id, {
-                          trimStart: Math.max(0, Number((selectedClip.trimStart - 0.2).toFixed(1))),
-                        })
-                      }
-                      className="min-h-[40px] rounded-xl border border-white/10 bg-zinc-950 px-2 text-xs font-semibold text-zinc-300 hover:border-white/25 whitespace-nowrap"
-                    >
-                      In -0.2s
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateClip(selectedClip.id, {
-                          trimStart: Math.min(
-                            selectedClip.trimEnd - 0.5,
-                            Number((selectedClip.trimStart + 0.2).toFixed(1))
-                          ),
-                        })
-                      }
-                      className="min-h-[40px] rounded-xl border border-white/10 bg-zinc-950 px-2 text-xs font-semibold text-zinc-300 hover:border-white/25 whitespace-nowrap"
-                    >
-                      In +0.2s
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateClip(selectedClip.id, {
-                          trimEnd: Math.max(
-                            selectedClip.trimStart + 0.5,
-                            Number((selectedClip.trimEnd - 0.2).toFixed(1))
-                          ),
-                        })
-                      }
-                      className="min-h-[40px] rounded-xl border border-white/10 bg-zinc-950 px-2 text-xs font-semibold text-zinc-300 hover:border-white/25 whitespace-nowrap"
-                    >
-                      Out -0.2s
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateClip(selectedClip.id, {
-                          trimEnd: Math.min(
-                            selectedClip.rawDuration,
-                            Number((selectedClip.trimEnd + 0.2).toFixed(1))
-                          ),
-                        })
-                      }
-                      className="min-h-[40px] rounded-xl border border-white/10 bg-zinc-950 px-2 text-xs font-semibold text-zinc-300 hover:border-white/25 whitespace-nowrap"
-                    >
-                      Out +0.2s
-                    </button>
-                  </div>
+                        {/* Fine Touch Nudge Buttons */}
+                        <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateClip(selectedClip.id, {
+                                trimStart: Math.max(
+                                  0,
+                                  Number((selectedClip.trimStart - nudgeStep).toFixed(1))
+                                ),
+                              })
+                            }
+                            className="min-h-[40px] rounded-xl border border-white/10 bg-zinc-950 px-2 text-xs font-semibold text-zinc-300 hover:border-white/25 whitespace-nowrap"
+                          >
+                            In -{nudgeLabel}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateClip(selectedClip.id, {
+                                trimStart: Math.min(
+                                  selectedClip.trimEnd - 0.5,
+                                  Number((selectedClip.trimStart + nudgeStep).toFixed(1))
+                                ),
+                              })
+                            }
+                            className="min-h-[40px] rounded-xl border border-white/10 bg-zinc-950 px-2 text-xs font-semibold text-zinc-300 hover:border-white/25 whitespace-nowrap"
+                          >
+                            In +{nudgeLabel}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateClip(selectedClip.id, {
+                                trimEnd: Math.max(
+                                  selectedClip.trimStart + 0.5,
+                                  Number((selectedClip.trimEnd - nudgeStep).toFixed(1))
+                                ),
+                              })
+                            }
+                            className="min-h-[40px] rounded-xl border border-white/10 bg-zinc-950 px-2 text-xs font-semibold text-zinc-300 hover:border-white/25 whitespace-nowrap"
+                          >
+                            Out -{nudgeLabel}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateClip(selectedClip.id, {
+                                trimEnd: Math.min(
+                                  selectedClip.rawDuration,
+                                  Number((selectedClip.trimEnd + nudgeStep).toFixed(1))
+                                ),
+                              })
+                            }
+                            className="min-h-[40px] rounded-xl border border-white/10 bg-zinc-950 px-2 text-xs font-semibold text-zinc-300 hover:border-white/25 whitespace-nowrap"
+                          >
+                            Out +{nudgeLabel}
+                          </button>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               ) : (
                 /* Photo clip duration control */

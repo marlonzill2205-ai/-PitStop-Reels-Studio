@@ -99,6 +99,7 @@ export interface RenderFrameOptions {
   hideOverlays?: boolean;
   disableBgCache?: boolean;
   previewMode?: boolean;
+  exportScale?: number;
 }
 
 let cachedMediaCanvas: HTMLCanvasElement | null = null;
@@ -2089,12 +2090,19 @@ export function renderStudioFrame(
       targetCtx.fillStyle = '#09090B';
       targetCtx.fillRect(0, 0, canvasW, canvasH);
 
-      const bufCanvas = needsIsolatedGrade ? getMediaBufferCanvas(canvasW, canvasH) : null;
+      const effExportScale =
+        !isPreviewMode && options?.exportScale && options.exportScale > 1
+          ? options.exportScale
+          : 1;
+      const bufW = Math.round(canvasW * effExportScale);
+      const bufH = Math.round(canvasH * effExportScale);
+      const bufCanvas = needsIsolatedGrade ? getMediaBufferCanvas(bufW, bufH) : null;
       const bctx = bufCanvas ? bufCanvas.getContext('2d') : targetCtx;
 
       if (bctx) {
         bctx.save();
         if (bufCanvas) {
+          bctx.setTransform(effExportScale, 0, 0, effExportScale, 0, 0);
           bctx.fillStyle = '#09090B';
           bctx.fillRect(0, 0, canvasW, canvasH);
         }
@@ -2338,7 +2346,10 @@ export function renderStudioFrame(
 
         if (bufCanvas) {
           if (needsIsolatedGrade) {
-            applyCanvasColorGrade(bctx, canvasW, canvasH, filterId, intensity);
+            bctx.save();
+            bctx.setTransform(1, 0, 0, 1, 0, 0);
+            applyCanvasColorGrade(bctx, bufW, bufH, filterId, intensity);
+            bctx.restore();
           }
           targetCtx.drawImage(bufCanvas, 0, 0, canvasW, canvasH);
         }
