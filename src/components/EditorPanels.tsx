@@ -48,6 +48,7 @@ import {
   Unlock,
   Upload,
   Users,
+  Volume2,
   X,
 } from 'lucide-react';
 import type {
@@ -108,7 +109,12 @@ import {
   resolveTelemetryTimeSec,
   sampleTelemetryAtTime,
 } from '../utils/telemetryParser';
-import { getClipOutputDuration, getTotalTimelineDuration } from '../utils/timeline';
+import { getClipOutputDuration, getTotalTimelineDuration, resolveClipAtTime } from '../utils/timeline';
+import {
+  startVoiceFilterPreview5s,
+  stopVoiceFilterPreview5s,
+  updateActiveVoicePreviewFilter,
+} from '../utils/voicePreviewAudio';
 import { ELEMENT_LABELS } from './CanvasPreview';
 import { CarBrandSvg, FlagSvg, SteeringWheelSvg, StopwatchSvg } from './RallyGraphics';
 
@@ -613,6 +619,14 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
   const sponsorLogoInputRef = useRef<HTMLInputElement | null>(null);
 
   const [confirmDeleteTrackKey, setConfirmDeleteTrackKey] = useState<string | null>(null);
+  const [voiceTestSecLeft, setVoiceTestSecLeft] = useState<number | null>(null);
+  const [voiceTestError, setVoiceTestError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      stopVoiceFilterPreview5s();
+    };
+  }, []);
 
   const [openByTab, setOpenByTab] = useState<Record<StudioTab, string | null>>({
     ...DEFAULT_OPEN_BY_TAB,
@@ -1974,8 +1988,9 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                 <button
                   key={preset.id}
                   type="button"
+                  title={preset.name}
                   onClick={() => onUpdateMedia({ visualFilter: preset.id })}
-                  className={`group flex w-[78px] shrink-0 flex-col items-center gap-1.5 rounded-xl p-1.5 transition ${
+                  className={`group flex w-[88px] shrink-0 flex-col items-center gap-1.5 rounded-xl p-1.5 transition ${
                     isActive
                       ? 'bg-[#DC2626]/15 ring-2 ring-[#DC2626]'
                       : 'bg-zinc-950 hover:bg-zinc-900 border border-white/10'
@@ -2116,13 +2131,21 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
 
         <AccordionSection
           id="trilha"
-          title="Trilha Sonora (MP3 / Áudio)"
+          title="Áudio, Trilha & Filtro de Voz"
           subtitle={
-            state.soundtrack?.src
-              ? `${state.soundtrack.fileName || 'Áudio anexado'} · ${
-                  state.soundtrack.enabled ? `${Math.round(state.soundtrack.volume * 100)}%` : 'Mudo'
-                }`
-              : 'Opcional · misturada com áudio do vídeo'
+            `${
+              state.media.voiceFilter === 'voice-focus'
+                ? 'Voz: Foco Máximo'
+                : state.media.voiceFilter === 'balanced'
+                ? 'Voz: Nítida + Motor'
+                : 'Voz: Original'
+            }${
+              state.soundtrack?.src
+                ? ` · ${state.soundtrack.fileName || 'Trilha'} (${
+                    state.soundtrack.enabled ? `${Math.round(state.soundtrack.volume * 100)}%` : 'Mudo'
+                  })`
+                : ''
+            }`
           }
           icon={<Music className="h-5 w-5" />}
           isOpen={curOpen === 'trilha'}
@@ -2242,12 +2265,70 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
             </p>
           )}
 
-          {/* FILTRO DE VOZ & MOTOR (PROCESSADO NATIVAMENTE NO FFMPEG) */}
+          {/* FILTRO DE VOZ & MOTOR (PROCESSADO NATIVAMENTE NO FFMPEG + PRÉVIA 5s WEB AUDIO) */}
           <div className="space-y-2 border-t border-white/10 pt-3">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-white">
-              <Mic className="h-3.5 w-3.5 text-[#DC2626]" />
-              <span>Filtro de Voz da Cabine / Motor</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                <Mic className="h-3.5 w-3.5 text-[#DC2626]" />
+                <span>Filtro de Voz da Cabine / Motor</span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setVoiceTestError(null);
+                  if (voiceTestSecLeft !== null) {
+                    stopVoiceFilterPreview5s();
+                    return;
+                  }
+                  const resolved = resolveClipAtTime(state.clips, currentTime);
+                  const clip = resolved?.segment.clip || activeClip;
+                  if (!clip || clip.type !== 'video' || !clip.src) {
+                    setVoiceTestError('Importe um vídeo onboard para testar o filtro de voz.');
+                    return;
+                  }
+                  if (isPlaying && onTogglePlay) {
+                    onTogglePlay();
+                  }
+                  const sourceTimeSec = resolved ? resolved.sourceTime : clip.trimStart || 0;
+                  void startVoiceFilterPreview5s({
+                    videoSrc: clip.src,
+                    sourceTimeSec,
+                    playbackRate: clip.speed || 1,
+                    volume: clip.volume ?? 1,
+                    voiceFilter: state.media.voiceFilter || 'original',
+                    onTickSecondsLeft: setVoiceTestSecLeft,
+                    onEnded: () => setVoiceTestSecLeft(null),
+                    onError: (msg) => {
+                      setVoiceTestSecLeft(null);
+                      setVoiceTestError(msg);
+                    },
+                  });
+                }}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-bold transition whitespace-nowrap ${
+                  voiceTestSecLeft !== null
+                    ? 'border-amber-400/50 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                    : 'border-white/15 bg-zinc-900 text-zinc-100 hover:border-[#DC2626] hover:bg-zinc-800'
+                }`}
+              >
+                {voiceTestSecLeft !== null ? (
+                  <>
+                    <Square className="h-3 w-3 fill-current text-amber-300" />
+                    <span>Parar Teste ({voiceTestSecLeft}s)</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="h-3.5 w-3.5 text-[#DC2626]" />
+                    <span>Testar Áudio (5s)</span>
+                  </>
+                )}
+              </button>
             </div>
+
+            {voiceTestError && (
+              <p className="text-[11px] font-medium text-red-400">{voiceTestError}</p>
+            )}
+
             <div className="grid grid-cols-1 gap-1.5">
               {(
                 [
@@ -2269,7 +2350,10 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => onUpdateMedia({ voiceFilter: opt.id })}
+                    onClick={() => {
+                      onUpdateMedia({ voiceFilter: opt.id });
+                      updateActiveVoicePreviewFilter(opt.id);
+                    }}
                     className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
                       active
                         ? 'border-[#DC2626] bg-[#DC2626]/15 text-white'

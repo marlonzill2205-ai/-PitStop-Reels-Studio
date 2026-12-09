@@ -24,6 +24,12 @@ const electronBridge = {
   chooseSaveVideoPath(defaultName) {
     return ipcRenderer.invoke('pitstop:choose-save-video', defaultName);
   },
+  getTempVideoPath(defaultName) {
+    return ipcRenderer.invoke('pitstop:get-temp-video-path', defaultName);
+  },
+  openExternalUrl(url) {
+    return ipcRenderer.invoke('pitstop:open-external', url);
+  },
   probeVideoInfo(filePath) {
     return ipcRenderer.invoke('pitstop:probe-video', filePath);
   },
@@ -41,6 +47,21 @@ const electronBridge = {
   },
   abortFfmpegExport() {
     return ipcRenderer.invoke('pitstop:ffmpeg-abort');
+  },
+  connectYoutubeOAuth(creds) {
+    return ipcRenderer.invoke('pitstop:youtube-oauth', creds);
+  },
+  uploadYoutubeVideo(params) {
+    return ipcRenderer.invoke('pitstop:youtube-upload', params);
+  },
+  abortYoutubeUpload() {
+    return ipcRenderer.invoke('pitstop:youtube-upload-abort');
+  },
+  onYoutubeUploadProgress(callback) {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('pitstop:youtube-upload-progress', handler);
+    return () => ipcRenderer.removeListener('pitstop:youtube-upload-progress', handler);
   },
 };
 

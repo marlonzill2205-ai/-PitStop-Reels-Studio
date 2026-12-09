@@ -50,6 +50,7 @@ export type ExitAnimationType =
 
 export type VisualFilterId =
   | 'original'
+  | 'hdr-parabrisa'
   | 'wrc-dust'
   | 'asfalto-noturno'
   | 'grupo-b-80s'

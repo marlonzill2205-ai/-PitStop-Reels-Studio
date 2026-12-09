@@ -2444,6 +2444,8 @@ export function renderStudioFrame(
             bctx.restore();
           }
           targetCtx.drawImage(bufCanvas, 0, 0, canvasW, canvasH);
+        } else if (filterId === 'hdr-parabrisa' && intensity > 0.005) {
+          applyCanvasColorGrade(targetCtx, canvasW, canvasH, filterId, intensity);
         }
       }
 

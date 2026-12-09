@@ -3,7 +3,9 @@ import {
   AlertCircle,
   Camera,
   CheckCircle2,
+  Copy,
   Download,
+  ExternalLink,
   Eye,
   Film,
   Grid,
@@ -24,9 +26,11 @@ import {
   SlidersHorizontal,
   Type,
   Undo2,
+  Upload,
   Volume2,
   VolumeX,
   X,
+  Youtube,
 } from 'lucide-react';
 import { CanvasPreview, ELEMENT_LABELS } from './components/CanvasPreview';
 import {
@@ -36,6 +40,11 @@ import {
 } from './components/EditorPanels';
 import { HomeScreen } from './components/HomeScreen';
 import { TimelineStudio } from './components/TimelineStudio';
+import { BatchQueueBar } from './components/BatchQueueBar';
+import {
+  YoutubeExportModal,
+  type ExportLaunchOptions,
+} from './components/YoutubeExportModal';
 import type {
   AspectRatioId,
   BroadcastBarConfig,
@@ -125,6 +134,16 @@ import {
   saveRecoverableSessionCache,
   saveStudioSessionCache,
 } from './utils/storage';
+import {
+  loadYoutubeConnection,
+  saveYoutubeConnection,
+} from './utils/youtubeStorage';
+import {
+  cloneStudioStateForBatch,
+  resolveBatchMediaResources,
+  type BatchQueueItem,
+} from './utils/batchQueue';
+import { generateYoutubeThumbnail1920x1080 } from './utils/youtubeThumbnail';
 import {
   applyPassToTelemetryTrack,
   buildTelemetryTracksFromKmlDocument,
@@ -731,6 +750,9 @@ export default function App() {
     audioCodecLabel?: string;
     encoderLabel?: string;
     nativeFfmpeg?: boolean;
+    isYoutubeUpload?: boolean;
+    uploadedMb?: number;
+    totalMb?: number;
   }>({
     active: false,
     percent: 0,
@@ -740,8 +762,16 @@ export default function App() {
     diskStreaming: false,
     is4K: false,
     audioActive: false,
+    isYoutubeUpload: false,
   });
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
+  const batchQueueRef = useRef<BatchQueueItem[]>([]);
+  batchQueueRef.current = batchQueue;
+  const [isBatchProcessing, setIsBatchProcessing] = useState(false);
+  const batchCancelRef = useRef(false);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const ytUploadAbortedRef = useRef(false);
   const [readyMediaAsset, setReadyMediaAsset] = useState<ExportedMediaAsset | null>(null);
   const readyMediaUrlRef = useRef<string | null>(null);
   const [isSharingMedia, setIsSharingMedia] = useState(false);
@@ -3226,9 +3256,206 @@ export default function App() {
     }
   };
 
-  const handleExportVideo = async () => {
+  const updateBatchItem = useCallback((id: string, patch: Partial<BatchQueueItem>) => {
+    setBatchQueue((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+  }, []);
+
+  const handleCancelBatchQueue = useCallback(() => {
+    batchCancelRef.current = true;
+    exportAbortRef.current?.abort();
+    const bridge =
+      typeof window !== 'undefined' ? window.electronAPI || window.pitstopElectron : undefined;
+    void bridge?.abortYoutubeUpload?.();
+  }, []);
+
+  const handleProcessBatchQueue = async () => {
+    if (isBatchProcessing || exportProgress.active) return;
+    const pendingItems = batchQueueRef.current.filter((it) => it.status === 'pending');
+    if (pendingItems.length === 0) return;
+
     setIsPlaying(false);
     setSelectedElement(null);
+    setIsBatchProcessing(true);
+    batchCancelRef.current = false;
+
+    const electronBridge =
+      typeof window !== 'undefined' ? window.electronAPI || window.pitstopElectron : undefined;
+
+    let doneCounter = 0;
+    let errorCounter = 0;
+
+    for (const item of pendingItems) {
+      if (batchCancelRef.current) {
+        updateBatchItem(item.id, {
+          status: 'cancelled',
+          statusText: 'Cancelado pelo usuário',
+        });
+        continue;
+      }
+
+      const abort = new AbortController();
+      exportAbortRef.current = abort;
+      ytUploadAbortedRef.current = false;
+
+      updateBatchItem(item.id, {
+        status: 'rendering',
+        progressPercent: 1,
+        statusText: 'Preparando mídia e renderizando vídeo...',
+      });
+
+      const resources = await resolveBatchMediaResources(
+        item.stateSnapshot,
+        mediaMapRef.current,
+        logoEl,
+        watermarkEl,
+        sponsorCanvases
+      );
+
+      try {
+        const asset = await exportVerticalVideo(
+          item.stateSnapshot,
+          resources.mediaMap,
+          resources.logoEl,
+          (percent, label) => {
+            updateBatchItem(item.id, {
+              progressPercent: percent,
+              statusText: label,
+            });
+          },
+          abort.signal,
+          resources.watermarkEl,
+          resources.sponsorCanvases,
+          item.plannedDiskStream,
+          exportQualityMode,
+          item.plannedOutputPath
+        );
+
+        if (batchCancelRef.current || abort.signal.aborted) {
+          updateBatchItem(item.id, {
+            status: 'cancelled',
+            statusText: 'Cancelado durante renderização',
+          });
+          continue;
+        }
+
+        if (item.target === 'youtube' && item.youtube && electronBridge?.uploadYoutubeVideo) {
+          updateBatchItem(item.id, {
+            status: 'uploading',
+            progressPercent: 0,
+            statusText: 'Enviando para o YouTube em blocos de 8 MB...',
+          });
+
+          const latestConn = loadYoutubeConnection() || item.youtube.connection;
+          const unsub = electronBridge.onYoutubeUploadProgress((prog) => {
+            updateBatchItem(item.id, {
+              progressPercent: prog.percent,
+              statusText:
+                prog.stageLabel ||
+                `YouTube: ${(prog.uploadedBytes / (1024 * 1024)).toFixed(1)} / ${(
+                  prog.totalBytes /
+                  (1024 * 1024)
+                ).toFixed(1)} MB (${prog.percent}%)`,
+            });
+          });
+
+          try {
+            const ytRes = await electronBridge.uploadYoutubeVideo({
+              filePath: asset.filename,
+              clientId: item.youtube.clientId,
+              clientSecret: item.youtube.clientSecret,
+              tokens: latestConn.tokens,
+              title: item.youtube.title,
+              description: item.youtube.description,
+              privacyStatus: item.youtube.privacyStatus,
+              deleteAfterUpload: item.youtube.deleteAfterUpload,
+              thumbnailBytes: item.youtube.thumbnailBytes,
+              thumbnailMimeType: item.youtube.thumbnailMimeType,
+            });
+
+            if (ytRes.updatedTokens) {
+              saveYoutubeConnection({
+                ...latestConn,
+                tokens: ytRes.updatedTokens,
+              });
+            }
+
+            if (!ytRes.ok) {
+              if (batchCancelRef.current) {
+                updateBatchItem(item.id, {
+                  status: 'cancelled',
+                  statusText: 'Envio ao YouTube cancelado',
+                });
+                continue;
+              }
+              throw new Error(ytRes.error || 'Falha no envio ao YouTube.');
+            }
+
+            doneCounter++;
+            updateBatchItem(item.id, {
+              status: 'done',
+              progressPercent: 100,
+              resultVideoUrl: ytRes.videoUrl,
+              resultWatchUrl: ytRes.watchUrl,
+              resultFilename: asset.filename,
+              thumbnailSet: ytRes.thumbnailSet,
+              statusText: ytRes.thumbnailSet
+                ? 'Publicado no YouTube com Capa!'
+                : 'Publicado no YouTube!',
+            });
+          } finally {
+            unsub();
+          }
+        } else {
+          if (!asset.savedToDisk) {
+            await saveExportedMediaWithPickerOrDownload(asset);
+          }
+          doneCounter++;
+          updateBatchItem(item.id, {
+            status: 'done',
+            progressPercent: 100,
+            resultFilename: asset.filename,
+            statusText: 'MP4 salvo no computador!',
+          });
+        }
+      } catch (err) {
+        if (batchCancelRef.current || abort.signal.aborted) {
+          updateBatchItem(item.id, {
+            status: 'cancelled',
+            statusText: 'Cancelado',
+          });
+        } else {
+          errorCounter++;
+          updateBatchItem(item.id, {
+            status: 'error',
+            errorMessage: err instanceof Error ? err.message : 'Erro ao processar item da fila.',
+            statusText: 'Falhou',
+          });
+        }
+      } finally {
+        resources.dispose();
+        exportAbortRef.current = null;
+      }
+    }
+
+    setIsBatchProcessing(false);
+    if (batchCancelRef.current) {
+      showToast('Processamento da fila interrompido.');
+    } else if (errorCounter > 0) {
+      showToast(
+        `Fila finalizada: ${doneCounter} concluído(s), ${errorCounter} com erro.`,
+        'error'
+      );
+    } else if (doneCounter > 0) {
+      showToast(`Fila concluída! ${doneCounter} vídeo(s) processado(s) com sucesso.`);
+    }
+    batchCancelRef.current = false;
+  };
+
+  const handleRunExport = async (options: ExportLaunchOptions) => {
+    setShowExportModal(false);
+    setIsPlaying(false);
+    setSelectedElement(null);
+    ytUploadAbortedRef.current = false;
 
     // Mandatory pre-export auto-save ("Última Sessão Recuperável") to localStorage + IndexedDB
     saveRecoverableSessionCache(state);
@@ -3251,26 +3478,134 @@ export default function App() {
     const electronBridge =
       typeof window !== 'undefined' ? window.electronAPI || window.pitstopElectron : undefined;
 
-    if (canUseElectronFfmpegPipe(state) && electronBridge) {
+    if (options.target === 'youtube') {
+      if (!electronBridge?.isElectron || !electronBridge.uploadYoutubeVideo) {
+        showToast(
+          'O envio direto para o YouTube está disponível no aplicativo Windows (.exe).',
+          'error'
+        );
+        return;
+      }
+      if (!canUseElectronFfmpegPipe(state)) {
+        showToast(
+          'Para exportar e enviar ao YouTube em 4K, use um clipe de vídeo principal no estúdio.',
+          'error'
+        );
+        return;
+      }
       const ffmpegCheck = await electronBridge.checkFfmpegReady();
-      if (ffmpegCheck?.available) {
+      if (!ffmpegCheck?.available) {
+        showToast('Motor FFmpeg nativo indisponível para gerar o MP4.', 'error');
+        return;
+      }
+      if (options.youtube?.deleteAfterUpload) {
+        electronOutputPath = await electronBridge.getTempVideoPath(suggested);
+      } else {
         const pickedPath = await electronBridge.chooseSaveVideoPath(suggested);
         if (!pickedPath) {
           return;
         }
         electronOutputPath = pickedPath;
       }
-    }
-
-    // Web fallback: stream long or 4K MP4 straight to disk via File System Access API
-    if (!electronOutputPath && (estDuration > 45 || quality.is4K)) {
-      try {
-        diskStream = await openDiskStreamForVideo(suggested, 'mp4');
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          return;
+    } else {
+      if (canUseElectronFfmpegPipe(state) && electronBridge) {
+        const ffmpegCheck = await electronBridge.checkFfmpegReady();
+        if (ffmpegCheck?.available) {
+          const pickedPath = await electronBridge.chooseSaveVideoPath(suggested);
+          if (!pickedPath) {
+            return;
+          }
+          electronOutputPath = pickedPath;
         }
       }
+
+      // Web fallback: stream long or 4K MP4 straight to disk via File System Access API
+      if (!electronOutputPath && (estDuration > 45 || quality.is4K)) {
+        try {
+          diskStream = await openDiskStreamForVideo(suggested, 'mp4');
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+          }
+        }
+      }
+    }
+
+    // Generate 1920x1080 thumbnail right away while video element is at playheadRef.current
+    let preparedThumb: {
+      bytes: Uint8Array;
+      mimeType: 'image/png' | 'image/jpeg';
+      previewDataUrl: string;
+    } | null = null;
+
+    if (options.target === 'youtube' && options.youtube?.generateThumbnail) {
+      try {
+        preparedThumb = await generateYoutubeThumbnail1920x1080(
+          state,
+          playheadRef.current,
+          mediaMapRef.current,
+          logoEl
+        );
+      } catch {
+        preparedThumb = null;
+      }
+    }
+
+    // Queue Mode: store complete snapshot + paths and return immediately without blocking studio
+    if (options.action === 'queue') {
+      await recoverableSavePromise;
+      const curStage =
+        state.stages.find((s) => s.id === state.activeStageId) || state.stages[0];
+      const curTrack = resolveActiveTelemetryTrack(state.telemetrySync, curStage?.id);
+      const curPass =
+        curTrack?.passes?.find((p) => p.id === curTrack.activePassId) ||
+        curTrack?.passes?.[0] ||
+        null;
+
+      const stageName = (curStage?.customName || curStage?.name || 'Especial Rally').trim();
+      const passLabel = curPass?.name || '';
+      const itemLabel =
+        options.target === 'youtube' && options.youtube?.title
+          ? options.youtube.title
+          : `${stageName}${passLabel ? ` · ${passLabel}` : ''}`;
+
+      const queueItem: BatchQueueItem = {
+        id: `batch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        addedAt: Date.now(),
+        label: itemLabel,
+        stageName,
+        passLabel,
+        target: options.target,
+        stateSnapshot: cloneStudioStateForBatch(state),
+        capturedTimeSec: playheadRef.current,
+        plannedOutputPath: electronOutputPath,
+        plannedDiskStream: diskStream,
+        status: 'pending',
+        progressPercent: 0,
+        statusText:
+          options.target === 'youtube'
+            ? `Aguardando fila (YouTube · ${
+                options.youtube?.privacyStatus === 'public'
+                  ? 'Público'
+                  : options.youtube?.privacyStatus === 'private'
+                  ? 'Privado'
+                  : 'Não Listado'
+              })`
+            : 'Aguardando fila (MP4 Local)',
+        youtube:
+          options.target === 'youtube' && options.youtube
+            ? {
+                ...options.youtube,
+                thumbnailBytes: preparedThumb?.bytes,
+                thumbnailMimeType: preparedThumb?.mimeType,
+                thumbnailPreviewUrl: preparedThumb?.previewDataUrl,
+              }
+            : undefined,
+      };
+
+      setBatchQueue((prev) => [...prev, queueItem]);
+      showToast(`"${itemLabel}" adicionado à Fila de Exportação!`);
+      return;
     }
 
     // Ensure IndexedDB auto-save completed before starting heavy 4K rendering
@@ -3295,6 +3630,7 @@ export default function App() {
       exportHeight: quality.exportHeight,
       audioActive: false,
       nativeFfmpeg: Boolean(electronOutputPath),
+      isYoutubeUpload: false,
     });
 
     try {
@@ -3317,6 +3653,7 @@ export default function App() {
             audioCodecLabel: meta?.audioCodecLabel,
             encoderLabel: meta?.encoderLabel,
             nativeFfmpeg: meta?.nativeFfmpeg,
+            isYoutubeUpload: false,
           }),
         abort.signal,
         watermarkEl,
@@ -3325,6 +3662,107 @@ export default function App() {
         exportQualityMode,
         electronOutputPath
       );
+
+      if (options.target === 'youtube' && options.youtube && electronBridge?.uploadYoutubeVideo) {
+        const totalMb = Math.round((asset.sizeBytes / (1024 * 1024)) * 10) / 10;
+        const uploadStartMs = Date.now();
+
+        setExportProgress({
+          active: true,
+          percent: 0,
+          label: 'Conectando ao YouTube e enviando em blocos de 8 MB...',
+          elapsedSec: 0,
+          etaSec: null,
+          diskStreaming: false,
+          is4K: quality.is4K,
+          exportWidth: quality.exportWidth,
+          exportHeight: quality.exportHeight,
+          audioActive: false,
+          nativeFfmpeg: false,
+          isYoutubeUpload: true,
+          uploadedMb: 0,
+          totalMb,
+        });
+
+        const unsubscribe = electronBridge.onYoutubeUploadProgress((prog) => {
+          const elapsedSec = Math.max(0, (Date.now() - uploadStartMs) / 1000);
+          const frac = prog.totalBytes > 0 ? prog.uploadedBytes / prog.totalBytes : 0;
+          const etaSec = frac > 0.02 ? Math.max(0, (elapsedSec / frac) * (1 - frac)) : null;
+          const upMb = Math.round((prog.uploadedBytes / (1024 * 1024)) * 10) / 10;
+          const totMb = Math.round((prog.totalBytes / (1024 * 1024)) * 10) / 10;
+
+          setExportProgress({
+            active: true,
+            percent: prog.percent,
+            label:
+              prog.stageLabel ||
+              `Enviando ao YouTube em blocos de 8 MB · ${upMb.toFixed(1)} MB de ${totMb.toFixed(1)} MB (${prog.percent}%)`,
+            elapsedSec,
+            etaSec,
+            diskStreaming: false,
+            is4K: quality.is4K,
+            exportWidth: quality.exportWidth,
+            exportHeight: quality.exportHeight,
+            audioActive: false,
+            nativeFfmpeg: false,
+            isYoutubeUpload: true,
+            uploadedMb: upMb,
+            totalMb: totMb,
+          });
+        });
+
+        try {
+          const ytRes = await electronBridge.uploadYoutubeVideo({
+            filePath: asset.filename,
+            clientId: options.youtube.clientId,
+            clientSecret: options.youtube.clientSecret,
+            tokens: options.youtube.connection.tokens,
+            title: options.youtube.title,
+            description: options.youtube.description,
+            privacyStatus: options.youtube.privacyStatus,
+            deleteAfterUpload: options.youtube.deleteAfterUpload,
+            thumbnailBytes: preparedThumb?.bytes,
+            thumbnailMimeType: preparedThumb?.mimeType,
+          });
+
+          if (ytRes.updatedTokens) {
+            saveYoutubeConnection({
+              ...options.youtube.connection,
+              tokens: ytRes.updatedTokens,
+            });
+          }
+
+          if (!ytRes.ok) {
+            if (ytUploadAbortedRef.current) {
+              setExportProgress({
+                active: false,
+                percent: 0,
+                label: '',
+                elapsedSec: 0,
+                etaSec: null,
+                diskStreaming: false,
+                is4K: false,
+                audioActive: false,
+                isYoutubeUpload: false,
+              });
+              showToast('Envio para o YouTube cancelado.');
+              return;
+            }
+            throw new Error(ytRes.error || 'Falha ao enviar vídeo para o YouTube.');
+          }
+
+          asset.youtubeUrl = ytRes.videoUrl;
+          asset.youtubeWatchUrl = ytRes.watchUrl;
+          asset.youtubeVideoId = ytRes.videoId;
+          asset.youtubePrivacyStatus = options.youtube.privacyStatus;
+          asset.deletedLocalTemp = Boolean(ytRes.deletedTempFile);
+          asset.thumbnailSet = ytRes.thumbnailSet;
+          asset.thumbnailError = ytRes.thumbnailError;
+        } finally {
+          unsubscribe();
+        }
+      }
+
       setExportProgress({
         active: false,
         percent: 100,
@@ -3334,6 +3772,7 @@ export default function App() {
         diskStreaming: false,
         is4K: false,
         audioActive: false,
+        isYoutubeUpload: false,
       });
       openReadyMediaModal(asset);
     } catch (err) {
@@ -3346,12 +3785,14 @@ export default function App() {
         diskStreaming: false,
         is4K: false,
         audioActive: false,
+        isYoutubeUpload: false,
       });
-      if (!abort.signal.aborted) {
+      if (!abort.signal.aborted && !ytUploadAbortedRef.current) {
         showToast(err instanceof Error ? err.message : 'Falha na exportação de vídeo.', 'error');
       }
     } finally {
       exportAbortRef.current = null;
+      ytUploadAbortedRef.current = false;
     }
   };
 
@@ -3720,7 +4161,7 @@ export default function App() {
                   onClick={() =>
                     setExportQualityMode((m) => (m === 'original' ? 'fast' : 'original'))
                   }
-                  disabled={exportProgress.active}
+                  disabled={exportProgress.active || isBatchProcessing}
                   title={
                     exportQualityMode === 'original'
                       ? activeDims.id === '16:9'
@@ -3742,7 +4183,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleExportPng}
-                  disabled={exportProgress.active}
+                  disabled={exportProgress.active || isBatchProcessing}
                   title={
                     state.media.backgroundMode === 'transparent'
                       ? `Baixar PNG Transparente`
@@ -3759,8 +4200,8 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={handleExportVideo}
-                  disabled={exportProgress.active}
+                  onClick={() => setShowExportModal(true)}
+                  disabled={exportProgress.active || isBatchProcessing}
                   title={
                     activeDims.id === '16:9'
                       ? exportQualityMode === 'original'
@@ -3828,6 +4269,30 @@ export default function App() {
                 </div>
               </div>
             </nav>
+
+            <BatchQueueBar
+              items={batchQueue}
+              isProcessing={isBatchProcessing}
+              onProcessAll={() => void handleProcessBatchQueue()}
+              onCancelBatch={handleCancelBatchQueue}
+              onRemoveItem={(id) =>
+                setBatchQueue((prev) => prev.filter((it) => it.id !== id))
+              }
+              onClearDone={() =>
+                setBatchQueue((prev) =>
+                  prev.filter((it) => it.status !== 'done' && it.status !== 'cancelled')
+                )
+              }
+              onOpenUrl={(url) => {
+                const bridge =
+                  typeof window !== 'undefined'
+                    ? window.electronAPI || window.pitstopElectron
+                    : undefined;
+                if (bridge?.openExternalUrl) {
+                  void bridge.openExternalUrl(url);
+                }
+              }}
+            />
           </>
       )}
 
@@ -4848,27 +5313,70 @@ export default function App() {
         </div>
       )}
 
+      {/* YOUTUBE + LOCAL MP4 EXPORT MODAL */}
+      <YoutubeExportModal
+        isOpen={showExportModal}
+        state={state}
+        currentTime={currentTime}
+        mediaMap={mediaMapRef.current}
+        logoEl={logoEl}
+        exportWidth={
+          resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode).exportWidth
+        }
+        exportHeight={
+          resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode).exportHeight
+        }
+        is4K={resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode).is4K}
+        isElectron={Boolean(
+          typeof window !== 'undefined' && (window.electronAPI || window.pitstopElectron)?.isElectron
+        )}
+        onClose={() => setShowExportModal(false)}
+        onStartExport={handleRunExport}
+        onToast={(msg, type) => showToast(msg, type === 'error' ? 'error' : 'info')}
+      />
+
       {/* EXPORT VIDEO PROGRESS MODAL */}
       {exportProgress.active && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-2xl border border-white/15 bg-[#111114] p-5 shadow-2xl space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="font-display text-xl font-bold text-white truncate">
-                  Exportando Vídeo ({activeDims.shortLabel})
+                <h3 className="font-display text-xl font-bold text-white truncate flex items-center gap-2">
+                  {exportProgress.isYoutubeUpload && (
+                    <Youtube className="h-5 w-5 text-[#DC2626] shrink-0" />
+                  )}
+                  <span>
+                    {exportProgress.isYoutubeUpload
+                      ? 'Enviando para o YouTube'
+                      : `Exportando Vídeo (${activeDims.shortLabel})`}
+                  </span>
                 </h3>
-                {exportProgress.is4K && (
+                {exportProgress.isYoutubeUpload && (
+                  <div className="mt-0.5 flex items-center gap-1 font-mono-tabular text-[10px] font-bold uppercase tracking-wider text-sky-400">
+                    <Upload className="h-3 w-3 shrink-0" />
+                    <span>
+                      Upload Resumível 8 MB ·{' '}
+                      {exportProgress.uploadedMb !== undefined &&
+                      exportProgress.totalMb !== undefined
+                        ? `${exportProgress.uploadedMb.toFixed(1)} / ${exportProgress.totalMb.toFixed(1)} MB`
+                        : `${exportProgress.exportWidth || 3840}×${exportProgress.exportHeight || 2160}`}
+                    </span>
+                  </div>
+                )}
+                {!exportProgress.isYoutubeUpload && exportProgress.is4K && (
                   <div className="mt-0.5 font-mono-tabular text-[10px] font-bold uppercase tracking-wider text-amber-400">
                     4K Original · {exportProgress.exportWidth || 3840}×{exportProgress.exportHeight || 2160}
                     {exportProgress.encoderLabel ? ` · ${exportProgress.encoderLabel}` : ' · 35 Mbps'}
                   </div>
                 )}
-                {!exportProgress.is4K && exportProgress.encoderLabel && (
-                  <div className="mt-0.5 font-mono-tabular text-[10px] font-bold uppercase tracking-wider text-sky-400">
-                    FFmpeg Nativo · {exportProgress.encoderLabel}
-                  </div>
-                )}
-                {exportProgress.audioActive && (
+                {!exportProgress.isYoutubeUpload &&
+                  !exportProgress.is4K &&
+                  exportProgress.encoderLabel && (
+                    <div className="mt-0.5 font-mono-tabular text-[10px] font-bold uppercase tracking-wider text-sky-400">
+                      FFmpeg Nativo · {exportProgress.encoderLabel}
+                    </div>
+                  )}
+                {!exportProgress.isYoutubeUpload && exportProgress.audioActive && (
                   <div className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
                     <Volume2 className="h-3 w-3 shrink-0" />
                     <span>
@@ -4877,7 +5385,7 @@ export default function App() {
                     </span>
                   </div>
                 )}
-                {exportProgress.diskStreaming && (
+                {!exportProgress.isYoutubeUpload && exportProgress.diskStreaming && (
                   <div className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
                     <HardDrive className="h-3 w-3 shrink-0" />
                     <span>
@@ -4903,7 +5411,7 @@ export default function App() {
             <p className="text-xs font-medium leading-relaxed text-zinc-200">
               {exportProgress.label}
             </p>
-            {exportProgress.is4K && (
+            {!exportProgress.isYoutubeUpload && exportProgress.is4K && (
               <p className="text-[11px] leading-relaxed text-zinc-400">
                 Renderizando em 4K Original... Isso pode levar alguns minutos conforme o tamanho do vídeo. Não feche esta janela.
               </p>
@@ -4930,23 +5438,34 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => exportAbortRef.current?.abort()}
+              onClick={() => {
+                if (exportProgress.isYoutubeUpload) {
+                  ytUploadAbortedRef.current = true;
+                  const bridge =
+                    typeof window !== 'undefined'
+                      ? window.electronAPI || window.pitstopElectron
+                      : undefined;
+                  void bridge?.abortYoutubeUpload?.();
+                } else {
+                  exportAbortRef.current?.abort();
+                }
+              }}
               className="w-full h-11 rounded-xl border border-white/15 bg-zinc-900 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 transition"
             >
-              Cancelar Exportação
+              {exportProgress.isYoutubeUpload ? 'Cancelar Envio ao YouTube' : 'Cancelar Exportação'}
             </button>
           </div>
         </div>
       )}
 
-      {/* MÍDIA PRONTA! MODAL (PREVIEW + SALVAR + COMPARTILHAR DIRETO NO CELULAR) */}
+      {/* MÍDIA PRONTA! MODAL (PREVIEW + SALVAR + YOUTUBE + COMPARTILHAR) */}
       {readyMediaAsset && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-5 backdrop-blur-sm">
           <div className="flex max-h-[94dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#111114] shadow-2xl">
             <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3.5">
               <div className="min-w-0">
                 <h3 className="font-display text-xl font-extrabold tracking-wide text-white leading-tight">
-                  Mídia Pronta!
+                  {readyMediaAsset.youtubeUrl ? 'Publicado no YouTube!' : 'Mídia Pronta!'}
                 </h3>
                 <p className="mt-0.5 font-mono-tabular text-[11px] font-semibold text-zinc-400 truncate">
                   {readyMediaAsset.kind === 'image'
@@ -4973,7 +5492,37 @@ export default function App() {
               </button>
             </div>
 
-            {readyMediaAsset.savedToDisk ? (
+            {readyMediaAsset.youtubeUrl ? (
+              <div className="flex flex-col items-center justify-center gap-3.5 bg-[#09090B] p-6 text-center">
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-[#DC2626]/40 bg-[#DC2626]/15">
+                  <Youtube className="h-7 w-7 text-[#DC2626]" />
+                </div>
+                <div className="space-y-1.5 w-full">
+                  <div className="flex items-center justify-center gap-1.5 text-sm font-bold text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>Vídeo enviado com sucesso para o YouTube!</span>
+                  </div>
+                  <p className="font-mono-tabular text-xs font-semibold text-sky-300 break-all">
+                    {readyMediaAsset.youtubeWatchUrl || readyMediaAsset.youtubeUrl}
+                  </p>
+                  {readyMediaAsset.thumbnailSet && (
+                    <p className="text-[11px] font-semibold text-amber-300">
+                      Capa (Thumbnail) 1920×1080 aplicada automaticamente ao vídeo!
+                    </p>
+                  )}
+                  {!readyMediaAsset.thumbnailSet && readyMediaAsset.thumbnailError && (
+                    <p className="text-[11px] text-amber-300/90">
+                      Aviso da capa: {readyMediaAsset.thumbnailError}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-zinc-400 leading-relaxed pt-0.5">
+                    {readyMediaAsset.deletedLocalTemp
+                      ? 'Arquivo temporário do PC removido automaticamente após concluir o upload.'
+                      : `Cópia local mantida em: ${readyMediaAsset.filename}`}
+                  </p>
+                </div>
+              </div>
+            ) : readyMediaAsset.savedToDisk ? (
               <div className="flex flex-col items-center justify-center gap-3 bg-[#09090B] p-6 text-center">
                 <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-500/35 bg-emerald-500/15">
                   <HardDrive className="h-7 w-7 text-emerald-400" />
@@ -5021,7 +5570,57 @@ export default function App() {
             )}
 
             <div className="space-y-2.5 border-t border-white/10 p-4 bg-[#111114]">
-              {readyMediaAsset.savedToDisk ? (
+              {readyMediaAsset.youtubeUrl ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetUrl =
+                        readyMediaAsset.youtubeWatchUrl || readyMediaAsset.youtubeUrl || '';
+                      const bridge =
+                        typeof window !== 'undefined'
+                          ? window.electronAPI || window.pitstopElectron
+                          : undefined;
+                      if (bridge?.openExternalUrl) {
+                        void bridge.openExternalUrl(targetUrl);
+                      }
+                    }}
+                    className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-extrabold tracking-wide text-white shadow-lg shadow-[#DC2626]/30 hover:bg-[#B91C1C] transition"
+                  >
+                    <ExternalLink className="h-4 w-4 shrink-0" />
+                    <span>Abrir no YouTube</span>
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const targetUrl =
+                          readyMediaAsset.youtubeWatchUrl || readyMediaAsset.youtubeUrl || '';
+                        try {
+                          await navigator.clipboard.writeText(targetUrl);
+                          showToast('Link do YouTube copiado!');
+                        } catch {
+                          showToast('Não foi possível copiar o link.', 'error');
+                        }
+                      }}
+                      className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-zinc-900 px-3 text-xs font-bold text-white hover:border-white/30 hover:bg-zinc-800 transition"
+                    >
+                      <Copy className="h-4 w-4 shrink-0 text-sky-400" />
+                      <span>Copiar Link</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={closeReadyMediaModal}
+                      className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-zinc-900 px-3 text-xs font-bold text-zinc-200 hover:bg-zinc-800 transition"
+                    >
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                      <span>Concluir</span>
+                    </button>
+                  </div>
+                </>
+              ) : readyMediaAsset.savedToDisk ? (
                 <button
                   type="button"
                   onClick={closeReadyMediaModal}

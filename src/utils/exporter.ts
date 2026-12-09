@@ -29,6 +29,13 @@ export interface ExportedMediaAsset {
   isTransparent?: boolean;
   fps?: number;
   savedToDisk?: boolean;
+  youtubeUrl?: string;
+  youtubeWatchUrl?: string;
+  youtubeVideoId?: string;
+  youtubePrivacyStatus?: 'unlisted' | 'private' | 'public';
+  deletedLocalTemp?: boolean;
+  thumbnailSet?: boolean;
+  thumbnailError?: string;
 }
 
 export type VideoQualityMode = 'original' | 'fast';
@@ -1303,6 +1310,8 @@ async function exportViaElectronFfmpegPipe(
     panY: clip.panY ?? 0,
     brightness: state.media.brightness ?? 1,
     contrast: state.media.contrast ?? 1,
+    visualFilter: state.media.visualFilter || 'original',
+    filterIntensity: state.media.filterIntensity ?? 1,
     voiceFilter,
     hasAudio,
     soundtrackPath: useSoundtrack ? state.soundtrack?.localFilePath : null,

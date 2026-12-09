@@ -1,6 +1,10 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require('electron');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
+const os = require('os');
 const path = require('path');
 
 // Force full GPU hardware acceleration & keep Canvas/WebGL pipeline active at 100% speed
@@ -13,6 +17,8 @@ let mainWindow = null;
 let cachedFfmpegPath;
 let cachedHardwareEncoder = null;
 let activeFfmpegJob = null;
+let activeYoutubeOAuthServer = null;
+let activeYoutubeUploadState = null;
 
 function resolveFfmpegPath() {
   if (cachedFfmpegPath !== undefined) return cachedFfmpegPath;
@@ -272,6 +278,82 @@ function buildVoiceAudioFilterChain(voiceFilter) {
   return '';
 }
 
+function buildVisualFilterSteps(visualFilter, filterIntensity, brightness, contrast) {
+  const steps = [];
+  const i = Math.max(0, Math.min(1, Number(filterIntensity ?? 1)));
+  let b = brightness;
+  let c = contrast;
+  let sat = 1;
+
+  if (i > 0.005) {
+    switch (visualFilter) {
+      case 'hdr-parabrisa': {
+        // Recover bright windshield highlights while lifting dark interior shadows
+        const y0 = (0.06 * i).toFixed(3);
+        const y1 = (0.22 + 0.10 * i).toFixed(3);
+        const y2 = (0.50 + 0.04 * i).toFixed(3);
+        const y3 = (0.78 - 0.03 * i).toFixed(3);
+        const y4 = (1.0 - 0.06 * i).toFixed(3);
+        steps.push(`curves=all='0/${y0} 0.22/${y1} 0.50/${y2} 0.78/${y3} 1/${y4}'`);
+        b += 0.04 * i;
+        c -= 0.04 * i;
+        sat += 0.22 * i;
+        break;
+      }
+      case 'wrc-dust':
+        c += 0.18 * i;
+        sat += 0.28 * i;
+        break;
+      case 'asfalto-noturno':
+        b -= 0.08 * i;
+        c += 0.22 * i;
+        sat -= 0.14 * i;
+        break;
+      case 'grupo-b-80s':
+        b += 0.04 * i;
+        c -= 0.06 * i;
+        sat -= 0.15 * i;
+        break;
+      case 'color-splash':
+      case 'noir':
+        sat = Math.max(0, 1 - i);
+        c += (visualFilter === 'noir' ? 0.45 : 0.30) * i;
+        break;
+      case 'hdr-adrenalina':
+        c += 0.28 * i;
+        sat += 0.52 * i;
+        b += 0.03 * i;
+        break;
+      case 'golden-hour':
+        sat += 0.25 * i;
+        c += 0.08 * i;
+        break;
+      case 'teal-orange':
+        c += 0.22 * i;
+        sat += 0.25 * i;
+        break;
+      case 'serra-neblina':
+        sat -= 0.26 * i;
+        c -= 0.10 * i;
+        b += 0.06 * i;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (Math.abs(b - 1) >= 0.01 || Math.abs(c - 1) >= 0.01 || Math.abs(sat - 1) >= 0.01) {
+    const bVal = ((b - 1) * 0.35).toFixed(3);
+    steps.push(
+      `eq=brightness=${bVal}:contrast=${Math.max(0.2, c).toFixed(3)}:saturation=${Math.max(
+        0,
+        sat
+      ).toFixed(3)}`
+    );
+  }
+  return steps;
+}
+
 ipcMain.handle('pitstop:check-ffmpeg', async () => {
   const ffmpegPath = resolveFfmpegPath();
   return {
@@ -290,6 +372,26 @@ ipcMain.handle('pitstop:choose-save-video', async (_event, defaultName) => {
     return null;
   }
   return res.filePath;
+});
+
+ipcMain.handle('pitstop:get-temp-video-path', async (_event, defaultName) => {
+  const safeBase =
+    typeof defaultName === 'string' && defaultName
+      ? path.basename(defaultName).replace(/[^a-zA-Z0-9._-]/g, '_')
+      : `pitstop-yt-${Date.now()}.mp4`;
+  const dir = app.getPath('temp') || os.tmpdir();
+  return path.join(dir, `pitstop-${Date.now()}-${safeBase}`);
+});
+
+ipcMain.handle('pitstop:open-external', async (_event, targetUrl) => {
+  if (
+    typeof targetUrl === 'string' &&
+    (targetUrl.startsWith('https://') || targetUrl.startsWith('http://'))
+  ) {
+    await shell.openExternal(targetUrl);
+    return true;
+  }
+  return false;
 });
 
 ipcMain.handle('pitstop:probe-video', async (_event, filePath) => {
@@ -414,9 +516,14 @@ async function handleExportVideoNative(_event, config) {
     bgSteps.push(`crop=${outW}:${outH}`);
   }
 
-  if (Math.abs(brightness - 1) >= 0.01 || Math.abs(contrast - 1) >= 0.01) {
-    const bVal = ((brightness - 1) * 0.35).toFixed(3);
-    bgSteps.push(`eq=brightness=${bVal}:contrast=${contrast.toFixed(3)}`);
+  const visualFilterSteps = buildVisualFilterSteps(
+    config.visualFilter || 'original',
+    config.filterIntensity ?? 1,
+    brightness,
+    contrast
+  );
+  if (visualFilterSteps.length > 0) {
+    bgSteps.push(...visualFilterSteps);
   }
 
   if (hasSpeedChange) {
@@ -660,6 +767,619 @@ ipcMain.handle('pitstop:ffmpeg-abort', async () => {
   cleanupActiveJob(true);
 });
 
+// === YOUTUBE DATA API v3: NATIVE DESKTOP OAUTH 2.0 (LOOPBACK) + 8MB RESUMABLE UPLOAD ===
+function httpsRequestAsync(urlString, options, bodyBufferOrString) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlString);
+    const req = https.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: options.method || 'GET',
+        headers: options.headers || {},
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          resolve({
+            statusCode: res.statusCode || 0,
+            headers: res.headers,
+            body: rawBody,
+          });
+        });
+      }
+    );
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        req.destroy(new Error('Operação cancelada.'));
+        return;
+      }
+      const onAbort = () => req.destroy(new Error('Operação cancelada.'));
+      options.signal.addEventListener('abort', onAbort, { once: true });
+      req.on('close', () => options.signal.removeEventListener('abort', onAbort));
+    }
+
+    req.on('error', (err) => reject(err));
+    if (bodyBufferOrString) {
+      req.write(bodyBufferOrString);
+    }
+    req.end();
+  });
+}
+
+async function exchangeCodeForYoutubeTokens({ clientId, clientSecret, code, redirectUri }) {
+  const form = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    code,
+    redirect_uri: redirectUri,
+    grant_type: 'authorization_code',
+  }).toString();
+
+  const res = await httpsRequestAsync(
+    'https://oauth2.googleapis.com/token',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Content-Length': Buffer.byteLength(form),
+      },
+    },
+    form
+  );
+
+  let parsed = {};
+  try {
+    parsed = JSON.parse(res.body);
+  } catch {
+    parsed = {};
+  }
+
+  if (res.statusCode < 200 || res.statusCode >= 300 || !parsed.access_token) {
+    throw new Error(
+      parsed.error_description || parsed.error || `Falha ao trocar código OAuth (HTTP ${res.statusCode}).`
+    );
+  }
+
+  return {
+    access_token: parsed.access_token,
+    refresh_token: parsed.refresh_token || '',
+    expires_at: Date.now() + Number(parsed.expires_in || 3600) * 1000,
+  };
+}
+
+async function refreshYoutubeAccessToken({ clientId, clientSecret, tokens }) {
+  if (tokens && tokens.access_token && Number(tokens.expires_at || 0) > Date.now() + 60_000) {
+    return tokens;
+  }
+  if (!tokens?.refresh_token) {
+    throw new Error('Refresh token ausente. Reconecte sua conta do YouTube.');
+  }
+
+  const form = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    refresh_token: tokens.refresh_token,
+    grant_type: 'refresh_token',
+  }).toString();
+
+  const res = await httpsRequestAsync(
+    'https://oauth2.googleapis.com/token',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Content-Length': Buffer.byteLength(form),
+      },
+    },
+    form
+  );
+
+  let parsed = {};
+  try {
+    parsed = JSON.parse(res.body);
+  } catch {
+    parsed = {};
+  }
+
+  if (res.statusCode < 200 || res.statusCode >= 300 || !parsed.access_token) {
+    throw new Error(
+      parsed.error_description ||
+        parsed.error ||
+        'Token do YouTube expirado. Reconecte sua conta.'
+    );
+  }
+
+  return {
+    access_token: parsed.access_token,
+    refresh_token: parsed.refresh_token || tokens.refresh_token,
+    expires_at: Date.now() + Number(parsed.expires_in || 3600) * 1000,
+  };
+}
+
+async function fetchYoutubeChannelSummary(accessToken) {
+  const res = await httpsRequestAsync(
+    'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true',
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    return { channelTitle: 'Canal Conectado', channelId: '' };
+  }
+  try {
+    const parsed = JSON.parse(res.body);
+    const first = Array.isArray(parsed.items) ? parsed.items[0] : null;
+    return {
+      channelTitle: first?.snippet?.title || 'Canal Conectado',
+      channelId: first?.id || '',
+    };
+  } catch {
+    return { channelTitle: 'Canal Conectado', channelId: '' };
+  }
+}
+
+function buildOAuthCallbackHtml(success, message) {
+  const color = success ? '#10B981' : '#DC2626';
+  const title = success ? 'YouTube Conectado!' : 'Falha na Autorização';
+  return `<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<title>PitStop Reels Studio · OAuth</title>
+<style>
+  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#080B10; color:#fff; display:flex; align-items:center; justify-content:center; min-height:100vh; }
+  .card { max-width:440px; width:90%; background:#11151D; border:1px solid rgba(255,255,255,0.14); border-radius:16px; padding:28px; text-align:center; box-shadow:0 24px 60px rgba(0,0,0,0.6); }
+  .badge { display:inline-block; padding:6px 14px; border-radius:999px; font-size:12px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; background:${color}22; color:${color}; border:1px solid ${color}55; margin-bottom:14px; }
+  h1 { margin:0 0 10px; font-size:22px; }
+  p { margin:0; font-size:14px; color:#CBD5E1; line-height:1.5; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">PitStop Reels Studio</div>
+    <h1>${title}</h1>
+    <p>${message}</p>
+  </div>
+</body>
+</html>`;
+}
+
+ipcMain.handle('pitstop:youtube-oauth', async (_event, creds) => {
+  const clientId = typeof creds?.clientId === 'string' ? creds.clientId.trim() : '';
+  const clientSecret = typeof creds?.clientSecret === 'string' ? creds.clientSecret.trim() : '';
+  if (!clientId || !clientSecret) {
+    return { ok: false, error: 'Preencha o Client ID e o Client Secret antes de conectar.' };
+  }
+
+  if (activeYoutubeOAuthServer) {
+    try {
+      activeYoutubeOAuthServer.close();
+    } catch {
+      // ignore
+    }
+    activeYoutubeOAuthServer = null;
+  }
+
+  const stateToken = crypto.randomBytes(16).toString('hex');
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    let timeoutId = null;
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      if (activeYoutubeOAuthServer) {
+        try {
+          activeYoutubeOAuthServer.close();
+        } catch {
+          // ignore
+        }
+        activeYoutubeOAuthServer = null;
+      }
+      resolve(payload);
+    };
+
+    const server = http.createServer(async (req, res) => {
+      try {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+
+        if (reqUrl.pathname === '/favicon.ico') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        const errParam = reqUrl.searchParams.get('error');
+        const code = reqUrl.searchParams.get('code');
+        const retState = reqUrl.searchParams.get('state');
+
+        if (errParam) {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(
+            buildOAuthCallbackHtml(
+              false,
+              'Autorização negada ou cancelada no Google. Você pode fechar esta aba.'
+            )
+          );
+          finish({ ok: false, error: `Autorização recusada (${errParam}).` });
+          return;
+        }
+
+        if (!code || retState !== stateToken) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(buildOAuthCallbackHtml(false, 'Parâmetros OAuth inválidos. Tente novamente no app.'));
+          return;
+        }
+
+        const redirectUri = `http://127.0.0.1:${port}`;
+        const tokens = await exchangeCodeForYoutubeTokens({
+          clientId,
+          clientSecret,
+          code,
+          redirectUri,
+        });
+        const channel = await fetchYoutubeChannelSummary(tokens.access_token);
+
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(
+          buildOAuthCallbackHtml(
+            true,
+            `Conta autorizada (${channel.channelTitle}). Você já pode fechar esta janela e voltar ao PitStop Reels Studio.`
+          )
+        );
+
+        finish({
+          ok: true,
+          tokens,
+          channelTitle: channel.channelTitle,
+          channelId: channel.channelId,
+        });
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(
+          buildOAuthCallbackHtml(
+            false,
+            'Erro ao concluir a troca de token com o Google. Verifique seu Client ID e Client Secret.'
+          )
+        );
+        finish({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Falha na autenticação com o YouTube.',
+        });
+      }
+    });
+
+    activeYoutubeOAuthServer = server;
+
+    server.on('error', (err) => {
+      finish({ ok: false, error: err.message });
+    });
+
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      if (!port) {
+        finish({ ok: false, error: 'Não foi possível abrir porta local para OAuth.' });
+        return;
+      }
+
+      const redirectUri = `http://127.0.0.1:${port}`;
+      const authParams = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        response_type: 'code',
+        scope:
+          'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly',
+        access_type: 'offline',
+        prompt: 'consent',
+        state: stateToken,
+      });
+
+      const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${authParams.toString()}`;
+      shell.openExternal(authUrl);
+
+      timeoutId = setTimeout(() => {
+        finish({
+          ok: false,
+          error: 'Tempo esgotado aguardando autorização no navegador (3 minutos).',
+        });
+      }, 180_000);
+    });
+  });
+});
+
+ipcMain.handle('pitstop:youtube-upload', async (_event, params) => {
+  const filePath = typeof params?.filePath === 'string' ? params.filePath : '';
+  const clientId = typeof params?.clientId === 'string' ? params.clientId.trim() : '';
+  const clientSecret = typeof params?.clientSecret === 'string' ? params.clientSecret.trim() : '';
+
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { ok: false, error: 'Arquivo MP4 exportado não encontrado no disco.' };
+  }
+  if (!clientId || !clientSecret || !params?.tokens) {
+    return { ok: false, error: 'Conta do YouTube não configurada ou desconectada.' };
+  }
+
+  const controller = new AbortController();
+  activeYoutubeUploadState = { controller };
+  let fd = null;
+
+  try {
+    const updatedTokens = await refreshYoutubeAccessToken({
+      clientId,
+      clientSecret,
+      tokens: params.tokens,
+    });
+
+    const totalBytes = fs.statSync(filePath).size;
+    if (totalBytes <= 0) {
+      throw new Error('O arquivo MP4 gerado está vazio.');
+    }
+
+    const privacyStatus =
+      params.privacyStatus === 'public' || params.privacyStatus === 'private'
+        ? params.privacyStatus
+        : 'unlisted';
+
+    const metadataBody = JSON.stringify({
+      snippet: {
+        title: String(params.title || 'PitStop Reels Studio Onboard').slice(0, 100),
+        description: String(params.description || '').slice(0, 5000),
+        categoryId: '17',
+      },
+      status: {
+        privacyStatus,
+        selfDeclaredMadeForKids: false,
+      },
+    });
+
+    const initRes = await httpsRequestAsync(
+      'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+      {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${updatedTokens.access_token}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'Content-Length': Buffer.byteLength(metadataBody),
+          'X-Upload-Content-Length': String(totalBytes),
+          'X-Upload-Content-Type': 'video/mp4',
+        },
+      },
+      metadataBody
+    );
+
+    const uploadUrl = initRes.headers?.location;
+    if (initRes.statusCode < 200 || initRes.statusCode >= 300 || !uploadUrl) {
+      let errMsg = `Erro ao iniciar upload no YouTube (HTTP ${initRes.statusCode}).`;
+      try {
+        const parsed = JSON.parse(initRes.body);
+        errMsg = parsed?.error?.message || errMsg;
+      } catch {
+        // ignore
+      }
+      throw new Error(errMsg);
+    }
+
+    const CHUNK_SIZE = 8 * 1024 * 1024; // 8 MB chunks (256 KB aligned as required by YouTube Resumable API)
+    const chunkBuffer = Buffer.allocUnsafe(CHUNK_SIZE);
+    fd = fs.openSync(filePath, 'r');
+
+    let offset = 0;
+    let videoId = '';
+
+    while (offset < totalBytes) {
+      if (controller.signal.aborted) {
+        throw new Error('Envio para o YouTube cancelado.');
+      }
+
+      const toRead = Math.min(CHUNK_SIZE, totalBytes - offset);
+      const bytesRead = fs.readSync(fd, chunkBuffer, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+
+      const payload = bytesRead === CHUNK_SIZE ? chunkBuffer : chunkBuffer.subarray(0, bytesRead);
+      const endByte = offset + bytesRead - 1;
+
+      let chunkRes = null;
+      let lastErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          chunkRes = await httpsRequestAsync(
+            uploadUrl,
+            {
+              method: 'PUT',
+              signal: controller.signal,
+              headers: {
+                'Content-Length': String(bytesRead),
+                'Content-Range': `bytes ${offset}-${endByte}/${totalBytes}`,
+                'Content-Type': 'video/mp4',
+              },
+            },
+            payload
+          );
+
+          if (
+            chunkRes.statusCode === 308 ||
+            chunkRes.statusCode === 200 ||
+            chunkRes.statusCode === 201
+          ) {
+            lastErr = null;
+            break;
+          }
+          if (chunkRes.statusCode >= 500 && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+            continue;
+          }
+          let apiMsg = `YouTube recusou bloco (${chunkRes.statusCode}).`;
+          try {
+            const p = JSON.parse(chunkRes.body);
+            apiMsg = p?.error?.message || apiMsg;
+          } catch {
+            // ignore
+          }
+          throw new Error(apiMsg);
+        } catch (err) {
+          lastErr = err;
+          if (controller.signal.aborted || attempt >= 2) throw err;
+          await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+        }
+      }
+
+      if (lastErr) throw lastErr;
+      if (!chunkRes) throw new Error('Resposta vazia do YouTube.');
+
+      offset += bytesRead;
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('pitstop:youtube-upload-progress', {
+          uploadedBytes: offset,
+          totalBytes,
+          percent: Math.min(100, Math.round((offset / totalBytes) * 100)),
+        });
+      }
+
+      if (chunkRes.statusCode === 200 || chunkRes.statusCode === 201) {
+        try {
+          const doneJson = JSON.parse(chunkRes.body);
+          videoId = doneJson?.id || '';
+        } catch {
+          videoId = '';
+        }
+        break;
+      }
+    }
+
+    fs.closeSync(fd);
+    fd = null;
+
+    if (!videoId) {
+      throw new Error('Upload concluído, porém o ID do vídeo não foi retornado pelo YouTube.');
+    }
+
+    let thumbnailSet = false;
+    let thumbnailError = '';
+    const rawThumb = params.thumbnailBytes;
+    const thumbBuf = rawThumb && rawThumb.length > 0 ? Buffer.from(rawThumb) : null;
+
+    if (thumbBuf && thumbBuf.length > 0) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('pitstop:youtube-upload-progress', {
+          uploadedBytes: totalBytes,
+          totalBytes,
+          percent: 99,
+          stageLabel: 'Enviando capa (Thumbnail) 16:9 automática para o YouTube...',
+        });
+      }
+
+      try {
+        if (tokens.expires_at && tokens.expires_at - 60000 < Date.now() && tokens.refresh_token) {
+          tokens = await refreshYoutubeAccessToken(
+            params.clientId,
+            params.clientSecret,
+            tokens.refresh_token
+          );
+          updatedTokens = tokens;
+        }
+
+        const thumbMime =
+          typeof params.thumbnailMimeType === 'string' && params.thumbnailMimeType.startsWith('image/')
+            ? params.thumbnailMimeType
+            : 'image/png';
+
+        const thumbRes = await httpsRequestAsync(
+          `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(
+            videoId
+          )}`,
+          {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+              Authorization: `Bearer ${tokens.access_token}`,
+              'Content-Type': thumbMime,
+              'Content-Length': String(thumbBuf.length),
+            },
+          },
+          thumbBuf
+        );
+
+        if (thumbRes.statusCode >= 200 && thumbRes.statusCode < 300) {
+          thumbnailSet = true;
+        } else {
+          let errMsg = `Capa recusada pelo YouTube (${thumbRes.statusCode}).`;
+          try {
+            const p = JSON.parse(thumbRes.body);
+            errMsg = p?.error?.message || errMsg;
+          } catch {
+            // ignore
+          }
+          thumbnailError = errMsg;
+        }
+      } catch (thumbErr) {
+        thumbnailError =
+          thumbErr instanceof Error ? thumbErr.message : 'Falha ao enviar capa (Thumbnail).';
+      }
+    }
+
+    let deletedTempFile = false;
+    if (params.deleteAfterUpload) {
+      try {
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+          deletedTempFile = true;
+        }
+      } catch {
+        deletedTempFile = false;
+      }
+    }
+
+    return {
+      ok: true,
+      videoId,
+      videoUrl: `https://youtu.be/${videoId}`,
+      watchUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      updatedTokens,
+      deletedTempFile,
+      thumbnailSet,
+      thumbnailError: thumbnailError || undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    if (activeYoutubeUploadState?.controller === controller) {
+      activeYoutubeUploadState = null;
+    }
+  }
+});
+
+ipcMain.handle('pitstop:youtube-upload-abort', async () => {
+  if (activeYoutubeUploadState?.controller) {
+    activeYoutubeUploadState.controller.abort();
+  }
+});
+
 function createMainWindow() {
   Menu.setApplicationMenu(null);
 
@@ -714,6 +1434,16 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   cleanupActiveJob(false);
+  if (activeYoutubeOAuthServer) {
+    try {
+      activeYoutubeOAuthServer.close();
+    } catch {
+      // ignore
+    }
+  }
+  if (activeYoutubeUploadState?.controller) {
+    activeYoutubeUploadState.controller.abort();
+  }
 });
 
 app.on('window-all-closed', () => {

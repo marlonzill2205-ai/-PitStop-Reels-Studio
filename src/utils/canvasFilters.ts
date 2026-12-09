@@ -16,6 +16,14 @@ export const VISUAL_FILTERS: VisualFilterDefinition[] = [
     cssPreviewFilter: 'none',
   },
   {
+    id: 'hdr-parabrisa',
+    name: 'HDR Para-brisa (Onboard GoPro)',
+    shortName: 'HDR Para-brisa',
+    cssPreviewFilter: 'brightness(1.08) contrast(0.94) saturate(1.22)',
+    tintOverlay:
+      'linear-gradient(180deg, rgba(15, 23, 42, 0.22) 0%, rgba(255, 255, 255, 0) 50%, rgba(255, 255, 255, 0.10) 100%)',
+  },
+  {
     id: 'wrc-dust',
     name: 'WRC Poeira & Terra',
     shortName: 'WRC Poeira',
@@ -93,6 +101,12 @@ export function buildMediaCssFilter(
 
   if (i > 0.001) {
     switch (filterId) {
+      case 'hdr-parabrisa':
+        // Lift dark dashboard/cabin shadows while softening blown-out windshield contrast & boosting track color
+        b += 0.08 * i;
+        c -= 0.08 * i;
+        sat += 0.22 * i;
+        break;
       case 'wrc-dust':
         c += 0.18 * i;
         sat += 0.28 * i;
@@ -171,6 +185,31 @@ export function applyCanvasColorGrade(
   ctx.save();
 
   switch (filterId) {
+    case 'hdr-parabrisa': {
+      // Top windshield highlight recovery (preserve bright sky/gravel texture)
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, h * 0.65);
+      skyGrad.addColorStop(0, `rgba(15, 23, 42, ${(0.24 * i).toFixed(3)})`);
+      skyGrad.addColorStop(0.55, `rgba(30, 41, 59, ${(0.12 * i).toFixed(3)})`);
+      skyGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(0, 0, w, h * 0.65);
+
+      // Lower cabin shadow lift (keeps steering wheel, rollcage & hands detailed)
+      const cabinGrad = ctx.createLinearGradient(0, h * 0.42, 0, h);
+      cabinGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      cabinGrad.addColorStop(1, `rgba(48, 54, 66, ${(0.26 * i).toFixed(3)})`);
+      ctx.globalCompositeOperation = 'screen';
+      ctx.fillStyle = cabinGrad;
+      ctx.fillRect(0, h * 0.42, w, h * 0.58);
+
+      // Gentle local midtone clarity
+      ctx.globalCompositeOperation = 'soft-light';
+      ctx.fillStyle = `rgba(226, 232, 240, ${(0.12 * i).toFixed(3)})`;
+      ctx.fillRect(0, 0, w, h);
+      break;
+    }
+
     case 'wrc-dust': {
       ctx.globalCompositeOperation = 'soft-light';
       ctx.fillStyle = `rgba(245, 158, 11, ${(0.34 * i).toFixed(3)})`;
