@@ -193,7 +193,7 @@ function probeVideoWithFfmpeg(ffmpegPath, filePath) {
           // ignore
         }
         finish(null);
-      }, 6000);
+      }, 8000);
 
       child.stderr.on('data', (chunk) => {
         stderr += chunk.toString('utf8');
@@ -223,7 +223,9 @@ function probeVideoWithFfmpeg(ffmpegPath, filePath) {
         const rest = vidMatch[3] || '';
         const fpsMatch = rest.match(/(\d+(?:\.\d+)?)\s*(?:fps|tbr)/i);
         const fps = fpsMatch ? Number(fpsMatch[1]) : 30;
-        const hasAudio = /Stream\s+#\d+:\d+[^:]*:\s*Audio:/i.test(stderr);
+        const audioMatch = stderr.match(/Stream\s+#\d+:\d+[^:]*:\s*Audio:\s*([a-zA-Z0-9_]+)/i);
+        const hasAudio = Boolean(audioMatch);
+        const audioCodec = audioMatch ? audioMatch[1].toLowerCase() : '';
 
         finish({
           width,
@@ -231,6 +233,7 @@ function probeVideoWithFfmpeg(ffmpegPath, filePath) {
           fps: Number.isFinite(fps) && fps > 0 ? fps : 30,
           durationSec: Number.isFinite(durationSec) ? durationSec : 0,
           hasAudio,
+          audioCodec,
         });
       });
     } catch {
@@ -402,6 +405,89 @@ ipcMain.handle('pitstop:probe-video', async (_event, filePath) => {
   return await probeVideoWithFfmpeg(ffmpegPath, filePath);
 });
 
+function buildEncoderBitrateArgs(encoder, targetBitrateBps) {
+  const bps = Number(targetBitrateBps);
+  if (!Number.isFinite(bps) || bps <= 0) {
+    return encoder.args;
+  }
+  const kbps = Math.max(800, Math.round(bps / 1000));
+  const maxrate = `${Math.round(kbps * 1.25)}k`;
+  const bufsize = `${Math.round(kbps * 2)}k`;
+
+  if (encoder.codec === 'h264_nvenc') {
+    return [
+      '-c:v',
+      'h264_nvenc',
+      '-preset',
+      'p4',
+      '-rc',
+      'vbr',
+      '-cq',
+      bps <= 8_000_000 ? '21' : '19',
+      '-b:v',
+      `${kbps}k`,
+      '-maxrate',
+      maxrate,
+      '-bufsize',
+      bufsize,
+      '-pix_fmt',
+      'yuv420p',
+    ];
+  }
+  if (encoder.codec === 'h264_qsv') {
+    return [
+      '-c:v',
+      'h264_qsv',
+      '-preset',
+      'faster',
+      '-global_quality',
+      bps <= 8_000_000 ? '21' : '19',
+      '-b:v',
+      `${kbps}k`,
+      '-maxrate',
+      maxrate,
+      '-bufsize',
+      bufsize,
+      '-pix_fmt',
+      'yuv420p',
+    ];
+  }
+  if (encoder.codec === 'h264_amf') {
+    return [
+      '-c:v',
+      'h264_amf',
+      '-quality',
+      'balanced',
+      '-rc',
+      'vbr_peak',
+      '-b:v',
+      `${kbps}k`,
+      '-maxrate',
+      maxrate,
+      '-bufsize',
+      bufsize,
+      '-pix_fmt',
+      'yuv420p',
+    ];
+  }
+  return [
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-crf',
+    bps <= 8_000_000 ? '22' : '19',
+    '-b:v',
+    `${kbps}k`,
+    '-maxrate',
+    maxrate,
+    '-bufsize',
+    bufsize,
+    '-pix_fmt',
+    'yuv420p',
+  ];
+}
+
 async function handleExportVideoNative(_event, config) {
   cleanupActiveJob(false);
 
@@ -415,7 +501,15 @@ async function handleExportVideoNative(_event, config) {
     };
   }
 
-  if (!config || typeof config.inputPath !== 'string' || !fs.existsSync(config.inputPath)) {
+  const pipeOnly = Boolean(config && config.pipeOnly);
+  const hasDiskInput = Boolean(
+    config &&
+      typeof config.inputPath === 'string' &&
+      config.inputPath.length > 0 &&
+      fs.existsSync(config.inputPath)
+  );
+
+  if (!pipeOnly && !hasDiskInput) {
     return {
       ok: false,
       encoder: 'none',
@@ -451,6 +545,7 @@ async function handleExportVideoNative(_event, config) {
   const contrast = Math.max(0.5, Math.min(1.5, Number(config.contrast ?? 1)));
   const voiceFilter = config.voiceFilter || 'original';
   const hasAudio = Boolean(config.hasAudio);
+  const srcAudioCodec = String(config.audioCodec || '').toLowerCase();
   const soundtrackPath =
     typeof config.soundtrackPath === 'string' &&
     config.soundtrackPath.length > 0 &&
@@ -460,85 +555,8 @@ async function handleExportVideoNative(_event, config) {
   const soundtrackVol = Math.max(0, Math.min(1, Number(config.soundtrackVolume ?? 0.65)));
   const soundtrackOffset = Math.max(0, Number(config.soundtrackOffsetSec || 0));
 
-  const args = ['-y', '-hide_banner', '-loglevel', 'error', '-hwaccel', 'auto'];
-
-  if (trimStartSec > 0.01) {
-    args.push('-ss', trimStartSec.toFixed(3));
-  }
-  args.push('-i', config.inputPath);
-
-  args.push(
-    '-f',
-    'rawvideo',
-    '-pixel_format',
-    'rgba',
-    '-video_size',
-    `${hudW}x${hudH}`,
-    '-framerate',
-    String(hudFps),
-    '-i',
-    'pipe:0'
-  );
-
-  if (soundtrackPath && soundtrackVol > 0.005) {
-    if (soundtrackOffset > 0.01) {
-      args.push('-ss', soundtrackOffset.toFixed(3));
-    }
-    args.push('-stream_loop', '-1', '-i', soundtrackPath);
-  }
-
-  // Build [0:v] filter chain cleanly (cover crop / zoom / pan / brightness-contrast / speed)
-  const srcW = Math.round(config.sourceWidth || outW);
-  const srcH = Math.round(config.sourceHeight || outH);
-  const hasZoomOrPan = zoom > 1.005 || Math.abs(panX) > 0.01 || Math.abs(panY) > 0.01;
-  const needsRescale =
-    config.needsCoverCrop ||
-    hasZoomOrPan ||
-    (srcW > 0 && srcH > 0 && (srcW !== outW || srcH !== outH));
-
-  const bgSteps = [];
-  if (hasZoomOrPan) {
-    const baseScale = Math.max(outW / Math.max(1, srcW), outH / Math.max(1, srcH));
-    const drawW = Math.max(outW, Math.round((srcW * baseScale * zoom) / 2) * 2);
-    const drawH = Math.max(outH, Math.round((srcH * baseScale * zoom) / 2) * 2);
-    const extraW = Math.max(0, (drawW - outW) / 2);
-    const extraH = Math.max(0, (drawH - outH) / 2);
-    const maxPanX = Math.max(extraW, outW * 0.25 * (zoom - 1 + 0.25));
-    const maxPanY = Math.max(extraH, outH * 0.25 * (zoom - 1 + 0.25));
-    const rawCropX = Math.round((drawW - outW) / 2 - panX * maxPanX);
-    const rawCropY = Math.round((drawH - outH) / 2 - panY * maxPanY);
-    const cropX = Math.max(0, Math.min(drawW - outW, rawCropX));
-    const cropY = Math.max(0, Math.min(drawH - outH, rawCropY));
-    bgSteps.push(`scale=${drawW}:${drawH}:flags=lanczos`);
-    bgSteps.push(`crop=${outW}:${outH}:${cropX}:${cropY}`);
-  } else if (needsRescale) {
-    bgSteps.push(`scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos`);
-    bgSteps.push(`crop=${outW}:${outH}`);
-  }
-
-  const visualFilterSteps = buildVisualFilterSteps(
-    config.visualFilter || 'original',
-    config.filterIntensity ?? 1,
-    brightness,
-    contrast
-  );
-  if (visualFilterSteps.length > 0) {
-    bgSteps.push(...visualFilterSteps);
-  }
-
-  if (hasSpeedChange) {
-    bgSteps.push(`setpts=${(1 / clipSpeed).toFixed(5)}*PTS`);
-  }
-
-  let videoFilter = '';
-  if (bgSteps.length > 0) {
-    videoFilter = `[0:v]${bgSteps.join(',')}[bg];[1:v]scale=${outW}:${outH}:flags=lanczos[hud];[bg][hud]overlay=0:0:shortest=1:format=auto[vout]`;
-  } else {
-    videoFilter = `[1:v]scale=${outW}:${outH}:flags=lanczos[hud];[0:v][hud]overlay=0:0:shortest=1:format=auto[vout]`;
-  }
-
   const useSoundtrack = Boolean(soundtrackPath && soundtrackVol > 0.005);
-  const useClipAudio = hasAudio && clipVolume >= 0.01;
+  const useClipAudio = hasDiskInput && hasAudio && clipVolume >= 0.01;
   const voiceAf = buildVoiceAudioFilterChain(voiceFilter);
 
   const clipAudioSteps = [];
@@ -552,11 +570,137 @@ async function handleExportVideoNative(_event, config) {
     clipAudioSteps.push(`volume=${clipVolume.toFixed(3)}`);
   }
 
-  if (useSoundtrack && useClipAudio) {
+  const args = ['-y', '-hide_banner', '-loglevel', 'error'];
+  if (!pipeOnly) {
+    args.push('-hwaccel', 'auto');
+  }
+
+  let clipAudioInputIdx = -1;
+  let soundtrackInputIdx = -1;
+  let videoFilter = '';
+
+  if (pipeOnly) {
+    args.push(
+      '-f',
+      'rawvideo',
+      '-pixel_format',
+      'rgba',
+      '-video_size',
+      `${hudW}x${hudH}`,
+      '-framerate',
+      String(hudFps),
+      '-i',
+      'pipe:0'
+    );
+    let nextIdx = 1;
+    if (useClipAudio) {
+      if (trimStartSec > 0.01) {
+        args.push('-ss', trimStartSec.toFixed(3));
+      }
+      args.push('-i', config.inputPath);
+      clipAudioInputIdx = nextIdx++;
+    }
+    if (useSoundtrack) {
+      if (soundtrackOffset > 0.01) {
+        args.push('-ss', soundtrackOffset.toFixed(3));
+      }
+      args.push('-stream_loop', '-1', '-i', soundtrackPath);
+      soundtrackInputIdx = nextIdx++;
+    }
+    if (hudW !== outW || hudH !== outH) {
+      videoFilter = `[0:v]scale=${outW}:${outH}:flags=lanczos[vout]`;
+    } else {
+      videoFilter = `[0:v]null[vout]`;
+    }
+  } else {
+    if (trimStartSec > 0.01) {
+      args.push('-ss', trimStartSec.toFixed(3));
+    }
+    args.push('-i', config.inputPath);
+    clipAudioInputIdx = 0;
+
+    args.push(
+      '-f',
+      'rawvideo',
+      '-pixel_format',
+      'rgba',
+      '-video_size',
+      `${hudW}x${hudH}`,
+      '-framerate',
+      String(hudFps),
+      '-i',
+      'pipe:0'
+    );
+
+    if (useSoundtrack) {
+      if (soundtrackOffset > 0.01) {
+        args.push('-ss', soundtrackOffset.toFixed(3));
+      }
+      args.push('-stream_loop', '-1', '-i', soundtrackPath);
+      soundtrackInputIdx = 2;
+    }
+
+    // Build [0:v] filter chain cleanly (cover crop / zoom / pan / brightness-contrast / speed)
+    const srcW = Math.round(config.sourceWidth || outW);
+    const srcH = Math.round(config.sourceHeight || outH);
+    const hasZoomOrPan = zoom > 1.005 || Math.abs(panX) > 0.01 || Math.abs(panY) > 0.01;
+    const needsRescale =
+      config.needsCoverCrop ||
+      hasZoomOrPan ||
+      (srcW > 0 && srcH > 0 && (srcW !== outW || srcH !== outH));
+
+    const bgSteps = [];
+    if (hasZoomOrPan) {
+      const baseScale = Math.max(outW / Math.max(1, srcW), outH / Math.max(1, srcH));
+      const drawW = Math.max(outW, Math.round((srcW * baseScale * zoom) / 2) * 2);
+      const drawH = Math.max(outH, Math.round((srcH * baseScale * zoom) / 2) * 2);
+      const extraW = Math.max(0, (drawW - outW) / 2);
+      const extraH = Math.max(0, (drawH - outH) / 2);
+      const maxPanX = Math.max(extraW, outW * 0.25 * (zoom - 1 + 0.25));
+      const maxPanY = Math.max(extraH, outH * 0.25 * (zoom - 1 + 0.25));
+      const rawCropX = Math.round((drawW - outW) / 2 - panX * maxPanX);
+      const rawCropY = Math.round((drawH - outH) / 2 - panY * maxPanY);
+      const cropX = Math.max(0, Math.min(drawW - outW, rawCropX));
+      const cropY = Math.max(0, Math.min(drawH - outH, rawCropY));
+      bgSteps.push(`scale=${drawW}:${drawH}:flags=lanczos`);
+      bgSteps.push(`crop=${outW}:${outH}:${cropX}:${cropY}`);
+    } else if (needsRescale) {
+      bgSteps.push(`scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos`);
+      bgSteps.push(`crop=${outW}:${outH}`);
+    }
+
+    const visualFilterSteps = buildVisualFilterSteps(
+      config.visualFilter || 'original',
+      config.filterIntensity ?? 1,
+      brightness,
+      contrast
+    );
+    if (visualFilterSteps.length > 0) {
+      bgSteps.push(...visualFilterSteps);
+    }
+
+    if (hasSpeedChange) {
+      bgSteps.push(`setpts=${(1 / clipSpeed).toFixed(5)}*PTS`);
+    }
+
+    const hudInputLabel =
+      hudW !== outW || hudH !== outH
+        ? `[1:v]scale=${outW}:${outH}:flags=lanczos[hud];`
+        : '';
+    const hudOverlayInput = hudInputLabel ? '[hud]' : '[1:v]';
+
+    if (bgSteps.length > 0) {
+      videoFilter = `[0:v]${bgSteps.join(',')}[bg];${hudInputLabel}[bg]${hudOverlayInput}overlay=0:0:shortest=1:format=auto[vout]`;
+    } else {
+      videoFilter = `${hudInputLabel}[0:v]${hudOverlayInput}overlay=0:0:shortest=1:format=auto[vout]`;
+    }
+  }
+
+  if (useSoundtrack && useClipAudio && clipAudioInputIdx >= 0 && soundtrackInputIdx >= 0) {
     const a0Chain = clipAudioSteps.length > 0 ? clipAudioSteps.join(',') : 'anull';
     args.push(
       '-filter_complex',
-      `${videoFilter};[0:a]${a0Chain}[a0];[2:a]volume=${soundtrackVol.toFixed(
+      `${videoFilter};[${clipAudioInputIdx}:a]${a0Chain}[a0];[${soundtrackInputIdx}:a]volume=${soundtrackVol.toFixed(
         3
       )}[a2];[a0][a2]amix=inputs=2:duration=first:dropout_transition=0[aout]`,
       '-map',
@@ -572,14 +716,14 @@ async function handleExportVideoNative(_event, config) {
       '-ac',
       '2'
     );
-  } else if (useSoundtrack) {
+  } else if (useSoundtrack && soundtrackInputIdx >= 0) {
     args.push(
       '-filter_complex',
       videoFilter,
       '-map',
       '[vout]',
       '-map',
-      '2:a',
+      `${soundtrackInputIdx}:a`,
       '-af',
       `volume=${soundtrackVol.toFixed(3)}`,
       '-c:a',
@@ -592,34 +736,38 @@ async function handleExportVideoNative(_event, config) {
       '2',
       '-shortest'
     );
-  } else if (useClipAudio) {
-    if (clipAudioSteps.length === 0) {
-      args.push('-filter_complex', videoFilter, '-map', '[vout]', '-map', '0:a?', '-c:a', 'copy');
-    } else {
+  } else if (useClipAudio && clipAudioInputIdx >= 0) {
+    const canCopyAac = srcAudioCodec === 'aac' && clipAudioSteps.length === 0 && !pipeOnly;
+    if (canCopyAac) {
       args.push(
         '-filter_complex',
         videoFilter,
         '-map',
         '[vout]',
         '-map',
-        '0:a?',
-        '-af',
-        clipAudioSteps.join(','),
+        `${clipAudioInputIdx}:a?`,
         '-c:a',
-        'aac',
-        '-b:a',
-        '192k',
-        '-ar',
-        '48000',
-        '-ac',
-        '2'
+        'copy'
       );
+    } else {
+      args.push('-filter_complex', videoFilter, '-map', '[vout]', '-map', `${clipAudioInputIdx}:a?`);
+      if (clipAudioSteps.length > 0) {
+        args.push('-af', clipAudioSteps.join(','));
+      }
+      args.push('-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
     }
   } else {
     args.push('-filter_complex', videoFilter, '-map', '[vout]', '-an');
   }
 
-  args.push(...encoder.args, '-t', durationSec.toFixed(3), '-movflags', '+faststart', config.outputPath);
+  args.push(
+    ...buildEncoderBitrateArgs(encoder, config.targetBitrateBps),
+    '-t',
+    durationSec.toFixed(3),
+    '-movflags',
+    '+faststart',
+    config.outputPath
+  );
 
   try {
     const proc = spawn(ffmpegPath, args, {

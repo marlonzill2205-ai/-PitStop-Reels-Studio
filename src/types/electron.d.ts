@@ -6,6 +6,7 @@ export interface ElectronVideoProbeInfo {
   fps: number;
   durationSec: number;
   hasAudio: boolean;
+  audioCodec?: string;
 }
 
 export interface ElectronFfmpegStartConfig {
@@ -32,6 +33,9 @@ export interface ElectronFfmpegStartConfig {
   filterIntensity?: number;
   voiceFilter?: 'original' | 'balanced' | 'voice-focus';
   hasAudio: boolean;
+  audioCodec?: string;
+  targetBitrateBps?: number;
+  pipeOnly?: boolean;
   soundtrackPath?: string | null;
   soundtrackVolume?: number;
   soundtrackOffsetSec?: number;

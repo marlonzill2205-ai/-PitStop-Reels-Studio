@@ -97,7 +97,6 @@ import {
 import { enrichStageElevation } from './utils/elevation';
 import {
   buildExportVideoFilename,
-  canUseElectronFfmpegPipe,
   exportPng1080x1920,
   exportVerticalVideo,
   openDiskStreamForVideo,
@@ -3303,8 +3302,32 @@ export default function App() {
         statusText: 'Preparando mídia e renderizando vídeo...',
       });
 
+      const snapshotForExport: StudioState = item.sourceFilePath
+        ? {
+            ...item.stateSnapshot,
+            clips: item.stateSnapshot.clips.map((c, idx) =>
+              idx === 0 && c.type === 'video' && !c.localFilePath
+                ? { ...c, localFilePath: item.sourceFilePath! }
+                : c
+            ),
+          }
+        : item.stateSnapshot;
+
+      let resolvedElectronPath = item.plannedOutputPath;
+      if (electronBridge?.isElectron && !resolvedElectronPath) {
+        const q = resolveVideoExportQuality(
+          snapshotForExport,
+          undefined,
+          exportQualityMode,
+          Boolean(item.instagramHighRes)
+        );
+        resolvedElectronPath = await electronBridge.getTempVideoPath(
+          buildExportVideoFilename(snapshotForExport, q.exportWidth, q.exportHeight, 'mp4')
+        );
+      }
+
       const resources = await resolveBatchMediaResources(
-        item.stateSnapshot,
+        snapshotForExport,
         mediaMapRef.current,
         logoEl,
         watermarkEl,
@@ -3313,7 +3336,7 @@ export default function App() {
 
       try {
         const asset = await exportVerticalVideo(
-          item.stateSnapshot,
+          snapshotForExport,
           resources.mediaMap,
           resources.logoEl,
           (percent, label) => {
@@ -3325,9 +3348,10 @@ export default function App() {
           abort.signal,
           resources.watermarkEl,
           resources.sponsorCanvases,
-          item.plannedDiskStream,
+          electronBridge?.isElectron ? null : item.plannedDiskStream,
           exportQualityMode,
-          item.plannedOutputPath
+          resolvedElectronPath,
+          Boolean(item.instagramHighRes)
         );
 
         if (batchCancelRef.current || abort.signal.aborted) {
@@ -3464,7 +3488,13 @@ export default function App() {
       .catch(() => undefined);
 
     const estDuration = getTotalTimelineDuration(state);
-    const quality = resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode);
+    const instagramHighRes = Boolean(options.instagramHighRes);
+    const quality = resolveVideoExportQuality(
+      state,
+      mediaMapRef.current,
+      exportQualityMode,
+      instagramHighRes
+    );
     const suggested = buildExportVideoFilename(
       state,
       quality.exportWidth,
@@ -3477,18 +3507,14 @@ export default function App() {
 
     const electronBridge =
       typeof window !== 'undefined' ? window.electronAPI || window.pitstopElectron : undefined;
+    const primarySourceFilePath =
+      state.clips.find((c) => c.type === 'video' && Boolean(c.localFilePath))?.localFilePath ||
+      null;
 
     if (options.target === 'youtube') {
       if (!electronBridge?.isElectron || !electronBridge.uploadYoutubeVideo) {
         showToast(
           'O envio direto para o YouTube está disponível no aplicativo Windows (.exe).',
-          'error'
-        );
-        return;
-      }
-      if (!canUseElectronFfmpegPipe(state)) {
-        showToast(
-          'Para exportar e enviar ao YouTube em 4K, use um clipe de vídeo principal no estúdio.',
           'error'
         );
         return;
@@ -3507,20 +3533,21 @@ export default function App() {
         }
         electronOutputPath = pickedPath;
       }
-    } else {
-      if (canUseElectronFfmpegPipe(state) && electronBridge) {
-        const ffmpegCheck = await electronBridge.checkFfmpegReady();
-        if (ffmpegCheck?.available) {
-          const pickedPath = await electronBridge.chooseSaveVideoPath(suggested);
-          if (!pickedPath) {
-            return;
-          }
-          electronOutputPath = pickedPath;
-        }
+    } else if (electronBridge?.isElectron) {
+      // Force native FFmpeg in 100% of Electron .exe exports across all aspect ratios (9:16, 4:5, 1:1, 16:9)
+      const ffmpegCheck = await electronBridge.checkFfmpegReady();
+      if (!ffmpegCheck?.available) {
+        showToast('Motor FFmpeg nativo indisponível para exportar o MP4.', 'error');
+        return;
       }
-
-      // Web fallback: stream long or 4K MP4 straight to disk via File System Access API
-      if (!electronOutputPath && (estDuration > 45 || quality.is4K)) {
+      const pickedPath = await electronBridge.chooseSaveVideoPath(suggested);
+      if (!pickedPath) {
+        return;
+      }
+      electronOutputPath = pickedPath;
+    } else {
+      // Web browser fallback only: stream long or 4K MP4 straight to disk via File System Access API
+      if (estDuration > 45 || quality.is4K) {
         try {
           diskStream = await openDiskStreamForVideo(suggested, 'mp4');
         } catch (err) {
@@ -3577,6 +3604,8 @@ export default function App() {
         passLabel,
         target: options.target,
         stateSnapshot: cloneStudioStateForBatch(state),
+        sourceFilePath: primarySourceFilePath,
+        instagramHighRes,
         capturedTimeSec: playheadRef.current,
         plannedOutputPath: electronOutputPath,
         plannedDiskStream: diskStream,
@@ -3618,7 +3647,7 @@ export default function App() {
       active: true,
       percent: 1,
       label: electronOutputPath
-        ? 'Iniciando motor FFmpeg nativo via Pipe RGBA 1080p...'
+        ? `Iniciando motor FFmpeg nativo (${quality.exportWidth}×${quality.exportHeight})...`
         : quality.is4K
         ? `Renderizando Quadro 1 de ${estFrames} (1%) · 4K MP4 Fluido`
         : `Renderizando Quadro 1 de ${estFrames} (1%) · ${quality.exportWidth}×${quality.exportHeight} MP4 Fluido`,
@@ -3660,7 +3689,8 @@ export default function App() {
         sponsorCanvases,
         diskStream,
         exportQualityMode,
-        electronOutputPath
+        electronOutputPath,
+        instagramHighRes
       );
 
       if (options.target === 'youtube' && options.youtube && electronBridge?.uploadYoutubeVideo) {
@@ -4156,29 +4186,44 @@ export default function App() {
                   })}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    setExportQualityMode((m) => (m === 'original' ? 'fast' : 'original'))
-                  }
-                  disabled={exportProgress.active || isBatchProcessing}
-                  title={
-                    exportQualityMode === 'original'
-                      ? activeDims.id === '16:9'
-                        ? 'Qualidade Máxima / Original (4K UHD 3840×2160) — clique para Modo Rápido 1080p'
-                        : 'Qualidade Máxima / Original (até 4K 60fps) — clique para Modo Rápido 1080p'
-                      : activeDims.id === '16:9'
-                      ? 'Modo Rápido (1920×1080 30fps) — clique para Qualidade Máxima 4K UHD'
-                      : 'Modo Rápido (1080p 30fps) — clique para Qualidade Máxima / Original'
-                  }
-                  className={`hidden md:inline-flex h-10 items-center rounded-lg border px-2.5 font-mono-tabular text-[11px] font-bold transition whitespace-nowrap shrink-0 ${
-                    exportQualityMode === 'original'
-                      ? 'border-amber-400/40 bg-amber-500/12 text-[#FACC15] hover:border-amber-400/70'
-                      : 'border-white/15 bg-zinc-900 text-zinc-300 hover:border-white/30 hover:text-white'
-                  }`}
-                >
-                  {exportQualityMode === 'original' ? '4K Máx' : '1080p'}
-                </button>
+                {activeDims.id === '16:9' ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExportQualityMode((m) => (m === 'original' ? 'fast' : 'original'))
+                    }
+                    disabled={exportProgress.active || isBatchProcessing}
+                    title={
+                      exportQualityMode === 'original'
+                        ? 'Qualidade Máxima / Original (4K UHD 3840×2160 · 35 Mbps) — clique para Full HD 1080p'
+                        : 'Modo Rápido (1920×1080 · 15 Mbps) — clique para Qualidade Máxima 4K UHD'
+                    }
+                    className={`hidden md:inline-flex h-10 items-center rounded-lg border px-2.5 font-mono-tabular text-[11px] font-bold transition whitespace-nowrap shrink-0 ${
+                      exportQualityMode === 'original'
+                        ? 'border-amber-400/40 bg-amber-500/12 text-[#FACC15] hover:border-amber-400/70'
+                        : 'border-white/15 bg-zinc-900 text-zinc-300 hover:border-white/30 hover:text-white'
+                    }`}
+                  >
+                    {exportQualityMode === 'original' ? '4K Máx' : '1080p'}
+                  </button>
+                ) : (
+                  <span
+                    title={
+                      activeDims.id === '9:16'
+                        ? 'Perfil Otimizado Instagram Reels/Stories (720×1280 · 6 Mbps)'
+                        : activeDims.id === '4:5'
+                        ? 'Perfil Otimizado Feed Retrato (720×900 · 6 Mbps)'
+                        : 'Perfil Otimizado Feed Quadrado (720×720 · 5 Mbps)'
+                    }
+                    className="hidden md:inline-flex h-10 items-center rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 font-mono-tabular text-[11px] font-bold text-emerald-300 whitespace-nowrap shrink-0"
+                  >
+                    {activeDims.id === '9:16'
+                      ? '720×1280'
+                      : activeDims.id === '4:5'
+                      ? '720×900'
+                      : '720×720'}
+                  </span>
+                )}
 
                 <button
                   type="button"
@@ -4207,7 +4252,11 @@ export default function App() {
                       ? exportQualityMode === 'original'
                         ? 'Exportar Vídeo 16:9 em 4K UHD (3840×2160)'
                         : 'Exportar Vídeo 16:9 em Full HD Rápido (1920×1080)'
-                      : `Exportar Vídeo MP4 ${activeDims.shortLabel} (${activeDims.width}×${activeDims.height})`
+                      : activeDims.id === '9:16'
+                      ? 'Exportar Vídeo Instagram 9:16 (720×1280 · 6 Mbps)'
+                      : activeDims.id === '4:5'
+                      ? 'Exportar Vídeo Instagram 4:5 (720×900 · 6 Mbps)'
+                      : 'Exportar Vídeo Instagram 1:1 (720×720 · 5 Mbps)'
                   }
                   className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#DC2626] px-2.5 sm:px-4 text-xs font-bold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
                 >

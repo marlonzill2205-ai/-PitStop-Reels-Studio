@@ -31,6 +31,7 @@ import { generateYoutubeThumbnail1920x1080 } from '../utils/youtubeThumbnail';
 export interface ExportLaunchOptions {
   target: 'local' | 'youtube';
   action: 'now' | 'queue';
+  instagramHighRes?: boolean;
   youtube?: {
     clientId: string;
     clientSecret: string;
@@ -84,6 +85,7 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
   const [ytPrivacy, setYtPrivacy] = useState<YoutubePrivacyStatus>('unlisted');
   const [deleteAfterUpload, setDeleteAfterUpload] = useState(false);
   const [generateThumbnail, setGenerateThumbnail] = useState(true);
+  const [instagramHighRes, setInstagramHighRes] = useState(false);
   const [thumbPreviewUrl, setThumbPreviewUrl] = useState<string | null>(null);
   const [isGeneratingThumbPreview, setIsGeneratingThumbPreview] = useState(false);
 
@@ -206,6 +208,7 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
     onStartExport({
       target: 'youtube',
       action,
+      instagramHighRes: state.aspectRatio === '9:16' ? instagramHighRes : false,
       youtube: {
         clientId: cleanId,
         clientSecret: cleanSecret,
@@ -219,6 +222,37 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
     });
   };
 
+  const displayWidth =
+    state.aspectRatio === '9:16'
+      ? instagramHighRes
+        ? 1080
+        : 720
+      : state.aspectRatio === '4:5'
+      ? 720
+      : state.aspectRatio === '1:1'
+      ? 720
+      : exportWidth;
+  const displayHeight =
+    state.aspectRatio === '9:16'
+      ? instagramHighRes
+        ? 1920
+        : 1280
+      : state.aspectRatio === '4:5'
+      ? 900
+      : state.aspectRatio === '1:1'
+      ? 720
+      : exportHeight;
+  const profileBadge =
+    state.aspectRatio === '9:16'
+      ? 'Instagram Reels / Stories · 6 Mbps'
+      : state.aspectRatio === '4:5'
+      ? 'Instagram Feed Retrato · 6 Mbps'
+      : state.aspectRatio === '1:1'
+      ? 'Instagram Feed Quadrado · 5 Mbps'
+      : is4K
+      ? 'YouTube 4K Original · 35 Mbps'
+      : 'Full HD Rápido · 15 Mbps';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-5 backdrop-blur-sm">
       <div className="flex max-h-[94dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#111114] shadow-2xl">
@@ -229,7 +263,7 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
               Exportar MP4
             </h3>
             <p className="mt-1 font-mono-tabular text-[11px] font-semibold text-zinc-400">
-              {is4K ? '4K Original' : 'Qualidade HD'} · {exportWidth}×{exportHeight}
+              {profileBadge} · {displayWidth}×{displayHeight}
             </p>
           </div>
           <button
@@ -272,16 +306,37 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+          {state.aspectRatio === '9:16' && (
+            <label className="flex items-center justify-between gap-3 rounded-xl border border-white/12 bg-zinc-950/90 px-3.5 py-2.5 cursor-pointer">
+              <div className="min-w-0">
+                <span className="block text-xs font-bold text-white">
+                  Alta Qualidade 9:16 (1080×1920)
+                </span>
+                <span className="block text-[10px] text-zinc-400">
+                  Padrão ultra-rápido: 720×1280 · 6 Mbps (marque para 1080×1920 · 6 Mbps)
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={instagramHighRes}
+                onChange={(e) => setInstagramHighRes(e.target.checked)}
+                className="h-4 w-4 accent-[#DC2626] rounded shrink-0"
+              />
+            </label>
+          )}
+
           {mode === 'local' ? (
             <div className="space-y-4">
               <div className="rounded-xl border border-white/10 bg-zinc-950/80 p-4 space-y-2">
                 <div className="flex items-center gap-2 text-sm font-bold text-white">
                   <Film className="h-4 w-4 text-[#DC2626]" />
-                  <span>Renderização Direta em Disco ({exportWidth}×{exportHeight})</span>
+                  <span>
+                    Renderização Direta em Disco ({displayWidth}×{displayHeight})
+                  </span>
                 </div>
                 <p className="text-xs leading-relaxed text-zinc-300">
                   {isElectron
-                    ? 'No aplicativo Windows, o FFmpeg nativo usa aceleração de GPU para compor a telemetria HUD sobre o vídeo original sem perda de nitidez.'
+                    ? 'No aplicativo Windows, o FFmpeg nativo usa aceleração de GPU para renderizar com áudio AAC garantido e telemetria HUD nítida.'
                     : 'Renderiza quadro a quadro com áudio AAC 48 kHz Estéreo e salva o arquivo MP4 direto no dispositivo.'}
                 </p>
               </div>
@@ -289,7 +344,13 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() => onStartExport({ target: 'local', action: 'now' })}
+                  onClick={() =>
+                    onStartExport({
+                      target: 'local',
+                      action: 'now',
+                      instagramHighRes: state.aspectRatio === '9:16' ? instagramHighRes : false,
+                    })
+                  }
                   className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-[#DC2626] px-4 text-sm font-extrabold tracking-wide text-white shadow-lg shadow-[#DC2626]/25 hover:bg-[#B91C1C] transition"
                 >
                   <Film className="h-4 w-4 shrink-0" />
@@ -298,7 +359,13 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => onStartExport({ target: 'local', action: 'queue' })}
+                  onClick={() =>
+                    onStartExport({
+                      target: 'local',
+                      action: 'queue',
+                      instagramHighRes: state.aspectRatio === '9:16' ? instagramHighRes : false,
+                    })
+                  }
                   className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 text-sm font-bold text-white hover:border-[#DC2626] hover:bg-zinc-800 transition"
                 >
                   <Layers className="h-4 w-4 shrink-0 text-[#DC2626]" />

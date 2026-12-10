@@ -33,6 +33,8 @@ export interface BatchQueueItem {
   passLabel: string;
   target: 'local' | 'youtube';
   stateSnapshot: StudioState;
+  sourceFilePath: string | null;
+  instagramHighRes?: boolean;
   capturedTimeSec: number;
   plannedOutputPath: string | null;
   plannedDiskStream: DiskVideoStreamHandle | null;
