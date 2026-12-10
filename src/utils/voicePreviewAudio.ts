@@ -9,6 +9,8 @@ interface ActiveVoicePreviewSession {
   voiceBoost: BiquadFilterNode;
   compressor: DynamicsCompressorNode;
   gain: GainNode;
+  analyser: AnalyserNode;
+  sampleBuf: Uint8Array<ArrayBuffer>;
   stopTimer: number;
   countdownInterval: number;
   stopped: boolean;
@@ -16,6 +18,22 @@ interface ActiveVoicePreviewSession {
 }
 
 let activeSession: ActiveVoicePreviewSession | null = null;
+
+export function getVoicePreviewVuLevel(): number | null {
+  if (!activeSession || activeSession.stopped) return null;
+  const { analyser, sampleBuf } = activeSession;
+  analyser.getByteTimeDomainData(sampleBuf);
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < sampleBuf.length; i++) {
+    const v = (sampleBuf[i] - 128) / 128;
+    const abs = Math.abs(v);
+    if (abs > peak) peak = abs;
+    sumSq += v * v;
+  }
+  const rms = Math.sqrt(sumSq / sampleBuf.length);
+  return Math.min(1, Math.max(rms * 2.2, peak * 0.9));
+}
 
 function applyVoiceFilterParams(session: ActiveVoicePreviewSession, mode: AudioVoiceFilterId) {
   const now = session.ctx.currentTime;
@@ -111,7 +129,7 @@ export async function startVoiceFilterPreview5s(params: {
   const video = document.createElement('video');
   video.playsInline = true;
   video.muted = false;
-  video.volume = Math.max(0.05, Math.min(1, params.volume || 1));
+  video.volume = 1;
   if (/^https?:\/\//i.test(params.videoSrc)) {
     video.crossOrigin = 'anonymous';
   }
@@ -134,7 +152,10 @@ export async function startVoiceFilterPreview5s(params: {
   voiceBoost.type = 'peaking';
   const compressor = ctx.createDynamicsCompressor();
   const gain = ctx.createGain();
-  gain.gain.value = 1;
+  gain.gain.value = Math.max(0.05, Math.min(2, params.volume || 1));
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 256;
+  const sampleBuf = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
 
   source.connect(highpass);
   highpass.connect(lowpass);
@@ -142,7 +163,8 @@ export async function startVoiceFilterPreview5s(params: {
   mudCut.connect(voiceBoost);
   voiceBoost.connect(compressor);
   compressor.connect(gain);
-  gain.connect(ctx.destination);
+  gain.connect(analyser);
+  analyser.connect(ctx.destination);
 
   const session: ActiveVoicePreviewSession = {
     ctx,
@@ -153,6 +175,8 @@ export async function startVoiceFilterPreview5s(params: {
     voiceBoost,
     compressor,
     gain,
+    analyser,
+    sampleBuf,
     stopTimer: 0,
     countdownInterval: 0,
     stopped: false,

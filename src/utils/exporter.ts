@@ -115,52 +115,217 @@ export function buildExportVideoFilename(
   return `pitstop-${slug || modeTag}-${width}x${height}.${ext}`;
 }
 
+export type ExportFpsOption = 30 | 60;
+
+export interface ExportResolutionPreset {
+  id: string;
+  aspectRatio: AspectRatioId;
+  width: number;
+  height: number;
+  label: string;
+  shortLabel: string;
+  bitrateBps: number;
+  recommended?: boolean;
+  recommendedTag?: string;
+}
+
+export interface ExportConfigOverride {
+  width?: number;
+  height?: number;
+  fps?: ExportFpsOption;
+}
+
+export const EXPORT_RESOLUTION_PRESETS: Record<AspectRatioId, ExportResolutionPreset[]> = {
+  '16:9': [
+    {
+      id: '16:9-4k',
+      aspectRatio: '16:9',
+      width: 3840,
+      height: 2160,
+      label: '3840×2160 (4K UHD · Recomendado YouTube)',
+      shortLabel: '4K · 3840×2160',
+      bitrateBps: 35_000_000,
+      recommended: true,
+      recommendedTag: 'Recomendado YouTube',
+    },
+    {
+      id: '16:9-2k',
+      aspectRatio: '16:9',
+      width: 2560,
+      height: 1440,
+      label: '2560×1440 (2K QHD)',
+      shortLabel: '2K · 2560×1440',
+      bitrateBps: 22_000_000,
+    },
+    {
+      id: '16:9-1080p',
+      aspectRatio: '16:9',
+      width: 1920,
+      height: 1080,
+      label: '1920×1080 (Full HD · Rápido)',
+      shortLabel: '1080p · 1920×1080',
+      bitrateBps: 12_000_000,
+    },
+    {
+      id: '16:9-720p',
+      aspectRatio: '16:9',
+      width: 1280,
+      height: 720,
+      label: '1280×720 (HD)',
+      shortLabel: '720p · 1280×720',
+      bitrateBps: 6_000_000,
+    },
+  ],
+  '9:16': [
+    {
+      id: '9:16-720p',
+      aspectRatio: '9:16',
+      width: 720,
+      height: 1280,
+      label: '720×1280 (HD Vertical · Recomendado Rápido)',
+      shortLabel: '720×1280',
+      bitrateBps: 6_000_000,
+      recommended: true,
+      recommendedTag: 'Recomendado Rápido',
+    },
+    {
+      id: '9:16-1080p',
+      aspectRatio: '9:16',
+      width: 1080,
+      height: 1920,
+      label: '1080×1920 (Full HD Vertical)',
+      shortLabel: '1080×1920',
+      bitrateBps: 8_000_000,
+    },
+    {
+      id: '9:16-4k',
+      aspectRatio: '9:16',
+      width: 2160,
+      height: 3840,
+      label: '2160×3840 (4K Vertical)',
+      shortLabel: '4K · 2160×3840',
+      bitrateBps: 28_000_000,
+    },
+  ],
+  '4:5': [
+    {
+      id: '4:5-720p',
+      aspectRatio: '4:5',
+      width: 720,
+      height: 900,
+      label: '720×900 (Feed Rápido · Recomendado)',
+      shortLabel: '720×900',
+      bitrateBps: 6_000_000,
+      recommended: true,
+      recommendedTag: 'Recomendado',
+    },
+    {
+      id: '4:5-1080p',
+      aspectRatio: '4:5',
+      width: 1080,
+      height: 1350,
+      label: '1080×1350 (Feed Full HD)',
+      shortLabel: '1080×1350',
+      bitrateBps: 8_000_000,
+    },
+  ],
+  '1:1': [
+    {
+      id: '1:1-720p',
+      aspectRatio: '1:1',
+      width: 720,
+      height: 720,
+      label: '720×720 (Quadrado Rápido · Recomendado)',
+      shortLabel: '720×720',
+      bitrateBps: 5_000_000,
+      recommended: true,
+      recommendedTag: 'Recomendado',
+    },
+    {
+      id: '1:1-1080p',
+      aspectRatio: '1:1',
+      width: 1080,
+      height: 1080,
+      label: '1080×1080 (Quadrado Full HD)',
+      shortLabel: '1080×1080',
+      bitrateBps: 7_500_000,
+    },
+  ],
+};
+
+export function getExportResolutionPresets(aspectRatio: AspectRatioId = '9:16'): ExportResolutionPreset[] {
+  return EXPORT_RESOLUTION_PRESETS[aspectRatio] || EXPORT_RESOLUTION_PRESETS['9:16'];
+}
+
+export function getRecommendedResolutionPreset(aspectRatio: AspectRatioId = '9:16'): ExportResolutionPreset {
+  const list = getExportResolutionPresets(aspectRatio);
+  return list.find((p) => p.recommended) || list[0];
+}
+
 /**
  * Computes deterministic offline export resolution & safe stable bitrate
- * without downscaling 4K GoPro footage.
+ * honoring user-selected Resolution & FPS presets without downscaling 4K GoPro footage.
  */
 export function resolveVideoExportQuality(
   state: StudioState,
   _liveMediaMap?: Map<string, HTMLImageElement | HTMLVideoElement>,
   qualityMode: VideoQualityMode = 'original',
-  instagramHighRes = false
+  instagramHighRes = false,
+  exportOverride?: ExportConfigOverride
 ): {
   dims: ReturnType<typeof getCanvasDimensions>;
   exportScale: number;
   exportWidth: number;
   exportHeight: number;
-  targetFps: number;
+  targetFps: ExportFpsOption;
   videoBitsPerSecond: number;
   audioBitsPerSecond: number;
   is4K: boolean;
 } {
   const dims = getCanvasDimensions(state.aspectRatio);
-  const targetFps = 30;
+  const targetFps: ExportFpsOption = exportOverride?.fps === 60 ? 60 : 30;
   let exportWidth = dims.width;
   let exportHeight = dims.height;
   let videoBitsPerSecond = 15_000_000;
   let is4K = false;
 
-  if (dims.id === '9:16') {
-    // High-speed Instagram Reels / Stories / WhatsApp profile
+  if (exportOverride?.width && exportOverride?.height) {
+    exportWidth = exportOverride.width;
+    exportHeight = exportOverride.height;
+    const presets = getExportResolutionPresets(dims.id);
+    const matched = presets.find(
+      (p) => p.width === exportWidth && p.height === exportHeight
+    );
+    if (matched) {
+      videoBitsPerSecond = matched.bitrateBps;
+    } else {
+      const pixels = exportWidth * exportHeight;
+      videoBitsPerSecond =
+        pixels >= 3840 * 2160
+          ? 35_000_000
+          : pixels >= 2560 * 1440
+          ? 22_000_000
+          : pixels >= 1920 * 1080
+          ? 12_000_000
+          : 6_000_000;
+    }
+    is4K = Math.max(exportWidth, exportHeight) >= 3840;
+  } else if (dims.id === '9:16') {
     exportWidth = instagramHighRes ? 1080 : 720;
     exportHeight = instagramHighRes ? 1920 : 1280;
-    videoBitsPerSecond = 6_000_000;
+    videoBitsPerSecond = instagramHighRes ? 8_000_000 : 6_000_000;
     is4K = false;
   } else if (dims.id === '4:5') {
-    // High-speed Instagram Feed Portrait profile
     exportWidth = 720;
     exportHeight = 900;
     videoBitsPerSecond = 6_000_000;
     is4K = false;
   } else if (dims.id === '1:1') {
-    // High-speed Instagram Feed Square profile
     exportWidth = 720;
     exportHeight = 720;
     videoBitsPerSecond = 5_000_000;
     is4K = false;
   } else if (qualityMode === 'original') {
-    // 4K Original (3840x2160 @ 35 Mbps) exclusive to 16:9 YouTube
     exportWidth = 3840;
     exportHeight = 2160;
     videoBitsPerSecond = 35_000_000;
@@ -168,8 +333,12 @@ export function resolveVideoExportQuality(
   } else {
     exportWidth = 1920;
     exportHeight = 1080;
-    videoBitsPerSecond = 15_000_000;
+    videoBitsPerSecond = 12_000_000;
     is4K = false;
+  }
+
+  if (targetFps === 60) {
+    videoBitsPerSecond = Math.round(videoBitsPerSecond * 1.25);
   }
 
   // Video encoders require even pixel dimensions
@@ -855,7 +1024,8 @@ async function extractMultiClipAudioBuffer(
   totalDurationSec: number,
   soundtrack?: SoundtrackConfig,
   secondarySplit?: SplitMediaConfig | null,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  masterAudioGain = 1
 ): Promise<AudioBuffer | null> {
   // Strictly forbidden inside Electron desktop (.exe): never run arrayBuffer() or decodeAudioData() on video files
   if (isElectronRuntime()) {
@@ -973,7 +1143,8 @@ async function extractMultiClipAudioBuffer(
       srcNode.playbackRate.setValueAtTime(seg.clip.speed || 1, seg.startSec);
 
       const gain = offline.createGain();
-      gain.gain.setValueAtTime(Math.max(0, Math.min(1, seg.clip.volume)), seg.startSec);
+      const effVol = Math.max(0, Math.min(2.5, (seg.clip.volume ?? 1) * masterAudioGain));
+      gain.gain.setValueAtTime(effVol, seg.startSec);
 
       srcNode.connect(gain);
       gain.connect(offline.destination);
@@ -1214,7 +1385,8 @@ async function exportViaElectronFfmpegPipe(
   watermarkEl: HTMLCanvasElement | HTMLImageElement | null = null,
   sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>,
   qualityMode: VideoQualityMode = 'original',
-  instagramHighRes = false
+  instagramHighRes = false,
+  exportOverride?: ExportConfigOverride
 ): Promise<ExportedMediaAsset | null> {
   const bridge = getElectronBridge();
   if (!bridge || !canUseElectronFfmpegPipe(state)) return null;
@@ -1243,7 +1415,13 @@ async function exportViaElectronFfmpegPipe(
   const hasAudio = probe ? probe.hasAudio : true;
   const srcAudioCodec = probe?.audioCodec || '';
 
-  const quality = resolveVideoExportQuality(state, undefined, qualityMode, instagramHighRes);
+  const quality = resolveVideoExportQuality(
+    state,
+    undefined,
+    qualityMode,
+    instagramHighRes,
+    exportOverride
+  );
   const outW = quality.exportWidth;
   const outH = quality.exportHeight;
   const is4K = quality.is4K;
@@ -1276,7 +1454,9 @@ async function exportViaElectronFfmpegPipe(
       (state.soundtrack.volume ?? 0) > 0.005
   );
   const voiceFilter = state.media.voiceFilter || 'original';
-  const useClipAudio = hasAudio && clip.volume >= 0.01;
+  const masterGain = Math.max(0.5, Math.min(2, state.media.audioGain ?? 1));
+  const effectiveClipVolume = Math.max(0, Math.min(2.5, (clip.volume ?? 1) * masterGain));
+  const useClipAudio = hasAudio && effectiveClipVolume >= 0.01;
   const audioActive = useSoundtrack || useClipAudio;
   const audioCodecLabel = useSoundtrack
     ? 'Áudio AAC Mix Ativo'
@@ -1286,7 +1466,7 @@ async function exportViaElectronFfmpegPipe(
     ? 'Voz Nítida + Motor Equilibrado'
     : useClipAudio &&
       srcAudioCodec.toLowerCase() === 'aac' &&
-      clip.volume >= 0.97 &&
+      Math.abs(effectiveClipVolume - 1) < 0.02 &&
       Math.abs(clipSpeed - 1) < 0.01
     ? 'Áudio Original Intacto (Copy)'
     : useClipAudio
@@ -1302,18 +1482,21 @@ async function exportViaElectronFfmpegPipe(
     hudWidth: hudW,
     hudHeight: hudH,
     hudFps,
+    outputFps: hudFps,
     outputWidth: outW,
     outputHeight: outH,
     needsCoverCrop,
     sourceWidth: srcW,
     sourceHeight: srcH,
-    clipVolume: clip.volume,
+    clipVolume: effectiveClipVolume,
     clipSpeed,
     zoom: clip.zoom ?? 1,
     panX: clip.panX ?? 0,
     panY: clip.panY ?? 0,
     brightness: state.media.brightness ?? 1,
     contrast: state.media.contrast ?? 1,
+    saturation: state.media.saturation ?? 1,
+    temperature: state.media.temperature ?? 0,
     visualFilter: state.media.visualFilter || 'original',
     filterIntensity: state.media.filterIntensity ?? 1,
     voiceFilter,
@@ -1506,7 +1689,8 @@ async function exportViaElectronFullCanvasPipe(
   watermarkEl: HTMLCanvasElement | HTMLImageElement | null = null,
   sponsorCanvases?: Map<string, HTMLCanvasElement | HTMLImageElement>,
   qualityMode: VideoQualityMode = 'original',
-  instagramHighRes = false
+  instagramHighRes = false,
+  exportOverride?: ExportConfigOverride
 ): Promise<ExportedMediaAsset> {
   const bridge = getElectronBridge();
   if (!bridge?.isElectron) {
@@ -1533,7 +1717,13 @@ async function exportViaElectronFullCanvasPipe(
       ? state.splitScreen.secondaryMedia
       : null;
 
-  const quality = resolveVideoExportQuality(state, liveMediaMap, qualityMode, instagramHighRes);
+  const quality = resolveVideoExportQuality(
+    state,
+    liveMediaMap,
+    qualityMode,
+    instagramHighRes,
+    exportOverride
+  );
   const outW = quality.exportWidth;
   const outH = quality.exportHeight;
   const targetFps = quality.targetFps;
@@ -1568,7 +1758,11 @@ async function exportViaElectronFullCanvasPipe(
       (state.soundtrack.volume ?? 0) > 0.005
   );
   const voiceFilter = state.media.voiceFilter || 'original';
-  const clipVolume = primaryVideoClip ? primaryVideoClip.volume : 1;
+  const masterGain = Math.max(0.5, Math.min(2, state.media.audioGain ?? 1));
+  const clipVolume = Math.max(
+    0,
+    Math.min(2.5, (primaryVideoClip ? primaryVideoClip.volume : 1) * masterGain)
+  );
   const clipSpeed = primaryVideoClip ? primaryVideoClip.speed || 1 : 1;
   const useClipAudio = Boolean(audioInputPath) && hasAudio && clipVolume >= 0.01;
   const audioActive = useSoundtrack || useClipAudio;
@@ -1603,8 +1797,8 @@ async function exportViaElectronFullCanvasPipe(
     }
   });
 
-  const pipeW = outW <= 1920 && outH <= 1920 ? outW : 1920;
-  const pipeH = outW <= 1920 && outH <= 1920 ? outH : 1080;
+  const pipeW = outW <= 1920 && outH <= 1920 ? outW : Math.round((1920 * outW) / Math.max(outW, outH) / 2) * 2;
+  const pipeH = outW <= 1920 && outH <= 1920 ? outH : Math.round((1920 * outH) / Math.max(outW, outH) / 2) * 2;
   const pipeScale = pipeW / quality.dims.width;
 
   const startFn = bridge.exportVideoNative || bridge.startFfmpegExport;
@@ -1616,6 +1810,7 @@ async function exportViaElectronFullCanvasPipe(
     hudWidth: pipeW,
     hudHeight: pipeH,
     hudFps: targetFps,
+    outputFps: targetFps,
     outputWidth: outW,
     outputHeight: outH,
     needsCoverCrop: false,
@@ -1824,7 +2019,8 @@ export async function exportVerticalVideo(
   diskStream: DiskVideoStreamHandle | null = null,
   qualityMode: VideoQualityMode = 'original',
   electronOutputPath: string | null = null,
-  instagramHighRes = false
+  instagramHighRes = false,
+  exportOverride?: ExportConfigOverride
 ): Promise<ExportedMediaAsset> {
   if (document.fonts && document.fonts.ready) {
     await document.fonts.ready;
@@ -1834,7 +2030,13 @@ export async function exportVerticalVideo(
     const bridge = getElectronBridge();
     let resolvedOutputPath = electronOutputPath;
     if (!resolvedOutputPath && bridge?.getTempVideoPath) {
-      const q = resolveVideoExportQuality(state, liveMediaMap, qualityMode, instagramHighRes);
+      const q = resolveVideoExportQuality(
+        state,
+        liveMediaMap,
+        qualityMode,
+        instagramHighRes,
+        exportOverride
+      );
       resolvedOutputPath = await bridge.getTempVideoPath(
         buildExportVideoFilename(state, q.exportWidth, q.exportHeight, 'mp4')
       );
@@ -1853,7 +2055,8 @@ export async function exportVerticalVideo(
         watermarkEl,
         sponsorCanvases,
         qualityMode,
-        instagramHighRes
+        instagramHighRes,
+        exportOverride
       );
       if (ffmpegAsset) {
         return ffmpegAsset;
@@ -1870,7 +2073,8 @@ export async function exportVerticalVideo(
       watermarkEl,
       sponsorCanvases,
       qualityMode,
-      instagramHighRes
+      instagramHighRes,
+      exportOverride
     );
   }
 
@@ -1920,7 +2124,13 @@ export async function exportVerticalVideo(
     }
   });
 
-  const quality = resolveVideoExportQuality(state, exportMediaMap, qualityMode, instagramHighRes);
+  const quality = resolveVideoExportQuality(
+    state,
+    exportMediaMap,
+    qualityMode,
+    instagramHighRes,
+    exportOverride
+  );
   const {
     dims,
     exportScale,
@@ -1981,7 +2191,8 @@ export async function exportVerticalVideo(
           durationSec,
           state.soundtrack,
           activeSecondarySplit,
-          abortSignal
+          abortSignal,
+          state.media.audioGain ?? 1
         );
       }
     }

@@ -29,6 +29,9 @@ export interface ElectronFfmpegStartConfig {
   panY?: number;
   brightness?: number;
   contrast?: number;
+  saturation?: number;
+  temperature?: number;
+  outputFps?: number;
   visualFilter?: VisualFilterId;
   filterIntensity?: number;
   voiceFilter?: 'original' | 'balanced' | 'voice-focus';

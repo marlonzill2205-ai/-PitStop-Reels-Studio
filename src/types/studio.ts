@@ -76,6 +76,7 @@ export type TransparentVideoBg = 'chroma-green' | 'blend-black';
 export type ClipSpeed = 0.5 | 1 | 1.5;
 export type ClipTransitionType =
   | 'cut'
+  | 'cross-dissolve'
   | 'whip-pan'
   | 'zoom-through'
   | 'racing-wipe'
@@ -244,12 +245,15 @@ export type AudioVoiceFilterId = 'original' | 'balanced' | 'voice-focus';
 export interface MediaState {
   brightness: number; // 0.5..1.5
   contrast: number; // 0.5..1.5
+  saturation?: number; // 0.5..1.5 (default 1)
+  temperature?: number; // -1..1 (-100 Frio .. +100 Quente, default 0)
   vignette: number; // 0..1
   visualFilter: VisualFilterId;
   filterIntensity: number; // 0..1
   backgroundMode: BackgroundMode;
   transparentVideoBg: TransparentVideoBg;
   voiceFilter?: AudioVoiceFilterId;
+  audioGain?: number; // 0.5..2.0 (50%..200%, default 1)
 }
 
 export interface MinimapConfig {

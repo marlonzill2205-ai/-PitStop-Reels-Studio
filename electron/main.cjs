@@ -281,7 +281,14 @@ function buildVoiceAudioFilterChain(voiceFilter) {
   return '';
 }
 
-function buildVisualFilterSteps(visualFilter, filterIntensity, brightness, contrast) {
+function buildVisualFilterSteps(
+  visualFilter,
+  filterIntensity,
+  brightness,
+  contrast,
+  saturation = 1,
+  temperature = 0
+) {
   const steps = [];
   const i = Math.max(0, Math.min(1, Number(filterIntensity ?? 1)));
   let b = brightness;
@@ -345,6 +352,9 @@ function buildVisualFilterSteps(visualFilter, filterIntensity, brightness, contr
     }
   }
 
+  const userSat = Math.max(0.2, Math.min(2, Number(saturation ?? 1)));
+  sat = sat * userSat;
+
   if (Math.abs(b - 1) >= 0.01 || Math.abs(c - 1) >= 0.01 || Math.abs(sat - 1) >= 0.01) {
     const bVal = ((b - 1) * 0.35).toFixed(3);
     steps.push(
@@ -353,6 +363,13 @@ function buildVisualFilterSteps(visualFilter, filterIntensity, brightness, contr
         sat
       ).toFixed(3)}`
     );
+  }
+
+  const tempVal = Math.max(-1, Math.min(1, Number(temperature ?? 0) / 100));
+  if (Math.abs(tempVal) >= 0.02) {
+    const rShift = (tempVal * 0.14).toFixed(3);
+    const bShift = (-tempVal * 0.14).toFixed(3);
+    steps.push(`colorbalance=rm=${rShift}:bm=${bShift}:rh=${rShift}:bh=${bShift}`);
   }
   return steps;
 }
@@ -531,11 +548,12 @@ async function handleExportVideoNative(_event, config) {
   const hudW = Math.max(2, Math.round(config.hudWidth || 1920));
   const hudH = Math.max(2, Math.round(config.hudHeight || 1080));
   const hudFps = Math.max(1, Math.min(60, Math.round(config.hudFps || 30)));
+  const outFps = Math.max(24, Math.min(60, Math.round(config.outputFps || hudFps)));
   const outW = Math.max(2, Math.round((config.outputWidth || 1920) / 2) * 2);
   const outH = Math.max(2, Math.round((config.outputHeight || 1080) / 2) * 2);
   const trimStartSec = Math.max(0, Number(config.trimStartSec || 0));
   const durationSec = Math.max(0.2, Number(config.durationSec || 1));
-  const clipVolume = Math.max(0, Math.min(1, Number(config.clipVolume ?? 1)));
+  const clipVolume = Math.max(0, Math.min(2.5, Number(config.clipVolume ?? 1)));
   const clipSpeed = Math.max(0.5, Math.min(2, Number(config.clipSpeed ?? 1)));
   const hasSpeedChange = Math.abs(clipSpeed - 1) >= 0.01;
   const zoom = Math.max(1, Math.min(3, Number(config.zoom ?? 1)));
@@ -543,6 +561,8 @@ async function handleExportVideoNative(_event, config) {
   const panY = Math.max(-1.25, Math.min(1.25, Number(config.panY ?? 0)));
   const brightness = Math.max(0.5, Math.min(1.5, Number(config.brightness ?? 1)));
   const contrast = Math.max(0.5, Math.min(1.5, Number(config.contrast ?? 1)));
+  const saturation = Math.max(0.5, Math.min(1.5, Number(config.saturation ?? 1)));
+  const temperature = Math.max(-100, Math.min(100, Number(config.temperature ?? 0)));
   const voiceFilter = config.voiceFilter || 'original';
   const hasAudio = Boolean(config.hasAudio);
   const srcAudioCodec = String(config.audioCodec || '').toLowerCase();
@@ -566,8 +586,11 @@ async function handleExportVideoNative(_event, config) {
   if (voiceAf) {
     clipAudioSteps.push(voiceAf);
   }
-  if (clipVolume < 0.97) {
+  if (Math.abs(clipVolume - 1) >= 0.02) {
     clipAudioSteps.push(`volume=${clipVolume.toFixed(3)}`);
+    if (clipVolume > 1.02) {
+      clipAudioSteps.push('alimiter=limit=0.98');
+    }
   }
 
   const args = ['-y', '-hide_banner', '-loglevel', 'error'];
@@ -673,7 +696,9 @@ async function handleExportVideoNative(_event, config) {
       config.visualFilter || 'original',
       config.filterIntensity ?? 1,
       brightness,
-      contrast
+      contrast,
+      saturation,
+      temperature
     );
     if (visualFilterSteps.length > 0) {
       bgSteps.push(...visualFilterSteps);
@@ -762,6 +787,8 @@ async function handleExportVideoNative(_event, config) {
 
   args.push(
     ...buildEncoderBitrateArgs(encoder, config.targetBitrateBps),
+    '-r',
+    String(outFps),
     '-t',
     durationSec.toFixed(3),
     '-movflags',

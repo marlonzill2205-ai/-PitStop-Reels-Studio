@@ -1,5 +1,9 @@
 import type { StudioState } from '../types/studio';
-import { applyCanvasColorGrade, buildMediaCssFilter } from './canvasFilters';
+import {
+  applyCanvasColorGrade,
+  applyCanvasTemperatureGrade,
+  buildMediaCssFilter,
+} from './canvasFilters';
 import { formatTelemetryClock, resolveActiveTelemetryTrack } from './telemetryParser';
 import { resolveClipAtTime } from './timeline';
 
@@ -125,11 +129,14 @@ export async function generateYoutubeThumbnail1920x1080(
 
   const filterId = state.media.visualFilter || 'original';
   const intensity = state.media.filterIntensity ?? 1;
+  const saturation = state.media.saturation ?? 1;
+  const temperature = state.media.temperature ?? 0;
   const cssFilter = buildMediaCssFilter(
     filterId,
     intensity,
     state.media.brightness,
-    state.media.contrast
+    state.media.contrast,
+    saturation
   );
 
   // 1. Draw current video/image frame in full 16:9 1920x1080
@@ -178,6 +185,9 @@ export async function generateYoutubeThumbnail1920x1080(
 
     if (filterId !== 'original' && intensity > 0.005) {
       applyCanvasColorGrade(ctx, W, H, filterId, intensity);
+    }
+    if (Math.abs(temperature) >= 0.015) {
+      applyCanvasTemperatureGrade(ctx, W, H, temperature);
     }
   }
 

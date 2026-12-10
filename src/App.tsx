@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   Camera,
+  Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Download,
   ExternalLink,
@@ -99,15 +101,24 @@ import {
   buildExportVideoFilename,
   exportPng1080x1920,
   exportVerticalVideo,
+  getExportResolutionPresets,
+  getRecommendedResolutionPreset,
   openDiskStreamForVideo,
   resolveVideoExportQuality,
   saveExportedMediaWithPickerOrDownload,
   shareExportedMedia,
   type DiskVideoStreamHandle,
+  type ExportConfigOverride,
   type ExportedMediaAsset,
+  type ExportFpsOption,
+  type ExportResolutionPreset,
   type VideoExportProgressMeta,
   type VideoQualityMode,
 } from './utils/exporter';
+import {
+  setActivePreviewVideoElement,
+  syncLiveVideoAudioGain,
+} from './utils/liveAudioMonitor';
 import {
   SAMPLE_RALLY_KML,
   buildEventSummaryFromStages,
@@ -735,6 +746,42 @@ export default function App() {
   }, []);
 
   const [exportQualityMode, setExportQualityMode] = useState<VideoQualityMode>('original');
+  const [exportPresetByRatio, setExportPresetByRatio] = useState<
+    Record<AspectRatioId, ExportResolutionPreset>
+  >(() => ({
+    '16:9': getRecommendedResolutionPreset('16:9'),
+    '9:16': getRecommendedResolutionPreset('9:16'),
+    '4:5': getRecommendedResolutionPreset('4:5'),
+    '1:1': getRecommendedResolutionPreset('1:1'),
+  }));
+  const [exportFps, setExportFps] = useState<ExportFpsOption>(30);
+  const [showResDropdown, setShowResDropdown] = useState(false);
+  const resDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showResDropdown) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (resDropdownRef.current && !resDropdownRef.current.contains(e.target as Node)) {
+        setShowResDropdown(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => window.removeEventListener('pointerdown', onPointerDown);
+  }, [showResDropdown]);
+
+  const activeExportPreset = useMemo(() => {
+    const ratio = state.aspectRatio ?? '9:16';
+    return exportPresetByRatio[ratio] || getRecommendedResolutionPreset(ratio);
+  }, [state.aspectRatio, exportPresetByRatio]);
+
+  const activeExportOverride = useMemo<ExportConfigOverride>(
+    () => ({
+      width: activeExportPreset.width,
+      height: activeExportPreset.height,
+      fps: exportFps,
+    }),
+    [activeExportPreset.width, activeExportPreset.height, exportFps]
+  );
   const [exportProgress, setExportProgress] = useState<{
     active: boolean;
     percent: number;
@@ -1255,6 +1302,8 @@ export default function App() {
   splitScreenRef.current = state.splitScreen;
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
+  const masterAudioGainRef = useRef(state.media.audioGain ?? 1);
+  masterAudioGainRef.current = state.media.audioGain ?? 1;
   const bgModeRef = useRef(state.media.backgroundMode);
   bgModeRef.current = state.media.backgroundMode;
 
@@ -1271,8 +1320,15 @@ export default function App() {
       if (resolved) {
         const curEl = mediaMapRef.current.get(resolved.segment.clip.id);
         if (curEl instanceof HTMLVideoElement && curEl.readyState >= 1) {
+          setActivePreviewVideoElement(curEl);
+          syncLiveVideoAudioGain(
+            curEl,
+            (resolved.segment.clip.volume ?? 1) * (state.media.audioGain ?? 1),
+            isMuted,
+            false
+          );
           const target = Math.max(0, Math.min(resolved.sourceTime, (curEl.duration || 999) - 0.02));
-          if (Math.abs(curEl.currentTime - target) > 0.04) {
+          if (Math.abs(curEl.currentTime - target) > 0.01) {
             curEl.currentTime = target;
           }
         }
@@ -1314,7 +1370,9 @@ export default function App() {
   }, [
     isPlaying,
     currentTime,
+    isMuted,
     state.clips,
+    state.media.audioGain,
     state.media.backgroundMode,
     state.splitScreen?.mode,
     state.splitScreen?.secondaryMedia?.src,
@@ -1393,13 +1451,13 @@ export default function App() {
           if (Math.abs(curEl.playbackRate - targetRate) > 0.01) {
             curEl.playbackRate = targetRate;
           }
-          if (Math.abs(curEl.volume - curClip.volume) > 0.01) {
-            curEl.volume = curClip.volume;
-          }
-          const shouldMute = isMutedRef.current || curClip.volume <= 0.005;
-          if (curEl.muted !== shouldMute) {
-            curEl.muted = shouldMute;
-          }
+          setActivePreviewVideoElement(curEl);
+          syncLiveVideoAudioGain(
+            curEl,
+            (curClip.volume ?? 1) * (masterAudioGainRef.current ?? 1),
+            isMutedRef.current,
+            true
+          );
 
           // Seek ONCE only when entering a clip or starting playback from a different position
           if (activeClipId !== curClip.id) {
@@ -1609,7 +1667,7 @@ export default function App() {
       setIsPlaying(false);
       const next = Math.max(
         0,
-        Math.min(totalDuration, Number((playheadRef.current + deltaSec).toFixed(2)))
+        Math.min(totalDuration, Number((playheadRef.current + deltaSec).toFixed(3)))
       );
       seekPlayhead(next);
     },
@@ -2342,6 +2400,85 @@ export default function App() {
 
     showToast('Clipe dividido exatamente na agulha!');
   }, [state.clips, commitState, showToast]);
+
+  // Pro Video Editor Keyboard Shortcuts (Space, S, ArrowLeft/Right, I/O)
+  useEffect(() => {
+    const onProKeyDown = (e: KeyboardEvent) => {
+      if (
+        mainStep === 'home' ||
+        showExportModal ||
+        Boolean(readyMediaAsset) ||
+        exportProgress.active ||
+        mediaLoadingState.active
+      ) {
+        return;
+      }
+
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        targetEl?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleTogglePlay();
+        return;
+      }
+
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleStepVideo(e.key === 'ArrowLeft' ? -0.033 : 0.033);
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+
+      if (key === 's') {
+        e.preventDefault();
+        handleSplitClipAtPlayhead();
+        return;
+      }
+
+      if (key === 'i' || key === 'o') {
+        e.preventDefault();
+        const resolved = resolveClipAtTime(clipsRef.current, playheadRef.current);
+        if (!resolved) return;
+        const clip = resolved.segment.clip;
+        if (clip.type !== 'video') return;
+        const srcPos = Number(resolved.sourceTime.toFixed(2));
+        if (key === 'i') {
+          const nextIn = Math.max(0, Math.min(srcPos, clip.trimEnd - 0.5));
+          handleUpdateClip(clip.id, { trimStart: nextIn }, `shortcut-in-${clip.id}`);
+          showToast(`Ponto In marcado em ${nextIn.toFixed(1)}s`);
+        } else {
+          const nextOut = Math.min(clip.rawDuration, Math.max(srcPos, clip.trimStart + 0.5));
+          handleUpdateClip(clip.id, { trimEnd: nextOut }, `shortcut-out-${clip.id}`);
+          showToast(`Ponto Out marcado em ${nextOut.toFixed(1)}s`);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onProKeyDown);
+    return () => window.removeEventListener('keydown', onProKeyDown);
+  }, [
+    mainStep,
+    showExportModal,
+    readyMediaAsset,
+    exportProgress.active,
+    mediaLoadingState.active,
+    handleTogglePlay,
+    handleStepVideo,
+    handleSplitClipAtPlayhead,
+    handleUpdateClip,
+    showToast,
+  ]);
 
   const handleDeleteClip = useCallback(
     (clipId: string) => {
@@ -3313,13 +3450,20 @@ export default function App() {
           }
         : item.stateSnapshot;
 
+      const itemExportOverride: ExportConfigOverride = item.exportOverride
+        ? item.exportOverride
+        : item.instagramHighRes && snapshotForExport.aspectRatio === '9:16'
+        ? { width: 1080, height: 1920, fps: exportFps }
+        : activeExportOverride;
+
       let resolvedElectronPath = item.plannedOutputPath;
       if (electronBridge?.isElectron && !resolvedElectronPath) {
         const q = resolveVideoExportQuality(
           snapshotForExport,
           undefined,
           exportQualityMode,
-          Boolean(item.instagramHighRes)
+          Boolean(item.instagramHighRes),
+          itemExportOverride
         );
         resolvedElectronPath = await electronBridge.getTempVideoPath(
           buildExportVideoFilename(snapshotForExport, q.exportWidth, q.exportHeight, 'mp4')
@@ -3351,7 +3495,8 @@ export default function App() {
           electronBridge?.isElectron ? null : item.plannedDiskStream,
           exportQualityMode,
           resolvedElectronPath,
-          Boolean(item.instagramHighRes)
+          Boolean(item.instagramHighRes),
+          itemExportOverride
         );
 
         if (batchCancelRef.current || abort.signal.aborted) {
@@ -3489,11 +3634,16 @@ export default function App() {
 
     const estDuration = getTotalTimelineDuration(state);
     const instagramHighRes = Boolean(options.instagramHighRes);
+    const effectiveExportOverride: ExportConfigOverride =
+      state.aspectRatio === '9:16' && instagramHighRes && activeExportOverride.width === 720
+        ? { width: 1080, height: 1920, fps: exportFps }
+        : activeExportOverride;
     const quality = resolveVideoExportQuality(
       state,
       mediaMapRef.current,
       exportQualityMode,
-      instagramHighRes
+      instagramHighRes,
+      effectiveExportOverride
     );
     const suggested = buildExportVideoFilename(
       state,
@@ -3606,6 +3756,7 @@ export default function App() {
         stateSnapshot: cloneStudioStateForBatch(state),
         sourceFilePath: primarySourceFilePath,
         instagramHighRes,
+        exportOverride: effectiveExportOverride,
         capturedTimeSec: playheadRef.current,
         plannedOutputPath: electronOutputPath,
         plannedDiskStream: diskStream,
@@ -3690,7 +3841,8 @@ export default function App() {
         diskStream,
         exportQualityMode,
         electronOutputPath,
-        instagramHighRes
+        instagramHighRes,
+        effectiveExportOverride
       );
 
       if (options.target === 'youtube' && options.youtube && electronBridge?.uploadYoutubeVideo) {
@@ -4186,44 +4338,104 @@ export default function App() {
                   })}
                 </div>
 
-                {activeDims.id === '16:9' ? (
+                {/* Windows-Style Resolution & FPS Dropdown Menu */}
+                <div ref={resDropdownRef} className="relative hidden md:block shrink-0">
                   <button
                     type="button"
-                    onClick={() =>
-                      setExportQualityMode((m) => (m === 'original' ? 'fast' : 'original'))
-                    }
                     disabled={exportProgress.active || isBatchProcessing}
-                    title={
-                      exportQualityMode === 'original'
-                        ? 'Qualidade Máxima / Original (4K UHD 3840×2160 · 35 Mbps) — clique para Full HD 1080p'
-                        : 'Modo Rápido (1920×1080 · 15 Mbps) — clique para Qualidade Máxima 4K UHD'
-                    }
-                    className={`hidden md:inline-flex h-10 items-center rounded-lg border px-2.5 font-mono-tabular text-[11px] font-bold transition whitespace-nowrap shrink-0 ${
-                      exportQualityMode === 'original'
+                    onClick={() => setShowResDropdown((o) => !o)}
+                    title="Escolher Resolução e FPS de Exportação"
+                    className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-2.5 font-mono-tabular text-[11px] font-bold transition whitespace-nowrap ${
+                      activeExportPreset.recommended
                         ? 'border-amber-400/40 bg-amber-500/12 text-[#FACC15] hover:border-amber-400/70'
-                        : 'border-white/15 bg-zinc-900 text-zinc-300 hover:border-white/30 hover:text-white'
+                        : 'border-white/15 bg-zinc-900 text-zinc-200 hover:border-white/30 hover:text-white'
                     }`}
                   >
-                    {exportQualityMode === 'original' ? '4K Máx' : '1080p'}
+                    <span>
+                      {activeExportPreset.shortLabel} · {exportFps} FPS
+                    </span>
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-80" />
                   </button>
-                ) : (
-                  <span
-                    title={
-                      activeDims.id === '9:16'
-                        ? 'Perfil Otimizado Instagram Reels/Stories (720×1280 · 6 Mbps)'
-                        : activeDims.id === '4:5'
-                        ? 'Perfil Otimizado Feed Retrato (720×900 · 6 Mbps)'
-                        : 'Perfil Otimizado Feed Quadrado (720×720 · 5 Mbps)'
-                    }
-                    className="hidden md:inline-flex h-10 items-center rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 font-mono-tabular text-[11px] font-bold text-emerald-300 whitespace-nowrap shrink-0"
-                  >
-                    {activeDims.id === '9:16'
-                      ? '720×1280'
-                      : activeDims.id === '4:5'
-                      ? '720×900'
-                      : '720×720'}
-                  </span>
-                )}
+
+                  {showResDropdown && (
+                    <div className="absolute right-0 top-12 z-50 w-80 rounded-xl border border-white/15 bg-[#111114]/98 p-2 shadow-2xl backdrop-blur-md">
+                      <div className="px-2.5 py-1.5 text-[10px] font-extrabold uppercase tracking-wider text-zinc-400 border-b border-white/10">
+                        Resolução ({activeDims.label})
+                      </div>
+
+                      <div className="py-1.5 space-y-1">
+                        {getExportResolutionPresets(activeDims.id).map((preset) => {
+                          const selected =
+                            activeExportPreset.width === preset.width &&
+                            activeExportPreset.height === preset.height;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => {
+                                setExportPresetByRatio((prev) => ({
+                                  ...prev,
+                                  [activeDims.id]: preset,
+                                }));
+                                if (activeDims.id === '16:9') {
+                                  setExportQualityMode(preset.width >= 3840 ? 'original' : 'fast');
+                                }
+                                setShowResDropdown(false);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                                selected
+                                  ? 'bg-[#DC2626] text-white font-bold'
+                                  : 'text-zinc-200 hover:bg-zinc-800/90'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate leading-tight">{preset.label}</div>
+                              </div>
+                              {selected && <Check className="h-3.5 w-3.5 shrink-0 text-white" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="border-t border-white/10 pt-2 px-1 pb-0.5 space-y-1.5">
+                        <div className="px-1.5 text-[10px] font-extrabold uppercase tracking-wider text-zinc-400">
+                          Taxa de Quadros (FPS)
+                        </div>
+                        <div className="grid grid-cols-1 gap-1">
+                          {(
+                            [
+                              {
+                                fps: 30 as ExportFpsOption,
+                                label: '30 FPS (Recomendado · Mais Rápido)',
+                              },
+                              {
+                                fps: 60 as ExportFpsOption,
+                                label: '60 FPS (Fluidez Máxima)',
+                              },
+                            ]
+                          ).map((opt) => {
+                            const active = exportFps === opt.fps;
+                            return (
+                              <button
+                                key={opt.fps}
+                                type="button"
+                                onClick={() => setExportFps(opt.fps)}
+                                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] font-semibold transition ${
+                                  active
+                                    ? 'bg-emerald-500/20 border border-emerald-400/50 text-emerald-200'
+                                    : 'border border-transparent text-zinc-300 hover:bg-zinc-800'
+                                }`}
+                              >
+                                <span>{opt.label}</span>
+                                {active && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 <button
                   type="button"
@@ -4247,17 +4459,7 @@ export default function App() {
                   type="button"
                   onClick={() => setShowExportModal(true)}
                   disabled={exportProgress.active || isBatchProcessing}
-                  title={
-                    activeDims.id === '16:9'
-                      ? exportQualityMode === 'original'
-                        ? 'Exportar Vídeo 16:9 em 4K UHD (3840×2160)'
-                        : 'Exportar Vídeo 16:9 em Full HD Rápido (1920×1080)'
-                      : activeDims.id === '9:16'
-                      ? 'Exportar Vídeo Instagram 9:16 (720×1280 · 6 Mbps)'
-                      : activeDims.id === '4:5'
-                      ? 'Exportar Vídeo Instagram 4:5 (720×900 · 6 Mbps)'
-                      : 'Exportar Vídeo Instagram 1:1 (720×720 · 5 Mbps)'
-                  }
+                  title={`Exportar MP4 (${activeExportPreset.width}×${activeExportPreset.height} · ${exportFps} FPS)`}
                   className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#DC2626] px-2.5 sm:px-4 text-xs font-bold text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shrink-0 shadow-sm"
                 >
                   <Film className="h-4 w-4 shrink-0" />
@@ -5370,12 +5572,33 @@ export default function App() {
         mediaMap={mediaMapRef.current}
         logoEl={logoEl}
         exportWidth={
-          resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode).exportWidth
+          resolveVideoExportQuality(
+            state,
+            mediaMapRef.current,
+            exportQualityMode,
+            false,
+            activeExportOverride
+          ).exportWidth
         }
         exportHeight={
-          resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode).exportHeight
+          resolveVideoExportQuality(
+            state,
+            mediaMapRef.current,
+            exportQualityMode,
+            false,
+            activeExportOverride
+          ).exportHeight
         }
-        is4K={resolveVideoExportQuality(state, mediaMapRef.current, exportQualityMode).is4K}
+        exportFps={exportFps}
+        is4K={
+          resolveVideoExportQuality(
+            state,
+            mediaMapRef.current,
+            exportQualityMode,
+            false,
+            activeExportOverride
+          ).is4K
+        }
         isElectron={Boolean(
           typeof window !== 'undefined' && (window.electronAPI || window.pitstopElectron)?.isElectron
         )}

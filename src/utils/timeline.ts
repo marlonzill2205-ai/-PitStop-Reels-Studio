@@ -83,7 +83,11 @@ export function resolveClipAtTime(
   let transitionType: ClipTransitionType = 'cut';
   let prevSourceTime: number | null = null;
 
-  const transDur = Math.min(TRANSITION_DURATION_SEC, segment.durationSec * 0.45);
+  const baseTransDur =
+    segment.clip.transitionIn === 'cross-dissolve' || segment.clip.transitionIn === 'fade'
+      ? 0.5
+      : TRANSITION_DURATION_SEC;
+  const transDur = Math.min(baseTransDur, segment.durationSec * 0.45);
 
   // Incoming transition at start of clip
   if (segment.clip.transitionIn !== 'cut' && localTime < transDur && transDur > 0.02) {

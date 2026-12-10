@@ -1,13 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Award,
   Check,
   ChevronDown,
   Copy,
   Download,
-  Edit3,
   FolderOpen,
-  Gauge,
   Plus,
   Save,
   Trash2,
@@ -92,14 +89,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 }) => {
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
-  const videoOnlyInputRef = useRef<HTMLInputElement | null>(null);
-  const photoOnlyInputRef = useRef<HTMLInputElement | null>(null);
 
   const [logoFailed, setLogoFailed] = useState(false);
   const [isDragActive, setIsDragActive] = useState(false);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [showCrewModal, setShowCrewModal] = useState(false);
   const [draftCrew, setDraftCrew] = useState<CrewBadgeConfig>(() => normalizeCrewBadge(crewBadge));
+  const [logoTilt, setLogoTilt] = useState({ rx: 0, ry: 0, hovered: false });
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
@@ -153,13 +149,29 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     }
   };
 
+  const handleLogoMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = (e.clientX - rect.left) / rect.width - 0.5;
+    const ny = (e.clientY - rect.top) / rect.height - 0.5;
+    setLogoTilt({
+      rx: Number((-ny * 16).toFixed(2)),
+      ry: Number((nx * 18).toFixed(2)),
+      hovered: true,
+    });
+  };
+
+  const handleLogoMouseLeave = () => {
+    setLogoTilt({ rx: 0, ry: 0, hovered: false });
+  };
+
   const modelAndCategory = [crewBadge.carModel?.trim(), crewBadge.category?.trim()]
     .filter(Boolean)
     .join(' - ')
     .toUpperCase();
 
   return (
-    <div className="relative flex min-h-full w-full flex-col justify-between overflow-x-hidden bg-[#080B10] px-4 py-5 sm:px-8 sm:py-7 bg-[radial-gradient(ellipse_at_center,rgba(220,38,38,0.12)_0%,transparent_62%),linear-gradient(to_right,rgba(255,255,255,0.025)_1px,transparent_1px),linear-gradient(to_bottom,rgba(255,255,255,0.025)_1px,transparent_1px)] [background-size:100%_100%,32px_32px,32px_32px]">
+    <div className="relative flex min-h-full w-full flex-col justify-between overflow-x-hidden bg-[#090B10] px-4 py-5 sm:px-8 sm:py-6 bg-[radial-gradient(ellipse_at_top,rgba(220,38,38,0.13)_0%,rgba(17,24,39,0.22)_42%,transparent_72%),linear-gradient(to_right,rgba(255,255,255,0.02)_1px,transparent_1px),linear-gradient(to_bottom,rgba(255,255,255,0.02)_1px,transparent_1px)] [background-size:100%_100%,36px_36px,36px_36px]">
       <input
         ref={backupInputRef}
         type="file"
@@ -184,118 +196,91 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           e.target.value = '';
         }}
       />
-      <input
-        ref={videoOnlyInputRef}
-        type="file"
-        accept="video/*,.mp4,.mov,.webm"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files && e.target.files.length > 0) {
-            attachElectronPathsAndCreate(Array.from(e.target.files));
-          }
-          e.target.value = '';
-        }}
-      />
-      <input
-        ref={photoOnlyInputRef}
-        type="file"
-        accept="image/*,.jpg,.jpeg,.png,.webp"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files && e.target.files.length > 0) {
-            attachElectronPathsAndCreate(Array.from(e.target.files));
-          }
-          e.target.value = '';
-        }}
-      />
 
-      <div className="mx-auto flex w-full max-w-6xl flex-1 flex-col justify-between gap-6">
-        {/* TOP HEADER ROW: 44px LOGO + TITLE + MOTORSPORT EDITION LEFT | CREW PROFILE PILL RIGHT */}
-        <header className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex items-center gap-3.5 min-w-0">
-            {!logoFailed ? (
-              <img
-                src={HORIZONTAL_LOGO_SRC}
-                alt="PitStop Reels Studio"
-                referrerPolicy="no-referrer"
-                onError={() => setLogoFailed(true)}
-                className="h-[44px] w-[44px] shrink-0 rounded-xl border border-white/10 object-cover select-none"
+      {/* Optional discreet top-right PWA install button only when installable */}
+      {!isInstalled && (isInstallable || isIOS) && (
+        <div className="mx-auto flex w-full max-w-4xl justify-end pb-2">
+          <button
+            type="button"
+            onClick={() => {
+              if (isInstallable) {
+                void install();
+              } else {
+                setShowIOSGuide(true);
+              }
+            }}
+            className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-white/10 bg-zinc-950/90 px-3 text-xs font-semibold text-zinc-200 hover:border-[#DC2626] hover:text-white transition whitespace-nowrap"
+          >
+            <Download className="h-3.5 w-3.5 text-[#DC2626]" />
+            <span>{isInstallable ? 'Instalar App' : 'Instalar iOS'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* CENTER CREATIVE CLOUD / PHOTOSHOP-INSPIRED WORKSPACE */}
+      <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-between gap-6">
+        <main className="my-auto flex w-full flex-col items-center gap-6 py-2">
+          {/* 1. CENTRAL 3D BEVELED EMBLEM + SPLASH BRANDING */}
+          <div className="flex flex-col items-center text-center">
+            <div
+              onMouseMove={handleLogoMouseMove}
+              onMouseLeave={handleLogoMouseLeave}
+              className="relative flex items-center justify-center p-3 cursor-default"
+            >
+              {/* Dark crimson & metallic radial glow halo behind emblem */}
+              <div
+                aria-hidden="true"
+                className={`pointer-events-none absolute inset-0 rounded-full transition-all duration-300 ${
+                  logoTilt.hovered ? 'scale-125 opacity-100' : 'scale-110 opacity-85'
+                } bg-[radial-gradient(circle,rgba(220,38,38,0.44)_0%,rgba(148,163,184,0.16)_44%,transparent_72%)] blur-xl`}
               />
-            ) : (
-              <div className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl bg-[#DC2626] font-display text-xl font-extrabold text-white">
-                PS
-              </div>
-            )}
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-baseline gap-2.5">
-                <h1 className="font-display text-2xl sm:text-[26px] font-extrabold tracking-wide text-white leading-none truncate">
-                  PitStop Reels Studio
-                </h1>
-                <span className="font-mono-tabular text-[10px] font-bold tracking-[0.22em] text-[#DC2626] uppercase whitespace-nowrap">
-                  MOTORSPORT EDITION
-                </span>
+
+              {/* 3D Beveled Metallic Housing (104px) */}
+              <div
+                style={{
+                  transform: `perspective(800px) rotateX(${logoTilt.rx}deg) rotateY(${logoTilt.ry}deg) scale(${
+                    logoTilt.hovered ? 1.04 : 1
+                  })`,
+                }}
+                className="relative rounded-[28px] bg-gradient-to-br from-white/40 via-zinc-500/25 to-black/90 p-[2.5px] shadow-[0_24px_50px_-10px_rgba(0,0,0,0.92),0_10px_28px_-4px_rgba(220,38,38,0.34)] transition-transform duration-200 ease-out"
+              >
+                <div className="relative h-[104px] w-[104px] overflow-hidden rounded-[25px] border-t border-l border-white/35 border-b border-r border-black/80 bg-[#0B0F17] shadow-[inset_0_2px_6px_rgba(255,255,255,0.22),inset_0_-6px_14px_rgba(0,0,0,0.85)]">
+                  {!logoFailed ? (
+                    <img
+                      src={HORIZONTAL_LOGO_SRC}
+                      alt="PitStop Reels Studio"
+                      referrerPolicy="no-referrer"
+                      onError={() => setLogoFailed(true)}
+                      className="h-full w-full object-cover select-none drop-shadow-[0_6px_14px_rgba(0,0,0,0.75)]"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#EF4444] via-[#DC2626] to-[#7F1D1D] font-display text-4xl font-extrabold tracking-tight text-white">
+                      PS
+                    </div>
+                  )}
+
+                  {/* Specular top metallic highlight sheen */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 bg-gradient-to-br from-white/22 via-transparent to-black/35"
+                  />
+                </div>
               </div>
             </div>
+
+            <h1 className="mt-2 font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white leading-none drop-shadow-[0_2px_12px_rgba(0,0,0,0.65)]">
+              PitStop Reels Studio
+            </h1>
+            <p className="mt-2 font-mono-tabular text-[11px] font-bold tracking-[0.26em] text-zinc-400 uppercase">
+              MOTORSPORT MEDIA &amp; TELEMETRY STUDIO
+            </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
-            {!isInstalled && (isInstallable || isIOS) && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (isInstallable) {
-                    void install();
-                  } else {
-                    setShowIOSGuide(true);
-                  }
-                }}
-                className="inline-flex h-10 items-center justify-center gap-2 rounded-full border border-white/10 bg-[#0F141D]/90 px-3.5 text-xs font-semibold text-zinc-200 hover:border-[#DC2626] hover:text-white transition whitespace-nowrap"
-              >
-                <Download className="h-3.5 w-3.5 text-[#DC2626]" />
-                <span>{isInstallable ? 'Instalar App' : 'Instalar iOS'}</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setDraftCrew(normalizeCrewBadge(crewBadge));
-                setShowCrewModal(true);
-              }}
-              title="Editar Perfil da Dupla e Carro"
-              className="group inline-flex max-w-full items-center gap-2.5 rounded-full border border-white/10 bg-[#0F141D]/95 py-1.5 pl-2 pr-3.5 text-left hover:border-[#DC2626]/70 hover:bg-[#131926] transition"
-            >
-              <span className="inline-flex h-7 min-w-[36px] shrink-0 items-center justify-center rounded-full bg-[#DC2626] px-2 font-mono-tabular text-xs font-extrabold text-white">
-                #{crewBadge.carNumber || '00'}
-              </span>
-              <span className="truncate text-xs text-zinc-200">
-                <strong className="font-bold text-white">
-                  {crewBadge.driver || 'Piloto'} / {crewBadge.coDriver || 'Navegador'}
-                </strong>
-                {(modelAndCategory || crewBadge.category) && (
-                  <span className="text-[#FACC15] font-semibold">
-                    {' · '}
-                    {modelAndCategory || crewBadge.category}
-                  </span>
-                )}
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-1 border-l border-white/15 pl-2.5 text-[11px] font-bold text-zinc-300 group-hover:text-white">
-                <Edit3 className="h-3 w-3 text-[#DC2626]" />
-                <span>Editar</span>
-              </span>
-            </button>
-          </div>
-        </header>
-
-        {/* CENTER WORKSPACE: COCKPIT COMMAND PANEL + COMPACT DRAFTS STRIP */}
-        <main className="mx-auto my-auto flex w-full max-w-4xl flex-col gap-4 py-2">
-          {/* CENTRAL COMMAND PANEL (SPEED DROPZONE) */}
+          {/* 2. SINGLE CLEAN DRAG & DROP CREATION ZONE (NO FORMAT SPLIT CARDS) */}
           <section
             role="button"
             tabIndex={0}
-            aria-label="Painel central para criar novo projeto ou soltar vídeo GoPro ou foto"
+            aria-label="Área para iniciar novo projeto ou soltar vídeo GoPro ou foto"
             onClick={() => mediaInputRef.current?.click()}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
@@ -326,47 +311,24 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               setIsDragActive(false);
               handleDroppedFiles(e.dataTransfer.files);
             }}
-            className={`group relative overflow-hidden rounded-2xl border p-6 sm:p-8 cursor-pointer transition select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] ${
+            className={`group relative w-full overflow-hidden rounded-2xl border px-6 py-8 sm:px-10 sm:py-9 cursor-pointer transition select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] ${
               isDragActive
-                ? 'border-[#DC2626] bg-[#141118]/95 shadow-[0_0_45px_rgba(220,38,38,0.22)]'
-                : 'border-white/10 bg-[#0D1119]/95 shadow-2xl hover:border-[#DC2626]/55'
+                ? 'border-[#DC2626] bg-[#16121A]/95 shadow-[0_0_50px_rgba(220,38,38,0.28)]'
+                : 'border-white/12 bg-gradient-to-b from-[#131722]/95 to-[#0B0E15]/95 shadow-[0_22px_50px_rgba(0,0,0,0.6)] hover:border-white/25'
             }`}
           >
-            {/* Subtle Track Curve & Telemetry Waveform Vector Background */}
-            <svg
+            {/* Subtle top glass bevel highlight */}
+            <div
               aria-hidden="true"
-              viewBox="0 0 800 320"
-              fill="none"
-              className="pointer-events-none absolute inset-0 h-full w-full opacity-25"
-              preserveAspectRatio="none"
-            >
-              <path
-                d="M-20 260 C 120 250, 175 115, 310 130 C 425 142, 465 235, 590 190 C 685 156, 735 72, 830 48"
-                stroke="#DC2626"
-                strokeWidth="2.5"
-                strokeOpacity="0.65"
-              />
-              <path
-                d="M-20 288 C 145 275, 225 182, 345 192 C 470 202, 515 268, 640 228 C 725 202, 770 120, 830 96"
-                stroke="#DC2626"
-                strokeWidth="1.25"
-                strokeDasharray="6 6"
-                strokeOpacity="0.45"
-              />
-              <path
-                d="M 40 64 L 140 64 L 180 42 L 265 88 L 340 50 L 420 50 L 465 26 L 560 72 L 660 36 L 770 36"
-                stroke="#DC2626"
-                strokeWidth="1.2"
-                strokeOpacity="0.3"
-              />
-            </svg>
+              className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/25 to-transparent"
+            />
 
             <div className="relative z-10 flex flex-col items-center text-center">
               <div
-                className={`mb-4 flex h-12 w-12 items-center justify-center rounded-xl border transition ${
+                className={`mb-4 flex h-11 w-11 items-center justify-center rounded-xl border transition ${
                   isDragActive
-                    ? 'border-[#DC2626] bg-[#DC2626]/25 text-white'
-                    : 'border-[#DC2626]/35 bg-[#DC2626]/10 text-[#DC2626]'
+                    ? 'border-[#DC2626] bg-[#DC2626]/25 text-white scale-110'
+                    : 'border-white/10 bg-zinc-950/80 text-zinc-400 group-hover:border-[#DC2626]/50 group-hover:text-[#DC2626]'
                 }`}
               >
                 <Upload className="h-5 w-5" />
@@ -378,7 +340,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   e.stopPropagation();
                   onStartNewProject();
                 }}
-                className="inline-flex min-h-[54px] items-center justify-center gap-2.5 rounded-xl bg-[#DC2626] px-8 py-3 text-white shadow-[0_10px_28px_rgba(220,38,38,0.3)] hover:bg-[#B91C1C] hover:shadow-[0_12px_34px_rgba(220,38,38,0.48)] active:scale-[0.98] transition"
+                className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-xl border-t border-white/35 bg-gradient-to-b from-[#EF4444] via-[#DC2626] to-[#991B1B] px-8 py-3 text-white shadow-[0_12px_30px_rgba(220,38,38,0.36),inset_0_-2px_6px_rgba(0,0,0,0.35)] hover:from-[#F87171] hover:via-[#DC2626] hover:to-[#B91C1C] hover:shadow-[0_14px_36px_rgba(220,38,38,0.52)] active:scale-[0.985] transition"
               >
                 <Plus className="h-5 w-5 shrink-0" />
                 <span className="font-display text-lg sm:text-xl font-extrabold tracking-wider uppercase whitespace-nowrap">
@@ -386,84 +348,85 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 </span>
               </button>
 
-              <p className="mt-4 text-sm text-zinc-300">
+              <p className="mt-4 text-sm text-zinc-300 leading-relaxed">
                 Arraste seu vídeo GoPro ou foto para cá, ou pressione{' '}
-                <kbd className="mx-0.5 rounded border border-white/15 bg-[#080B10] px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-zinc-200">
+                <kbd className="mx-0.5 rounded border border-white/15 bg-zinc-950 px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-zinc-200">
                   Ctrl + O
                 </kbd>
               </p>
 
-              {/* 3 QUICK ENTRY SHORTCUTS */}
-              <div className="mt-7 grid w-full grid-cols-1 gap-3 text-left sm:grid-cols-3">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    videoOnlyInputRef.current?.click();
-                  }}
-                  className="group/item flex items-start gap-3 rounded-xl border border-white/10 bg-[#080B10]/85 p-3.5 hover:border-[#DC2626]/70 hover:bg-[#111722] transition"
-                >
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#DC2626]/30 bg-[#DC2626]/12 text-[#DC2626]">
-                    <Gauge className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-white group-hover/item:text-[#DC2626] transition">
-                      Onboard + Telemetria
-                    </div>
-                    <p className="mt-0.5 text-[11px] leading-snug text-zinc-400">
-                      Vídeo GoPro com velocímetro e traçado GPS
-                    </p>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    photoOnlyInputRef.current?.click();
-                  }}
-                  className="group/item flex items-start gap-3 rounded-xl border border-white/10 bg-[#080B10]/85 p-3.5 hover:border-[#DC2626]/70 hover:bg-[#111722] transition"
-                >
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-amber-400/25 bg-amber-400/10 text-[#FACC15]">
-                    <Award className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-white group-hover/item:text-[#FACC15] transition">
-                      Foto / Card de Pódio
-                    </div>
-                    <p className="mt-0.5 text-[11px] leading-snug text-zinc-400">
-                      Arte oficial de etapa e classificação
-                    </p>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    backupInputRef.current?.click();
-                  }}
-                  className="group/item flex items-start gap-3 rounded-xl border border-white/10 bg-[#080B10]/85 p-3.5 hover:border-[#DC2626]/70 hover:bg-[#111722] transition"
-                >
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/15 bg-zinc-900 text-zinc-200">
-                    <FolderOpen className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-white group-hover/item:text-white transition">
-                      Importar Projeto
-                    </div>
-                    <p className="mt-0.5 text-[11px] leading-snug text-zinc-400">
-                      Abrir rascunho .pitstop ou sessão .json
-                    </p>
-                  </div>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  backupInputRef.current?.click();
+                }}
+                className="mt-4 inline-flex h-9 items-center gap-2 rounded-lg border border-white/10 bg-zinc-950/75 px-3.5 text-xs font-semibold text-zinc-300 hover:border-white/25 hover:text-white transition whitespace-nowrap"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                <span>Abrir Arquivo (.pitstop / .json)</span>
+              </button>
             </div>
           </section>
 
-          {/* COMPACT SAVED DRAFTS STRIP */}
+          {/* 3. CENTERED CREW CREDENTIAL CARD */}
+          <section
+            aria-label="Credencial da Equipe Ativa"
+            className="w-full rounded-2xl border border-white/10 bg-gradient-to-r from-[#121620]/95 via-[#0E121B]/95 to-[#121620]/95 px-5 py-4 shadow-[0_14px_34px_rgba(0,0,0,0.45)]"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-4 min-w-0">
+                {/* Metallic #CarNumber Emblem */}
+                <div className="flex h-14 w-16 shrink-0 flex-col items-center justify-center rounded-xl border-t border-white/30 bg-gradient-to-b from-[#DC2626] to-[#881313] shadow-[0_8px_18px_rgba(220,38,38,0.3)]">
+                  <span className="font-mono-tabular text-xl font-black tracking-tight text-white leading-none">
+                    #{crewBadge.carNumber || '46'}
+                  </span>
+                </div>
+
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm font-bold text-white">
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      <FlagSvg flag={crewBadge.flag} className="h-3.5 w-5 shrink-0 rounded-[2px]" />
+                      <span className="truncate">{crewBadge.driver || 'Anderson Graeff'}</span>
+                    </span>
+                    <span className="text-zinc-600 font-normal" aria-hidden="true">
+                      /
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      <FlagSvg
+                        flag={crewBadge.coDriverFlag}
+                        className="h-3.5 w-5 shrink-0 rounded-[2px]"
+                      />
+                      <span className="truncate">{crewBadge.coDriver || 'Márlon Zill'}</span>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#FACC15]">
+                    <CarBrandSvg brand={crewBadge.carBrand} className="h-4 w-4 shrink-0" />
+                    <span className="truncate tracking-wide">
+                      {modelAndCategory || 'FIAT PALIO - RC5/L'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftCrew(normalizeCrewBadge(crewBadge));
+                  setShowCrewModal(true);
+                }}
+                className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-white/15 bg-zinc-950/90 px-4 text-xs font-bold text-white hover:border-[#DC2626] hover:bg-zinc-900 transition whitespace-nowrap"
+              >
+                <Users className="h-3.5 w-3.5 text-[#DC2626] shrink-0" />
+                <span>Alterar Equipe</span>
+              </button>
+            </div>
+          </section>
+
+          {/* 4. COMPACT SAVED DRAFTS STRIP */}
           {drafts.length === 0 ? (
-            <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0D1119]/85 px-4 py-3">
+            <section className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-white/8 bg-[#0D1119]/80 px-4 py-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <FolderOpen className="h-4 w-4 text-[#DC2626] shrink-0" />
                 <span className="text-xs font-bold text-white whitespace-nowrap">
@@ -490,7 +453,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               )}
             </section>
           ) : (
-            <section className="rounded-xl border border-white/10 bg-[#0D1119]/90 p-4 space-y-3">
+            <section className="w-full rounded-xl border border-white/10 bg-[#0D1119]/90 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
                 <div className="flex items-center gap-2">
                   <FolderOpen className="h-4 w-4 text-[#DC2626] shrink-0" />
@@ -685,7 +648,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   type="text"
                   value={draftCrew.coDriver}
                   onChange={(e) => setDraftCrew((p) => ({ ...p, coDriver: e.target.value }))}
-                  placeholder="Marlon Zill"
+                  placeholder="Márlon Zill"
                   className={STD_INPUT_CLS}
                 />
               </div>

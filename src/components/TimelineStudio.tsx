@@ -50,31 +50,28 @@ interface TimelineStudioProps {
   onUpdateFreeTextTiming: (id: string, startTime: number, endTime: number | null, coalesceKey?: string) => void;
 }
 
-const TRANSITION_ORDER: ClipTransitionType[] = [
-  'cut',
-  'whip-pan',
-  'zoom-through',
-  'racing-wipe',
-  'flash',
-  'fade',
-];
-
 const TRANSITION_LABELS: Record<ClipTransitionType, string> = {
   cut: 'Corte',
+  'cross-dissolve': 'Dissolve',
+  fade: 'Fade Preto',
   'whip-pan': 'Chicote',
   'zoom-through': 'Zoom',
   'racing-wipe': 'Racing',
   flash: 'Flash',
-  fade: 'Fade',
 };
 
 const TRANSITION_OPTIONS: Array<{ id: ClipTransitionType; label: string; title: string }> = [
   { id: 'cut', label: 'Corte Seco', title: 'Corte Seco instantâneo' },
+  {
+    id: 'cross-dissolve',
+    label: 'Cross Dissolve (0.5s)',
+    title: 'Fusão suave entre clipes em 0.5 segundo',
+  },
+  { id: 'fade', label: 'Fade Preto (0.5s)', title: 'Escurecimento para preto em 0.5 segundo' },
   { id: 'whip-pan', label: 'Chicote Lateral', title: 'Chicote Lateral (Whip Pan)' },
   { id: 'zoom-through', label: 'Zoom Impacto', title: 'Zoom Impacto (Zoom Through)' },
   { id: 'racing-wipe', label: 'Barrido Racing', title: 'Barrido Racing (Faixa Vermelha)' },
   { id: 'flash', label: 'Flash Branco', title: 'Flash Branco rápido' },
-  { id: 'fade', label: 'Fade Escuro', title: 'Fade Escuro suave' },
 ];
 
 function formatTimelineReadout(sec: number, totalDuration: number): string {
@@ -150,6 +147,14 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
   const [showOverlayTracks, setShowOverlayTracks] = useState(true);
   const [showClipInspector, setShowClipInspector] = useState(compactMode || !videoOnlyMode);
   const [timelineZoom, setTimelineZoom] = useState(1);
+  const [openJunctionClipId, setOpenJunctionClipId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!openJunctionClipId) return;
+    const close = () => setOpenJunctionClipId(null);
+    window.addEventListener('pointerdown', close);
+    return () => window.removeEventListener('pointerdown', close);
+  }, [openJunctionClipId]);
 
   const totalDuration = useMemo(() => getTotalTimelineDuration(state), [state]);
   const segments = useMemo(() => getClipSegments(state.clips), [state.clips]);
@@ -567,9 +572,6 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                     {segments.map((seg, idx) => {
                       const widthPct = (seg.durationSec / Math.max(0.1, totalDuration)) * 100;
                       const isSel = seg.clip.id === selectedClip?.id;
-                      const curTransIdx = TRANSITION_ORDER.indexOf(seg.clip.transitionIn);
-                      const nextTrans =
-                        TRANSITION_ORDER[(curTransIdx >= 0 ? curTransIdx + 1 : 1) % TRANSITION_ORDER.length];
                       const resBadge = getResolutionBadge(seg.clip);
 
                       return (
@@ -582,24 +584,66 @@ export const TimelineStudio: React.FC<TimelineStudioProps> = ({
                               onSeek(Number((seg.startSec + 0.05).toFixed(2)));
                             }
                           }}
-                          className={`relative flex min-w-0 cursor-pointer items-center gap-1.5 overflow-hidden rounded-md border px-2 transition ${
+                          className={`relative flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 transition ${
+                            openJunctionClipId === seg.clip.id ? 'z-30 overflow-visible' : 'overflow-hidden'
+                          } ${
                             isSel
                               ? 'border-white bg-zinc-800 ring-1 ring-[#DC2626]'
                               : 'border-white/15 bg-zinc-900 hover:border-white/35'
                           }`}
                         >
-                          {idx > 0 && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onUpdateClip(seg.clip.id, { transitionIn: nextTrans });
-                              }}
-                              title="Alternar transição de entrada"
-                              className="shrink-0 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-300 border border-white/15 hover:border-[#DC2626]"
+                          {idx > 0 && state.clips.length > 1 && (
+                            <div
+                              className="relative shrink-0"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => e.stopPropagation()}
                             >
-                              {TRANSITION_LABELS[seg.clip.transitionIn] || 'Corte'}
-                            </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenJunctionClipId((cur) =>
+                                    cur === seg.clip.id ? null : seg.clip.id
+                                  );
+                                }}
+                                title="Escolher transição na junção"
+                                className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase border transition whitespace-nowrap ${
+                                  seg.clip.transitionIn !== 'cut'
+                                    ? 'bg-[#DC2626]/25 border-[#DC2626]/70 text-amber-200'
+                                    : 'bg-zinc-950/90 border-white/15 text-amber-300 hover:border-[#DC2626]'
+                                }`}
+                              >
+                                {TRANSITION_LABELS[seg.clip.transitionIn] || 'Corte'}
+                              </button>
+
+                              {openJunctionClipId === seg.clip.id && (
+                                <div className="absolute left-0 top-7 z-40 w-48 rounded-xl border border-white/15 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-md">
+                                  <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                                    Transição na Junção
+                                  </div>
+                                  {TRANSITION_OPTIONS.map((opt) => {
+                                    const active = seg.clip.transitionIn === opt.id;
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        onClick={() => {
+                                          onUpdateClip(seg.clip.id, { transitionIn: opt.id });
+                                          setOpenJunctionClipId(null);
+                                        }}
+                                        className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[11px] font-semibold transition ${
+                                          active
+                                            ? 'bg-[#DC2626] text-white'
+                                            : 'text-zinc-200 hover:bg-zinc-800'
+                                        }`}
+                                      >
+                                        <span className="truncate">{opt.label}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
                           )}
                           {seg.clip.type === 'video' ? (
                             <Film className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" />

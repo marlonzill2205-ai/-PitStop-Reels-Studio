@@ -89,12 +89,13 @@ export function buildMediaCssFilter(
   filterId: VisualFilterId,
   intensity: number,
   brightness: number,
-  contrast: number
+  contrast: number,
+  saturation = 1
 ): string {
   const i = Math.max(0, Math.min(1, intensity));
   let b = brightness;
   let c = contrast;
-  let sat = 1;
+  let sat = Math.max(0.2, Math.min(2, saturation));
   let gray = 0;
   let sep = 0;
   let hue = 0;
@@ -170,6 +171,39 @@ export function buildMediaCssFilter(
   if (sep > 0.01) parts.push(`sepia(${sep.toFixed(3)})`);
   if (Math.abs(hue) > 0.5) parts.push(`hue-rotate(${hue.toFixed(1)}deg)`);
   return parts.join(' ');
+}
+
+export function applyCanvasTemperatureGrade(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  temperature = 0
+) {
+  const temp = Math.max(-1, Math.min(1, Number(temperature || 0)));
+  if (Math.abs(temp) < 0.015) return;
+
+  ctx.save();
+  if (temp > 0) {
+    // Warm (Quente): subtle amber/golden midtone balance + gentle warm highlight tint
+    ctx.globalCompositeOperation = 'soft-light';
+    ctx.fillStyle = `rgba(255, 148, 52, ${(temp * 0.34).toFixed(3)})`;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.globalCompositeOperation = 'color';
+    ctx.fillStyle = `rgba(255, 165, 65, ${(temp * 0.14).toFixed(3)})`;
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    // Cool (Frio): crisp cyan/blue tint for asphalt/mist look
+    const cool = Math.abs(temp);
+    ctx.globalCompositeOperation = 'soft-light';
+    ctx.fillStyle = `rgba(56, 152, 255, ${(cool * 0.34).toFixed(3)})`;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.globalCompositeOperation = 'color';
+    ctx.fillStyle = `rgba(80, 175, 255, ${(cool * 0.14).toFixed(3)})`;
+    ctx.fillRect(0, 0, w, h);
+  }
+  ctx.restore();
 }
 
 export function applyCanvasColorGrade(

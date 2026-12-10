@@ -1,6 +1,6 @@
 import type { YoutubePrivacyStatus } from '../types/electron';
 import type { StudioState } from '../types/studio';
-import type { DiskVideoStreamHandle } from './exporter';
+import type { DiskVideoStreamHandle, ExportConfigOverride } from './exporter';
 import type { YoutubeConnectionState } from './youtubeStorage';
 
 export type BatchQueueItemStatus =
@@ -35,6 +35,7 @@ export interface BatchQueueItem {
   stateSnapshot: StudioState;
   sourceFilePath: string | null;
   instagramHighRes?: boolean;
+  exportOverride?: ExportConfigOverride;
   capturedTimeSec: number;
   plannedOutputPath: string | null;
   plannedDiskStream: DiskVideoStreamHandle | null;

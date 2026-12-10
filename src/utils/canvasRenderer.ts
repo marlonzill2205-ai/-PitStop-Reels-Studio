@@ -17,7 +17,11 @@ import type {
   TimelineClip,
   TrackPoint,
 } from '../types/studio';
-import { applyCanvasColorGrade, buildMediaCssFilter } from './canvasFilters';
+import {
+  applyCanvasColorGrade,
+  applyCanvasTemperatureGrade,
+  buildMediaCssFilter,
+} from './canvasFilters';
 import { calculateAvgSpeedKmh, extractStageCodeAndName } from './kmlParser';
 import {
   formatTelemetryClock,
@@ -2066,11 +2070,14 @@ export function renderStudioFrame(
     const resolved = resolveClipAtTime(state.clips, currentTimeSec);
     const filterId = state.media.visualFilter || 'original';
     const intensity = state.media.filterIntensity ?? 1;
+    const saturation = state.media.saturation ?? 1;
+    const temperature = state.media.temperature ?? 0;
     const cssFilter = buildMediaCssFilter(
       filterId,
       intensity,
       state.media.brightness,
-      state.media.contrast
+      state.media.contrast,
+      saturation
     );
     const isPreviewMode = Boolean(options?.previewMode);
     const needsIsolatedGrade = !isPreviewMode && filterId !== 'original' && intensity > 0.005;
@@ -2152,12 +2159,16 @@ export function renderStudioFrame(
           cssFilter,
           filterId,
           intensity.toFixed(2),
+          saturation.toFixed(2),
+          temperature.toFixed(2),
           state.media.vignette.toFixed(3),
         ].join('|');
       } else {
         bgKey = `${isPreviewMode ? 'p' : 'f'}|${canvasW}x${canvasH}|${splitSig}|fallback|${getMediaSignature(
           mediaEl
-        )}|${cssFilter}|${filterId}|${intensity.toFixed(2)}|${state.media.vignette.toFixed(3)}`;
+        )}|${cssFilter}|${filterId}|${intensity.toFixed(2)}|${saturation.toFixed(
+          2
+        )}|${temperature.toFixed(2)}|${state.media.vignette.toFixed(3)}`;
       }
     }
 
@@ -2207,7 +2218,15 @@ export function renderStudioFrame(
           const { segment, prevSegment, transitionType, transitionProgress } = resolved;
           const curClip = segment.clip;
 
-          if (transitionType === 'whip-pan') {
+          if (transitionType === 'cross-dissolve') {
+            const e = easeInOutCubic(transitionProgress);
+            if (prevSegment && prevMedia) {
+              drawClipMediaToContext(bctx, prevMedia, prevSegment.clip, 1, 1, undefined, vpA);
+            }
+            if (curMedia) {
+              drawClipMediaToContext(bctx, curMedia, curClip, localProg, e, undefined, vpA);
+            }
+          } else if (transitionType === 'whip-pan') {
             const e = easeInOutCubic(transitionProgress);
             const blurPeak = Math.sin(transitionProgress * Math.PI);
             if (prevSegment && prevMedia) {
@@ -2446,6 +2465,10 @@ export function renderStudioFrame(
           targetCtx.drawImage(bufCanvas, 0, 0, canvasW, canvasH);
         } else if (filterId === 'hdr-parabrisa' && intensity > 0.005) {
           applyCanvasColorGrade(targetCtx, canvasW, canvasH, filterId, intensity);
+        }
+
+        if (Math.abs(temperature) >= 0.015) {
+          applyCanvasTemperatureGrade(targetCtx, canvasW, canvasH, temperature);
         }
       }
 

@@ -115,6 +115,7 @@ import {
   stopVoiceFilterPreview5s,
   updateActiveVoicePreviewFilter,
 } from '../utils/voicePreviewAudio';
+import { sampleLiveVuLevel } from '../utils/liveAudioMonitor';
 import { ELEMENT_LABELS } from './CanvasPreview';
 import { CarBrandSvg, FlagSvg, SteeringWheelSvg, StopwatchSvg } from './RallyGraphics';
 
@@ -2063,7 +2064,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
           title="Luz, Contraste & Vinheta"
           subtitle={`Brilho ${Math.round(state.media.brightness * 100)}% · Contraste ${Math.round(
             state.media.contrast * 100
-          )}%`}
+          )}% · Sat ${Math.round((state.media.saturation ?? 1) * 100)}%`}
           icon={<Sun className="h-5 w-5" />}
           isOpen={curOpen === 'luz'}
           onToggle={(id) => toggleAccordion('midia', id)}
@@ -2106,6 +2107,61 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
               }
               className="studio-slider w-full"
             />
+          </div>
+
+          <div>
+            <div className="flex justify-between text-xs mb-1">
+              <span className="text-zinc-300 font-medium">Saturação</span>
+              <span className="font-mono-tabular text-zinc-200">
+                {Math.round((state.media.saturation ?? 1) * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.5}
+              max={1.5}
+              step={0.02}
+              value={state.media.saturation ?? 1}
+              onChange={(e) =>
+                onUpdateMedia({ saturation: Number.parseFloat(e.target.value) }, 'saturation')
+              }
+              className="studio-slider w-full"
+            />
+          </div>
+
+          <div>
+            <div className="flex justify-between text-xs mb-1">
+              <span className="text-zinc-300 font-medium">Temperatura de Cor (Frio / Quente)</span>
+              <span className="font-mono-tabular text-zinc-200">
+                {(state.media.temperature ?? 0) === 0
+                  ? 'Neutro'
+                  : (state.media.temperature ?? 0) > 0
+                  ? `Quente +${Math.round(state.media.temperature ?? 0)}`
+                  : `Frio ${Math.round(state.media.temperature ?? 0)}`}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-100}
+              max={100}
+              step={2}
+              value={state.media.temperature ?? 0}
+              onChange={(e) =>
+                onUpdateMedia({ temperature: Number.parseFloat(e.target.value) }, 'temperature')
+              }
+              className="studio-slider w-full"
+            />
+            <div className="mt-1 flex justify-between text-[10px] font-medium text-zinc-400">
+              <span>Frio (Azul)</span>
+              <button
+                type="button"
+                onClick={() => onUpdateMedia({ temperature: 0 })}
+                className="text-zinc-400 hover:text-white transition"
+              >
+                Neutro
+              </button>
+              <span>Quente (Dourado)</span>
+            </div>
           </div>
 
           <div>
@@ -2265,6 +2321,48 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
             </p>
           )}
 
+          {/* GANHO DE VOLUME (50% A 200%) + MEDIDOR VU METER EM TEMPO REAL */}
+          <div className="space-y-2.5 rounded-xl border border-white/10 bg-zinc-950/80 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-white">
+                <Volume2 className="h-3.5 w-3.5 text-[#DC2626]" />
+                <span>Ganho de Volume do Vídeo</span>
+              </span>
+              <div className="flex items-center gap-2">
+                {Math.abs((state.media.audioGain ?? 1) - 1) > 0.02 && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateMedia({ audioGain: 1 })}
+                    className="rounded border border-white/15 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-300 hover:text-white transition"
+                  >
+                    100%
+                  </button>
+                )}
+                <span className="font-mono-tabular text-xs font-bold text-amber-300">
+                  {Math.round((state.media.audioGain ?? 1) * 100)}%
+                </span>
+              </div>
+            </div>
+            <input
+              type="range"
+              min={0.5}
+              max={2}
+              step={0.05}
+              value={state.media.audioGain ?? 1}
+              onChange={(e) =>
+                onUpdateMedia({ audioGain: Number.parseFloat(e.target.value) }, 'audio-gain')
+              }
+              className="studio-slider w-full"
+            />
+            <div className="flex justify-between text-[10px] font-mono-tabular text-zinc-400">
+              <span>50% (Suave)</span>
+              <span>100% (Original)</span>
+              <span>200% (Amplificado)</span>
+            </div>
+
+            <LiveVuMeter active={curOpen === 'trilha' && (Boolean(isPlaying) || voiceTestSecLeft !== null)} />
+          </div>
+
           {/* FILTRO DE VOZ & MOTOR (PROCESSADO NATIVAMENTE NO FFMPEG + PRÉVIA 5s WEB AUDIO) */}
           <div className="space-y-2 border-t border-white/10 pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2295,7 +2393,7 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
                     videoSrc: clip.src,
                     sourceTimeSec,
                     playbackRate: clip.speed || 1,
-                    volume: clip.volume ?? 1,
+                    volume: (clip.volume ?? 1) * (state.media.audioGain ?? 1),
                     voiceFilter: state.media.voiceFilter || 'original',
                     onTickSecondsLeft: setVoiceTestSecLeft,
                     onEnded: () => setVoiceTestSecLeft(null),
@@ -4644,3 +4742,94 @@ export const EditorPanels: React.FC<EditorPanelsProps> = ({
     </div>
   );
 };
+
+const VU_SEGMENTS = Array.from({ length: 20 }, (_, i) => i);
+
+const LiveVuMeter: React.FC<{ active: boolean }> = ({ active }) => {
+  const [level, setLevel] = useState(0);
+  const [peak, setPeak] = useState(0);
+  const peakHoldUntilRef = useRef(0);
+
+  useEffect(() => {
+    let raf = 0;
+    let lastSampleMs = 0;
+
+    const tick = (now: number) => {
+      if (now - lastSampleMs >= 33) {
+        lastSampleMs = now;
+        const sampled = active ? sampleLiveVuLevel() : 0;
+        setLevel((prev) => (sampled > prev ? sampled : prev * 0.82));
+        setPeak((prevPeak) => {
+          if (sampled >= prevPeak) {
+            peakHoldUntilRef.current = now + 900;
+            return sampled;
+          }
+          if (now > peakHoldUntilRef.current) {
+            return Math.max(sampled, prevPeak * 0.9);
+          }
+          return prevPeak;
+        });
+      }
+      if (active) {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+
+    if (active) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      setLevel(0);
+      setPeak(0);
+    }
+
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [active]);
+
+  const activeBars = Math.round(level * VU_SEGMENTS.length);
+  const peakBarIdx = Math.min(
+    VU_SEGMENTS.length - 1,
+    Math.max(-1, Math.round(peak * VU_SEGMENTS.length) - 1)
+  );
+  const peakDb =
+    peak <= 0.002 ? '-∞' : `${Math.max(-48, Math.round(20 * Math.log10(peak)))} dB`;
+
+  return (
+    <div className="space-y-1 pt-0.5">
+      <div className="flex items-center justify-between text-[10px]">
+        <span className="font-bold uppercase tracking-wider text-zinc-400">
+          Medidor VU em Tempo Real
+        </span>
+        <span
+          className={`font-mono-tabular font-bold ${
+            peak >= 0.88 ? 'text-red-400' : peak >= 0.65 ? 'text-amber-300' : 'text-emerald-400'
+          }`}
+        >
+          {active ? peakDb : 'Em espera'}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-[repeat(20,minmax(0,1fr))] gap-0.5 rounded-lg border border-white/10 bg-[#09090B] p-1">
+        {VU_SEGMENTS.map((idx) => {
+          const lit = idx < activeBars || idx === peakBarIdx;
+          const baseColor =
+            idx >= 17
+              ? lit
+                ? 'bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.8)]'
+                : 'bg-red-950/50'
+              : idx >= 13
+              ? lit
+                ? 'bg-amber-400 shadow-[0_0_5px_rgba(250,204,21,0.65)]'
+                : 'bg-amber-950/45'
+              : lit
+              ? 'bg-emerald-400 shadow-[0_0_5px_rgba(52,211,153,0.55)]'
+              : 'bg-emerald-950/45';
+
+          return <div key={idx} className={`h-2.5 rounded-[2px] transition-colors duration-75 ${baseColor}`} />;
+        })}
+      </div>
+    </div>
+  );
+};
+

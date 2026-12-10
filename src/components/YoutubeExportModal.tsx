@@ -28,6 +28,8 @@ import {
 } from '../utils/youtubeStorage';
 import { generateYoutubeThumbnail1920x1080 } from '../utils/youtubeThumbnail';
 
+import type { ExportFpsOption } from '../utils/exporter';
+
 export interface ExportLaunchOptions {
   target: 'local' | 'youtube';
   action: 'now' | 'queue';
@@ -52,6 +54,7 @@ interface YoutubeExportModalProps {
   logoEl: HTMLImageElement | null;
   exportWidth: number;
   exportHeight: number;
+  exportFps?: ExportFpsOption;
   is4K: boolean;
   isElectron: boolean;
   onClose: () => void;
@@ -67,6 +70,7 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
   logoEl,
   exportWidth,
   exportHeight,
+  exportFps = 30,
   is4K,
   isElectron,
   onClose,
@@ -95,11 +99,12 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
     setClientId(creds.clientId);
     setClientSecret(creds.clientSecret);
     setConnection(loadYoutubeConnection());
+    setInstagramHighRes(state.aspectRatio === '9:16' && exportWidth === 1080);
 
     const defaults = buildDefaultYoutubeMetadata(state, is4K);
     setYtTitle(defaults.title);
     setYtDescription(defaults.description);
-  }, [isOpen, state, is4K]);
+  }, [isOpen, state, is4K, exportWidth]);
 
   useEffect(() => {
     if (!isOpen || mode !== 'youtube' || !generateThumbnail) {
@@ -223,35 +228,35 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
   };
 
   const displayWidth =
-    state.aspectRatio === '9:16'
-      ? instagramHighRes
-        ? 1080
-        : 720
-      : state.aspectRatio === '4:5'
-      ? 720
-      : state.aspectRatio === '1:1'
-      ? 720
+    state.aspectRatio === '9:16' && instagramHighRes && exportWidth === 720
+      ? 1080
       : exportWidth;
   const displayHeight =
-    state.aspectRatio === '9:16'
-      ? instagramHighRes
-        ? 1920
-        : 1280
-      : state.aspectRatio === '4:5'
-      ? 900
-      : state.aspectRatio === '1:1'
-      ? 720
+    state.aspectRatio === '9:16' && instagramHighRes && exportWidth === 720
+      ? 1920
       : exportHeight;
   const profileBadge =
     state.aspectRatio === '9:16'
-      ? 'Instagram Reels / Stories · 6 Mbps'
+      ? displayWidth >= 2160
+        ? '4K Vertical'
+        : displayWidth >= 1080
+        ? 'Full HD Vertical · 8 Mbps'
+        : 'Instagram Reels / Stories · 6 Mbps'
       : state.aspectRatio === '4:5'
-      ? 'Instagram Feed Retrato · 6 Mbps'
+      ? displayWidth >= 1080
+        ? 'Instagram Feed Full HD · 8 Mbps'
+        : 'Instagram Feed Retrato · 6 Mbps'
       : state.aspectRatio === '1:1'
-      ? 'Instagram Feed Quadrado · 5 Mbps'
-      : is4K
-      ? 'YouTube 4K Original · 35 Mbps'
-      : 'Full HD Rápido · 15 Mbps';
+      ? displayWidth >= 1080
+        ? 'Instagram Quadrado Full HD · 7.5 Mbps'
+        : 'Instagram Feed Quadrado · 5 Mbps'
+      : displayWidth >= 3840
+      ? 'YouTube 4K UHD · 35 Mbps'
+      : displayWidth >= 2560
+      ? 'YouTube 2K QHD · 22 Mbps'
+      : displayWidth >= 1920
+      ? 'Full HD Rápido · 12 Mbps'
+      : 'HD · 6 Mbps';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-5 backdrop-blur-sm">
@@ -263,7 +268,7 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
               Exportar MP4
             </h3>
             <p className="mt-1 font-mono-tabular text-[11px] font-semibold text-zinc-400">
-              {profileBadge} · {displayWidth}×{displayHeight}
+              {profileBadge} · {displayWidth}×{displayHeight} · {exportFps} FPS
             </p>
           </div>
           <button
@@ -306,14 +311,14 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
-          {state.aspectRatio === '9:16' && (
+          {state.aspectRatio === '9:16' && exportWidth <= 1080 && (
             <label className="flex items-center justify-between gap-3 rounded-xl border border-white/12 bg-zinc-950/90 px-3.5 py-2.5 cursor-pointer">
               <div className="min-w-0">
                 <span className="block text-xs font-bold text-white">
                   Alta Qualidade 9:16 (1080×1920)
                 </span>
                 <span className="block text-[10px] text-zinc-400">
-                  Padrão ultra-rápido: 720×1280 · 6 Mbps (marque para 1080×1920 · 6 Mbps)
+                  Padrão ultra-rápido: 720×1280 · 6 Mbps (marque para 1080×1920 · 8 Mbps)
                 </span>
               </div>
               <input
@@ -331,7 +336,7 @@ export const YoutubeExportModal: React.FC<YoutubeExportModalProps> = ({
                 <div className="flex items-center gap-2 text-sm font-bold text-white">
                   <Film className="h-4 w-4 text-[#DC2626]" />
                   <span>
-                    Renderização Direta em Disco ({displayWidth}×{displayHeight})
+                    Renderização Direta em Disco ({displayWidth}×{displayHeight} · {exportFps} FPS)
                   </span>
                 </div>
                 <p className="text-xs leading-relaxed text-zinc-300">
